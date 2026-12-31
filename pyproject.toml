@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "inferiallm"
 version = "0.2.0b1"
-description = "InferiaLLM: distributed inference, filtration, and compute orchestration platform"
+description = "Deploy and serve models on GPU hosts, Kubernetes and existing inference endpoints"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
 license = "Apache-2.0"

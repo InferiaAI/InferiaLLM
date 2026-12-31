@@ -136,7 +136,7 @@ services:
     # The gateway supplies the worker cluster header. Keep this proxy internal.
     command:
       - --config-path
-      - /etc/envoy/envoy.yaml
+      - /etc/envoy.yaml
       - --config-yaml
       - |
         static_resources:
