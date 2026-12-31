@@ -149,14 +149,21 @@ def run_nosana_sidecar(queue=None, env: str = "production"):
         if queue:
             queue.put(ServiceStarting("nosana-sidecar"))
         if not os.path.isdir(node_modules):
-            if env == "dev":
-                print("[DePIN] Installing dependencies...")
-                subprocess.run(["npm", "install"], cwd=sidecar_dir, check=True)
-            else:
-                print("[DePIN] Installing production dependencies...")
-                subprocess.run(["npm", "install", "--omit=dev"], cwd=sidecar_dir, check=True)
+            if env != "dev":
+                raise RuntimeError("Rebuild the optional compute component before starting it")
+            subprocess.run(["npm", "ci"], cwd=sidecar_dir, check=True)
 
-        node_env = os.environ.copy()
+        # Keep database credentials, worker signing keys and unrelated provider
+        # settings out of the optional child process.
+        allowed = {
+            "PATH", "HOME", "TMPDIR", "LANG", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE",
+            "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "APP_PORT", "API_GATEWAY_URL",
+            "INTERNAL_API_KEY", "ORCHESTRATOR_URL", "DEPIN_SIDECAR_PORT",
+            "DEPLOYMENT_START_TIMEOUT_MS", "NOSANA_API_URL", "NOSANA_CLIENT_MANAGER_URL",
+            "NOSANA_INGRESS_DOMAIN", "SOLANA_RPC_URL",
+        }
+        node_env = {key: value for key, value in os.environ.items() if key in allowed}
+        node_env["NODE_ENV"] = "development" if env == "dev" else "production"
         # Unified single-port deployment mounts the gateway at /api on APP_PORT;
         # the sidecar must poll /api/internal/config/credentials or it hits the
         # SPA catch-all and loads no DePIN credentials. See
@@ -172,18 +179,31 @@ def run_nosana_sidecar(queue=None, env: str = "production"):
         node_env.setdefault("DEPIN_SIDECAR_PORT", depin_sidecar_port())
 
         print("[DePIN] Launching sidecar...")
-        cmd = ["npm", "run", "dev"] if env == "dev" else ["npm", "start"]
+        cmd = ["node", "dist/server.js"]
+        if env == "dev":
+            cmd = ["node", "node_modules/ts-node/dist/bin.js", "src/server.ts"]
 
-        subprocess.Popen(
-            cmd,
-            cwd=sidecar_dir,
-            env=node_env,
-        )
-        if queue:
-            queue.put(ServiceStarted("nosana-sidecar", "Node.js"))
+        # Keep this child alive for the supervisor, and reap Node on shutdown.
+        previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
+        try:
+            process = subprocess.Popen(cmd, cwd=sidecar_dir, env=node_env)
+            try:
+                if queue:
+                    queue.put(ServiceStarted("nosana-sidecar", "Node.js"))
+                raise SystemExit(process.wait())
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+        finally:
+            signal.signal(signal.SIGTERM, previous)
 
     except FileNotFoundError as e:
-        print("[Nosana] Error: 'npx' command not found. Ensure Node.js is installed.")
+        print("[Nosana] Error: missing Node.js runtime or build tool.")
         if queue:
             queue.put(ServiceFailed("nosana-sidecar", str(e)))
     except KeyboardInterrupt:
@@ -399,7 +419,7 @@ def build_sidecar():
     try:
         if not os.path.isdir(node_modules):
             print("[inferia:init] Installing sidecar dependencies...")
-            subprocess.run(["npm", "install"], cwd=sidecar_dir, check=True)
+            subprocess.run(["npm", "ci"], cwd=sidecar_dir, check=True)
 
         print("[inferia:init] Building sidecar...")
         subprocess.run(["npm", "run", "build"], cwd=sidecar_dir, check=True)

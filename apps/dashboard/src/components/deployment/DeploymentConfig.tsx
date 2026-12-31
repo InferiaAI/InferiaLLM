@@ -235,7 +235,7 @@ function LegacyDeploymentConfig({ deployment, onUpdate }: DeploymentConfigProps)
             const c = deployment.configuration
             const updates: Partial<State> = { config: c };
             if (isVllmFamily) {
-                updates.vllmImage = c.image || (isSglang ? "docker.io/sglang/sglang:latest" : "docker.io/vllm/vllm-openai:v0.22.1");
+                updates.vllmImage = c.image || (isSglang ? "" : "docker.io/vllm/vllm-openai:v0.22.1");
                 // The nested block is the older form, and the one the backend prefers.
                 const saved = { ...c, ...(c.config || {}) };
                 const savedGpuUtil = saved.gpu_memory_utilization ?? saved.gpu_util ?? saved.mem_fraction_static;
@@ -364,6 +364,8 @@ function LegacyDeploymentConfig({ deployment, onUpdate }: DeploymentConfigProps)
                 updatedConfig.required_cuda = cudaVersions.length > 0 ? cudaVersions : null;
             }
             if (isSglang) {
+                if (vllmImage.trim()) updatedConfig.image = vllmImage.trim();
+                else delete updatedConfig.image;
                 if (hfToken) {
                     updatedConfig.env = { ...updatedConfig.env, HF_TOKEN: hfToken }
                 }

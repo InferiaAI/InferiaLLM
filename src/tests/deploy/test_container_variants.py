@@ -234,3 +234,10 @@ def test_kind_rebuild_uses_the_same_network_and_private_credentials(tmp_path, re
         mount, = [v for v in app["volumes"] if v["source"] == "kind-config"]
         assert mount["target"] == "/home/inferia/.kube"
         assert mount.get("read_only", False) == (not init)
+
+
+def test_envoy_discovery_uses_controller_port_and_stays_internal(render):
+    proxy = render("COMPOSE_PROFILES=envoy\nHTTP_PORT=18080\n")["front-envoy"]
+    assert not proxy.get("ports")
+    assert "@sha256:" in proxy["image"]
+    assert "port_value: 18080" in proxy["command"][-1]

@@ -130,13 +130,27 @@ services:
 
   front-envoy:
     profiles: ["envoy"]
-    image: envoyproxy/envoy:v1.38.2@sha256:af7c3dfdbe10de65cb2db5839ce1adf8904ee41c9d372076d62acab43af6ec41
+    image: envoyproxy/envoy:distroless-v1.40.2@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded
     container_name: inferia-envoy
     restart: unless-stopped
-    ports:
-      # Host only: inference reaches Envoy over inferia-net, and its catch-all
-      # route trusts the x-inferia-route-cluster header the caller sends.
-      - "127.0.0.1:10000:10000"
+    # The gateway supplies the worker cluster header. Keep this proxy internal.
+    command:
+      - --config-path
+      - /etc/envoy/envoy.yaml
+      - --config-yaml
+      - |
+        static_resources:
+          clusters:
+          - name: xds_cluster
+            connect_timeout: 1s
+            type: STRICT_DNS
+            load_assignment:
+              cluster_name: xds_cluster
+              endpoints:
+              - lb_endpoints:
+                - endpoint:
+                    address:
+                      socket_address: { address: app, port_value: ${HTTP_PORT:-8080} }
     volumes:
       - ./envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro
     depends_on:

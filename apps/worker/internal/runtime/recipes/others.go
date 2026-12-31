@@ -12,14 +12,7 @@ import (
 // and otherwise kills the container mid-load with "readiness probe timed out".
 const diffusionReadinessTimeout = 1800 * time.Second
 
-// ollamaRecipe wraps the ollama/ollama image. Ollama serves at 11434 and the
-// model is pulled on first request via its native /api/pull endpoint. We
-// pre-pull at start time by invoking ollama with a wrapper command.
-//
-// Important: this recipe runs `ollama serve` only — model pull is requested
-// by the worker as a separate HTTP call to /api/pull after the container is
-// up. That keeps the entrypoint pristine and lets readiness probe rely on
-// ollama's HTTP surface.
+// ollamaRecipe starts ollama serve. The worker calls /api/pull after startup.
 type ollamaRecipe struct {
 	image     string
 	port      int
@@ -89,12 +82,9 @@ func (r infinityRecipe) BuildPlan(in BuildInput) (Plan, error) {
 	}, nil
 }
 
-// tritonRecipe runs NVIDIA Triton Inference Server. Triton expects a model
-// repository mounted as a volume; the runtime layer handles that mount based
-// on the artifact URI. The cmd here only specifies the model-repository
-// location inside the container.
+// tritonRecipe requires a site image with its model repository at /models.
+// The worker does not mount a repository or fetch it from the artifact URI.
 type tritonRecipe struct {
-	image     string
 	port      int
 	readyPath string
 }
@@ -109,7 +99,6 @@ func (r tritonRecipe) BuildPlan(in BuildInput) (Plan, error) {
 	}
 	env := mergeEnv(in.Env, nil)
 	return Plan{
-		Image:         r.image,
 		ContainerName: containerName("inferia-triton", in.DeploymentID),
 		Cmd: []string{
 			"tritonserver",

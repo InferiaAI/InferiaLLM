@@ -590,7 +590,9 @@ class KubernetesAdapter(ProviderAdapter):
             _check_image(str(image), recipe.image)
         if profile and not (image or recipe.image):
             raise ValueError("the vLLM profile requires an image")
-        image = image or recipe.image or "busybox"
+        image = image or recipe.image
+        if not image:
+            raise ValueError("Choose a recipe with an engine image for this cluster")
         # A broad image allowance must not convey permission to receive a
         # named HF credential or custom recipe secrets. Only the exact
         # operator-selected image may receive these values.

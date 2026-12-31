@@ -1,9 +1,12 @@
 package recipes
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/distribution/reference"
 )
 
 const testEngine = "mirror.example:5000/models/engine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -30,7 +33,53 @@ func TestSiteEngineSelection(t *testing.T) {
 	}
 }
 
+func TestPinnedEngineImages(t *testing.T) {
+	for engine, tag := range map[string]string{
+		"ollama":   "docker.io/ollama/ollama:0.40.26",
+		"infinity": "docker.io/michaelf34/infinity:0.0.80",
+	} {
+		key := "INFERIA_IMAGE_" + strings.ToUpper(engine)
+		for _, override := range []string{"", testEngine} {
+			t.Setenv(key, override)
+			r, err := Get(engine)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := r.BuildPlan(BuildInput{DeploymentID: "d", ArtifactURI: "hf://org/model", HostPort: 18000})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if override != "" {
+				if plan.Image != override {
+					t.Errorf("%s ignored site image", engine)
+				}
+			} else if _, err := reference.ParseNamed(plan.Image); err != nil || !strings.HasPrefix(plan.Image, tag+"@sha256:") {
+				t.Errorf("expected pinned %s, got %q, %v", tag, plan.Image, err)
+			}
+		}
+	}
+}
+
+func TestTritonRequiresSiteRepositoryImage(t *testing.T) {
+	for _, image := range []string{"", "registry.example.com/triton:latest"} {
+		t.Setenv("INFERIA_IMAGE_TRITON", image)
+		if _, err := Get("triton"); err == nil || slices.Contains(Names(), "triton") {
+			t.Fatal("Triton requires a pinned site image")
+		}
+	}
+	t.Setenv("INFERIA_IMAGE_TRITON", testEngine)
+	r, err := Get("triton")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := r.BuildPlan(BuildInput{DeploymentID: "d", ArtifactURI: "hf://org/model", GPUIndices: []int{0}, HostPort: 18000})
+	if err != nil || plan.Image != testEngine || !slices.Contains(plan.Cmd, "--model-repository=/models") {
+		t.Fatalf("expected site image with bundled models, got %q %v, %v", plan.Image, plan.Cmd, err)
+	}
+}
+
 func TestRegistry_KnownRecipes(t *testing.T) {
+	t.Setenv("INFERIA_IMAGE_TRITON", testEngine)
 	t.Setenv("INFERIA_IMAGE_INFERIA_DIFFUSION", testEngine)
 	want := []string{"vllm", "ollama", "vllm-omni", "infinity", "triton", "inferia-diffusion"}
 	for _, name := range want {
@@ -50,6 +99,7 @@ func TestRegistry_UnknownRecipe(t *testing.T) {
 }
 
 func TestRegistry_Names_Sorted(t *testing.T) {
+	t.Setenv("INFERIA_IMAGE_TRITON", testEngine)
 	t.Setenv("INFERIA_IMAGE_INFERIA_DIFFUSION", testEngine)
 	names := Names()
 	if len(names) != 6 {
@@ -439,6 +489,7 @@ func TestPrepareAllowsZeroGPUsForCpuFriendlyEngines(t *testing.T) {
 }
 
 func TestPrepareRejectsZeroGPUsForGpuOnlyEngines(t *testing.T) {
+	t.Setenv("INFERIA_IMAGE_TRITON", testEngine)
 	t.Setenv("INFERIA_IMAGE_INFERIA_DIFFUSION", testEngine)
 	// vllm is GPU-only: must still reject zero GPUIndices.
 	r, err := Get("vllm")

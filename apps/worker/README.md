@@ -35,6 +35,17 @@ For a restricted site, preload each approved engine image on the worker host. Us
 
 Override a recipe with an immutable reference such as `registry.example.com/engines/vllm@sha256:<64 hex digits>`. Supported variables are `INFERIA_IMAGE_VLLM`, `INFERIA_IMAGE_VLLM_OMNI`, `INFERIA_IMAGE_OLLAMA`, `INFERIA_IMAGE_INFINITY`, `INFERIA_IMAGE_TRITON` and `INFERIA_IMAGE_INFERIA_DIFFUSION`. The legacy diffusion recipe requires a compatible site-supplied image. Recreate the worker after changing these settings. Stage model weights separately and test a cold start with external access blocked.
 
+The [worker registry](internal/runtime/recipes/recipes.go) pins Ollama 0.40.26 and Infinity 0.0.80 by multi-architecture digest. Use the full image references from the registry when staging either engine.
+
+Triton is disabled until you set `INFERIA_IMAGE_TRITON` to a pinned image containing your model repository at `/models`. The worker starts `tritonserver --model-repository=/models` without mounting or downloading model files. An example site Dockerfile follows.
+
+```dockerfile
+FROM nvcr.io/nvidia/tritonserver:26.12-py3@sha256:2de2cd8f09be251d1f26933b64f404e67dab1b479368a5dbfd8cd7e77654164e
+COPY models/ /models/
+```
+
+Set the worker variable to the digest of your built image. Approve only models it contains. Check driver compatibility and verify each model at `/v2/models/<name>/ready` on the engine before routing traffic. The worker probes server readiness only.
+
 ## Publish a worker image
 
 The [GHCR](../../.github/workflows/ghcr-publish.yml) and [Docker Hub](../../.github/workflows/docker-publish.yml) workflows build and scan both images from the same revision on a release or manual run. For GHCR, look for `ghcr.io/inferiaai/inferiallm-worker:sha-<full-commit>` alongside the console image with the same tag. Check both digests in the successful run summary before rollout. A local build does not publish these images.

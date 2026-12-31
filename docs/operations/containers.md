@@ -112,7 +112,7 @@ Confirm the extension migrations and test authorization before opening public in
 
 ## Optional services
 
-To use Envoy for worker requests, set `COMPOSE_PROFILES=envoy` and `ENVOY_URL=http://front-envoy:10000`. Review [gateway routing](gateway-routing.md) before switching traffic. Remove `ENVOY_URL` when disabling Envoy.
+To use Envoy for worker requests, set `COMPOSE_PROFILES=envoy` and `ENVOY_URL=http://front-envoy:10000`. Compose sets the discovery address from `HTTP_PORT` and keeps the proxy listener inside the Compose network. Send clients to the gateway. Review [gateway routing](gateway-routing.md) before switching traffic. Remove `ENVOY_URL` when disabling Envoy.
 
 ## Upgrade checks
 

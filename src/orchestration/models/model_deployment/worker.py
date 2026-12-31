@@ -156,8 +156,12 @@ class ModelDeploymentWorker:
                 if d.get("engine"):
                     metadata["engine"] = d["engine"]
 
-                # Get image from metadata or use default
-                image = metadata.get("image", "vllm/vllm:latest")
+                # A cluster must run the selected engine, including on legacy deployments.
+                from orchestration.recipes import resolve
+
+                image = metadata.get("image") or resolve(metadata.get("engine"), "gpu").image
+                if not image:
+                    raise ValueError("Choose a recipe with an engine image for this cluster")
 
                 # Prepare ports (handle both 'ports' and 'expose' keys)
                 ports = metadata.get("ports") or metadata.get("expose") or [{"port": 8000, "type": "http"}]

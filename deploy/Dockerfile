@@ -80,8 +80,7 @@ FROM runtime-0 AS runtime-1
 RUN apt-get update && apt-get install -y --no-install-recommends libstdc++6 libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=sidecar-build /usr/local/bin/node /usr/local/bin/node
-COPY --from=sidecar-build /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
-RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && npm --version
+RUN node --version
 WORKDIR /opt/inferia/lib/python3.12/site-packages/orchestration/services/depin-sidecar
 COPY --from=sidecar-build /sidecar/package.json ./
 COPY --from=sidecar-build /sidecar/dist ./dist

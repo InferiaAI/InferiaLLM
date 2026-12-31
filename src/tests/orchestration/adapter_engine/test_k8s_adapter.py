@@ -1554,7 +1554,8 @@ async def test_ollama_gets_its_image_without_the_dashboard(monkeypatch):
     md.pop("cmd")
     await a.provision_node(provider_resource_id="node-1", pool_id="p1", metadata=md)
 
-    assert _container_of(a).image == "ollama/ollama:latest"
+    assert _container_of(a).image == recipes.resolve("ollama", "cpu").image
+    assert "@sha256:" in _container_of(a).image
 
 
 @pytest.mark.asyncio
@@ -1601,7 +1602,7 @@ async def test_deployment_env_can_set_the_ollama_keep_alive(monkeypatch):
 
     await a.provision_node(
         provider_resource_id="node-1", pool_id="p1",
-        metadata=_metadata(model_id="qwen2:0.5b", env={"OLLAMA_KEEP_ALIVE": "10m"}),
+        metadata=_metadata(image=None, model_id="qwen2:0.5b", env={"OLLAMA_KEEP_ALIVE": "10m"}),
     )
 
     names = [e.name for e in _container_of(a).env]
@@ -2073,3 +2074,16 @@ def test_model_load_budget_is_bounded(monkeypatch, raw):
     monkeypatch.setenv("K8S_MODEL_LOAD_TIMEOUT_SECONDS", raw)
     with pytest.raises(ValueError, match="K8S_MODEL_LOAD_TIMEOUT_SECONDS"):
         KubernetesAdapter.get_capabilities()
+
+
+@pytest.mark.asyncio
+async def test_missing_runtime_image_fails_before_creating_cluster_resources(monkeypatch):
+    monkeypatch.delenv("K8S_SERVICE_TYPE", raising=False)
+    adapter = _adapter()
+    with pytest.raises(ValueError, match="recipe with an engine image"):
+        await adapter.provision_node(
+            provider_resource_id="node-1", pool_id="p1",
+            metadata=_metadata(engine="site-only-engine", image=None, model_id="sample"),
+        )
+    adapter.apps.create_namespaced_stateful_set.assert_not_called()
+    adapter.core.create_namespaced_service.assert_not_called()
