@@ -3,8 +3,8 @@ revision = 5
 requires-python = ">=3.11, <3.16"
 resolution-markers = [
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy'",
-    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy'",
     "python_full_version >= '3.15' and platform_python_implementation == 'PyPy'",
+    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy'",
     "python_full_version == '3.14.*' and platform_python_implementation == 'PyPy'",
     "python_full_version == '3.13.*'",
     "python_full_version == '3.12.*' and sys_platform == 'emscripten'",
@@ -1657,7 +1657,7 @@ requires-dist = [
     { name = "pulumi", marker = "extra == 'azure'", specifier = ">=3.140.0,<4" },
     { name = "pulumi", marker = "extra == 'gcp'", specifier = ">=3.140.0,<4" },
     { name = "pulumi-aws", marker = "extra == 'aws'", specifier = ">=7.58.0,<8" },
-    { name = "pulumi-azure-native", marker = "extra == 'azure'", specifier = ">=2.50.0,<3" },
+    { name = "pulumi-azure-native", marker = "extra == 'azure'", specifier = ">=3.32.2,<4" },
     { name = "pulumi-gcp", marker = "extra == 'gcp'", specifier = ">=10.6.0,<11" },
     { name = "pydantic", specifier = ">=2.0" },
     { name = "pydantic-settings", specifier = ">=2.0" },
@@ -2488,16 +2488,16 @@ wheels = [
 
 [[package]]
 name = "pulumi-azure-native"
-version = "2.92.3"
+version = "3.32.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "parver" },
     { name = "pulumi" },
     { name = "semver" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/2b/df/3365c8b0f6849041cead86c7feb8c2c166a61e3b4d1b5d16df1d215b1011/pulumi_azure_native-2.92.3.tar.gz", hash = "sha256:9a4ce72605f76da4d0b16a8f6e68a4c68e9c06ffbcaba88973188fc6a95b4710", size = 67374420, upload-time = "2026-06-03T22:41:56.527Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/27/43/476d34860f6ebe31acf598a39198e4a1aafa59ce98e6274db6d72ad618c6/pulumi_azure_native-3.32.2.tar.gz", hash = "sha256:b86e63cb34231592f52d471affe9897fd303e2403113318a103429690ddea1ea", size = 12870687, upload-time = "2026-12-14T22:23:33.751Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1f/2f/d389908fb85949f0108d9d6cabc44e0e05cdf4a839fc08ef5da4f514b53e/pulumi_azure_native-2.92.3-py3-none-any.whl", hash = "sha256:f982b9048b5c7f60cc009f45e5b3a54b008c9c865803d6cf34e1b9913f23a250", size = 108835501, upload-time = "2026-06-03T22:41:46.516Z" },
+    { url = "https://files.pythonhosted.org/packages/6c/c3/53814e05c0a55ee672f145f21ddd9112854ae1e6aa419cb2b84119dffbed/pulumi_azure_native-3.32.2-py3-none-any.whl", hash = "sha256:3f75279807eeea2c343eb21a726867139789e77135756d9bd6a57aebb498fb24", size = 21644061, upload-time = "2026-12-14T22:23:29.96Z" },
 ]
 
 [[package]]
