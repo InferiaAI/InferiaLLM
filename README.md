@@ -2,6 +2,8 @@
 
 InferiaLLM is a self-hosted platform that helps data centers, GPU cloud providers and enterprises serve large language models at scale. Connect your GPUs and deploy models behind one API. Keep access private, sell inference directly to customers or distribute it through third-party routers.
 
+![InferiaLLM connects your GPU servers to private apps, direct customers and third-party routers.](https://raw.githubusercontent.com/InferiaAI/InferiaLLM/main/docs/inference.svg)
+
 [Try without a GPU](https://github.com/InferiaAI/InferiaLLM/blob/main/docs/operations/simulation.md#interactive-preview) · [Operator guides](https://github.com/InferiaAI/InferiaLLM/tree/main/docs) · [Architecture](https://github.com/InferiaAI/InferiaLLM/blob/main/docs/architecture.md) · [Releases](https://github.com/InferiaAI/InferiaLLM/releases)
 
 ## Quick start
