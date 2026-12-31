@@ -35,6 +35,12 @@ describe("formatBpsTick", () => {
     expect(formatBpsTick("2048")).toBe("2.0 KiB/s");
     expect(formatBpsTick(0)).toBe("0 B/s");
   });
+
+  it("does not report missing or non-scalar tooltip data as zero traffic", () => {
+    expect(formatBpsTick(undefined)).toBe("—");
+    expect(formatBpsTick([1024, 2048])).toBe("—");
+    expect(formatBpsTick("unknown")).toBe("—");
+  });
 });
 
 const sample = (over: Partial<NodeMetricsSample>): NodeMetricsSample => ({

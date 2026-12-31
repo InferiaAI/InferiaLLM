@@ -263,6 +263,13 @@ async def auth_middleware(request: Request, call_next):
     # standalone (un-mounted) mode root_path is '' and route_path == url.path.
     route_path = _route_path(request)
 
+    # Trusted, installed extensions can own authentication for exact routes.
+    # A wildcard exemption would also expose their operator-only endpoints.
+    app_state = getattr(request.scope.get("app"), "state", None)
+    routes = getattr(app_state, "extension_public_routes", ())
+    if (request.method, route_path) in routes:
+        return await call_next(request)
+
     # Also skip auth for WebSocket endpoint path
     if route_path.startswith("/deployment/ws"):
         return await call_next(request)
@@ -279,11 +286,6 @@ async def auth_middleware(request: Request, call_next):
     # via these paths and carry no dashboard JWT.  The orchestration service's
     # InternalAuthMiddleware provides the trust boundary on the other side.
     if route_path.startswith("/hf/") or route_path.startswith("/v2/"):
-        return await call_next(request)
-
-    # Skip user-auth for llmfit sidecar — it's an internal model-fit
-    # calculation service with no user-specific data.
-    if route_path.startswith("/v1/llmfit/"):
         return await call_next(request)
 
     # Skip auth for public endpoints

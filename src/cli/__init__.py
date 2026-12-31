@@ -1,5 +1,7 @@
 import argparse
 import sys
+import signal
+from multiprocessing.connection import wait
 import os
 import shutil
 import subprocess
@@ -8,24 +10,6 @@ import traceback
 from startup_ui import StartupUI
 from dotenv import load_dotenv, find_dotenv
 from common.service_ports import orchestration_http_url, depin_sidecar_port
-from inferiadocs import (
-    show_inferia,
-    show_api_gateway_docs,
-    show_inference_docs,
-    show_orchestration_docs,
-)
-
-
-KNOWN_COMMANDS = {
-    "init",
-    "models",
-    "start",
-    "migrate",
-    "write-dashboard-config",
-    "providers",
-    "worker",
-    "node",
-}
 
 
 def _load_env():
@@ -87,7 +71,7 @@ def run_orchestration_service(queue=None):
 
         if queue:
             queue.put(
-                ServiceStarted("Orchestration Service", detail="Listening on port 8080")
+                ServiceStarted("Orchestration Service", detail=orchestration_http_url())
             )
         start_api()
     except Exception as e:
@@ -165,14 +149,21 @@ def run_nosana_sidecar(queue=None, env: str = "production"):
         if queue:
             queue.put(ServiceStarting("nosana-sidecar"))
         if not os.path.isdir(node_modules):
-            if env == "dev":
-                print("[DePIN] Installing dependencies...")
-                subprocess.run(["npm", "install"], cwd=sidecar_dir, check=True)
-            else:
-                print("[DePIN] Installing production dependencies...")
-                subprocess.run(["npm", "install", "--omit=dev"], cwd=sidecar_dir, check=True)
+            if env != "dev":
+                raise RuntimeError("Rebuild the optional compute component before starting it")
+            subprocess.run(["npm", "ci"], cwd=sidecar_dir, check=True)
 
-        node_env = os.environ.copy()
+        # Keep database credentials, worker signing keys and unrelated provider
+        # settings out of the optional child process.
+        allowed = {
+            "PATH", "HOME", "TMPDIR", "LANG", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE",
+            "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "APP_PORT", "API_GATEWAY_URL",
+            "INTERNAL_API_KEY", "ORCHESTRATOR_URL", "DEPIN_SIDECAR_PORT",
+            "DEPLOYMENT_START_TIMEOUT_MS", "NOSANA_API_URL", "NOSANA_CLIENT_MANAGER_URL",
+            "NOSANA_INGRESS_DOMAIN", "SOLANA_RPC_URL",
+        }
+        node_env = {key: value for key, value in os.environ.items() if key in allowed}
+        node_env["NODE_ENV"] = "development" if env == "dev" else "production"
         # Unified single-port deployment mounts the gateway at /api on APP_PORT;
         # the sidecar must poll /api/internal/config/credentials or it hits the
         # SPA catch-all and loads no DePIN credentials. See
@@ -188,18 +179,31 @@ def run_nosana_sidecar(queue=None, env: str = "production"):
         node_env.setdefault("DEPIN_SIDECAR_PORT", depin_sidecar_port())
 
         print("[DePIN] Launching sidecar...")
-        cmd = ["npm", "run", "dev"] if env == "dev" else ["npm", "start"]
+        cmd = ["node", "dist/server.js"]
+        if env == "dev":
+            cmd = ["node", "node_modules/ts-node/dist/bin.js", "src/server.ts"]
 
-        subprocess.Popen(
-            cmd,
-            cwd=sidecar_dir,
-            env=node_env,
-        )
-        if queue:
-            queue.put(ServiceStarted("nosana-sidecar", "Node.js"))
+        # Keep this child alive for the supervisor, and reap Node on shutdown.
+        previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
+        try:
+            process = subprocess.Popen(cmd, cwd=sidecar_dir, env=node_env)
+            try:
+                if queue:
+                    queue.put(ServiceStarted("nosana-sidecar", "Node.js"))
+                raise SystemExit(process.wait())
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+        finally:
+            signal.signal(signal.SIGTERM, previous)
 
     except FileNotFoundError as e:
-        print("[Nosana] Error: 'npx' command not found. Ensure Node.js is installed.")
+        print("[Nosana] Error: missing Node.js runtime or build tool.")
         if queue:
             queue.put(ServiceFailed("nosana-sidecar", str(e)))
     except KeyboardInterrupt:
@@ -212,80 +216,6 @@ def run_nosana_sidecar(queue=None, env: str = "production"):
         print(f"[Nosana] Error: {e}")
         if queue:
             queue.put(ServiceFailed("nosana-sidecar", str(e)))
-
-
-def run_skypilot_server(queue=None):
-    """
-    Starts the SkyPilot API server (required for cloud provider orchestration).
-    Only starts if skypilot is installed.
-    """
-    from startup_events import ServiceStarting, ServiceStarted, ServiceFailed
-
-    try:
-        if queue:
-            queue.put(ServiceStarting("SkyPilot API Server"))
-
-        # Check if skypilot is installed
-        import importlib.util
-        if importlib.util.find_spec("sky") is None:
-            msg = "SkyPilot not installed. Skipping. Install with: pip install 'skypilot[gcp]'"
-            print(f"[SkyPilot] {msg}")
-            if queue:
-                queue.put(ServiceFailed("SkyPilot API Server", error=msg))
-            return
-
-        # Check if already running
-        import sky
-        try:
-            sky.status()
-            # If this succeeds, server is already running
-            print("[SkyPilot] API server already running.")
-            if queue:
-                queue.put(ServiceStarted("SkyPilot API Server", detail="Already running"))
-            return
-        except Exception:
-            pass
-
-        # Start the server
-        print("[SkyPilot] Starting API server...")
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "sky.api.cli", "start"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-
-        # Wait briefly for it to start
-        import time
-        time.sleep(5)
-
-        if proc.poll() is not None:
-            # Process exited, try alternative command
-            proc = subprocess.Popen(
-                ["sky", "api", "start"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            time.sleep(5)
-
-        if proc.poll() is None or proc.returncode == 0:
-            print("[SkyPilot] API server started successfully.")
-            if queue:
-                queue.put(ServiceStarted("SkyPilot API Server", detail="Running"))
-        else:
-            stderr = proc.stderr.read().decode() if proc.stderr else ""
-            if "already running" in stderr.lower():
-                print("[SkyPilot] API server already running.")
-                if queue:
-                    queue.put(ServiceStarted("SkyPilot API Server", detail="Already running"))
-            else:
-                print(f"[SkyPilot] Failed to start: {stderr}")
-                if queue:
-                    queue.put(ServiceFailed("SkyPilot API Server", error=stderr[:200]))
-
-    except Exception as e:
-        print(f"[SkyPilot] Error: {e}")
-        if queue:
-            queue.put(ServiceFailed("SkyPilot API Server", error=str(e)))
 
 
 def _set_unified_loopback_env(port: int) -> None:
@@ -316,7 +246,7 @@ def _sidecar_api_gateway_url(env: dict) -> str:
     mounted at ``/api`` on APP_PORT; WITHOUT the ``/api`` prefix the request
     falls through to the ``/`` SPA StaticFiles catch-all and returns HTML, so
     ``data.providers`` is undefined, the sidecar loads ZERO credentials, and
-    every DePIN provider (Nosana/Akash) reports ``disabled`` -> deploys 503
+    the optional sidecar reports ``disabled`` -> deploys 503
     with "Nosana Service '<name>' not initialized". An explicit API_GATEWAY_URL
     (split mode, where the gateway is a different host) is preserved.
     """
@@ -347,6 +277,8 @@ def run_unified_web(queue=None):
             port=port,
             log_level=gw.log_level.lower(),
             proxy_headers=gw.proxy_headers,
+            access_log=False,
+            timeout_graceful_shutdown=90,
         )
         fwd = getattr(gw, "forwarded_allow_ips", None)
         if fwd is not None:
@@ -362,18 +294,21 @@ def run_unified_web(queue=None):
         raise
 
 
+def _orchestration_process_specs():
+    from orchestration.provisioning.engine.registry import ADAPTER_REGISTRY
+
+    from orchestration.recipes import known_engines
+    known_engines()  # Validate overrides before starting either service.
+    processes = [("orchestration-api", run_orchestration_service)]
+    if os.environ.get("INFERIA_INPROC_DEPLOYMENT_WORKER", "1") == "0":
+        processes.append(("orchestration-worker", run_worker))
+    if any(c.CAPABILITIES.requires_sidecar for c in ADAPTER_REGISTRY.values()):
+        processes.append(("nosana-sidecar", run_nosana_sidecar))
+    return processes
+
+
 def _unified_process_specs():
-    """Return the declarative list of (name, target_callable) for the unified
-    start mode. Extract from run_all so the list is testable without spawning
-    any processes. The three separate web processes (api-gateway, inference,
-    dashboard) are collapsed into a single unified-web entry."""
-    return [
-        ("unified-web", run_unified_web),
-        ("orchestration-api", run_orchestration_service),
-        ("orchestration-worker", run_worker),
-        ("nosana-sidecar", run_nosana_sidecar),
-        ("skypilot-api", run_skypilot_server),
-    ]
+    return [("unified-web", run_unified_web), *_orchestration_process_specs()]
 
 
 def run_dashboard(queue=None):
@@ -450,53 +385,19 @@ def run_dashboard(queue=None):
             queue.put(ServiceFailed("Dashboard", str(e)))
 
 def build_dashboard():
-    """
-    Builds the Dashboard.
-    If src/dashboard doesn't exist, runs npm install and
-    npm run build in apps/dashboard, then copies the dist output to
-    src/dashboard.
-    """
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    dashboard_dest = os.path.join(base_dir, "dashboard")
+    """Build from the source checkout. Only replace assets after a successful build."""
+    from pathlib import Path
 
-    if os.path.isdir(dashboard_dest):
-        shutil.rmtree(dashboard_dest)
-        print(f"[inferia:init] Info: Dashboard directory already exists at {dashboard_dest}, rebuilding.")
+    base = Path(__file__).resolve().parents[1]
+    source = base.parent / "apps" / "dashboard"
+    if not (source / "package-lock.json").is_file():
+        raise RuntimeError("Dashboard source unavailable. Use an editable monorepo checkout for dev builds.")
+    subprocess.run(["npm", "ci"], cwd=source, check=True)
+    subprocess.run(["npm", "run", "build"], cwd=source, check=True)
+    if not (source / "dist" / "index.html").is_file():
+        raise RuntimeError("Dashboard build did not produce index.html")
+    shutil.copytree(source / "dist", base / "dashboard", dirs_exist_ok=True)
 
-    # Locate the apps/dashboard source directory
-    # base_dir is <repo>/src, walk up to repo root
-    repo_root = os.path.abspath(os.path.join(base_dir, "..", "..", ".."))
-    dashboard_src = os.path.join(repo_root, "apps", "dashboard")
-
-    if not os.path.isdir(dashboard_src):
-        print(f"[inferia:init] Error: Dashboard source directory not found at {dashboard_src}")
-        return
-
-    print(f"[inferia:init] Building Dashboard from {dashboard_src}")
-
-    try:
-        print("[inferia:init] Installing dashboard dependencies...")
-        subprocess.run(["npm", "install"], cwd=dashboard_src, check=True)
-
-        print("[inferia:init] Building dashboard...")
-        subprocess.run(["npm", "run", "build"], cwd=dashboard_src, check=True)
-
-        dist_dir = os.path.join(dashboard_src, "dist")
-        if not os.path.isdir(dist_dir):
-            print(f"[inferia:init] Error: Build output not found at {dist_dir}")
-            return
-
-        shutil.copytree(dist_dir, dashboard_dest)
-        print(f"[inferia:init] Dashboard built and copied to {dashboard_dest}")
-
-    except FileNotFoundError:
-        print(
-            "[inferia:init] Error: 'npm' command not found. Ensure Node.js is installed."
-        )
-    except subprocess.CalledProcessError as e:
-        print(f"[inferia:init] Dashboard build failed: {e}")
-    except Exception as e:
-        print(f"[inferia:init] Error building dashboard: {e}")
 
 def build_sidecar():
     """
@@ -518,7 +419,7 @@ def build_sidecar():
     try:
         if not os.path.isdir(node_modules):
             print("[inferia:init] Installing sidecar dependencies...")
-            subprocess.run(["npm", "install"], cwd=sidecar_dir, check=True)
+            subprocess.run(["npm", "ci"], cwd=sidecar_dir, check=True)
 
         print("[inferia:init] Building sidecar...")
         subprocess.run(["npm", "run", "build"], cwd=sidecar_dir, check=True)
@@ -562,9 +463,6 @@ def run_write_dashboard_config(dashboard_dir: str | None = None) -> None:
         "INFERENCE_URL": os.environ.get("DASHBOARD_INFERENCE_URL", "") or "/inf",
         "WEB_SOCKET_URL": os.environ.get("DASHBOARD_WEB_SOCKET_URL", "") or "",
         "SIDECAR_URL": os.environ.get("DASHBOARD_SIDECAR_URL", "") or "",
-        "LLMFIT_SERVER_URL": (
-            os.environ.get("DASHBOARD_LLMFIT_SERVER_URL", "") or "/api/v1/llmfit"
-        ),
         # Auth mode is runtime-configurable (not baked into the SPA build): the
         # dashboard reads AUTH_PROVIDER from this runtime config so a single image
         # serves local / oidc / inferiaauth. Falls back to VITE_AUTH_PROVIDER, then
@@ -594,8 +492,7 @@ def run_write_dashboard_config(dashboard_dir: str | None = None) -> None:
         f"(api_gateway_url={config['API_GATEWAY_URL']!r}, "
         f"inference_url={config['INFERENCE_URL']!r}, "
         f"web_socket_url={config['WEB_SOCKET_URL']!r}, "
-        f"sidecar_url={config['SIDECAR_URL']!r}, "
-        f"llmfit_url={config['LLMFIT_SERVER_URL']!r})"
+        f"sidecar_url={config['SIDECAR_URL']!r})"
     )
 
 
@@ -613,86 +510,57 @@ def run_init(env: str = "production"):
     init_databases()
     if env == "dev":
         build_dashboard()
-        build_sidecar()
+        if "nosana-sidecar" in dict(_orchestration_process_specs()):
+            build_sidecar()
     else:
         print("[inferia:init] Running in production mode: skipping builds.")
 
 
-def run_orchestration_stack(env: str = "production"):
-    """
-    Runs the full orchestration stack: API, Worker, and DePIN Sidecar.
-    """
+def _supervise(specs, env):
+    """Stop siblings on exit so a partial control plane cannot appear healthy."""
+    from common.service_ports import validate_listener_ports
+
+    names = {name for name, _ in specs}
+    validate_listener_ports(web="unified-web" in names, sidecar="nosana-sidecar" in names)
     queue = multiprocessing.Queue()
-    processes = [
-        multiprocessing.Process(
-            target=run_orchestration_service, name="orchestration-api", args=(queue,)
-        ),
-        multiprocessing.Process(
-            target=run_worker, name="orchestration-worker", args=(queue,)
-        ),
-        multiprocessing.Process(
-            target=run_nosana_sidecar, name="nosana-sidecar", args=(queue, env)
-        ),
-        multiprocessing.Process(
-            target=run_skypilot_server, name="skypilot-api", args=(queue,)
-        ),
-    ]
-
-    print("[CLI] Starting Orchestration Stack (API, Worker, DePIN Sidecar, SkyPilot)...")
-    for p in processes:
-        p.start()
-
+    children = []
+    previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
-        for p in processes:
-            p.join()
+        for name, target in specs:
+            args = (queue, env) if target is run_nosana_sidecar else (queue,)
+            child = multiprocessing.Process(target=target, name=name, args=args)
+            child.start()
+            children.append(child)
+        ui = StartupUI(queue, total=len(children))
+        ui.run(children)
+        ready = wait([child.sentinel for child in children])
+        stopped = next(child for child in children if child.sentinel in ready)
+        stopped.join()
+        raise SystemExit(f"{stopped.name} exited unexpectedly (code {stopped.exitcode})")
     except KeyboardInterrupt:
-        print("\n[CLI] Shutting down Orchestration Stack...")
-        for p in processes:
-            if p.is_alive():
-                p.terminate()
-        for p in processes:
-            p.join()
+        print("[CLI] Stopping InferiaLLM")
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        for child in children:
+            if child.is_alive():
+                child.terminate()
+        import time
+
+        deadline = time.monotonic() + 110
+        for child in children:
+            child.join(timeout=max(0, deadline - time.monotonic()))
+            if child.is_alive():
+                child.kill()
+                child.join()
+        queue.close()
+
+
+def run_orchestration_stack(env: str = "production"):
+    _supervise(_orchestration_process_specs(), env)
 
 
 def run_all(env: str = "production"):
-    # Run all services efficiently by spawning them as direct children.
-    # The process list is defined by _unified_process_specs() so it stays
-    # testable without spawning anything.
-    queue = multiprocessing.Queue()
-    specs = _unified_process_specs()
-    ui = StartupUI(queue, total=len(specs))
-
-    def _make_args(name: str) -> tuple:
-        # nosana-sidecar takes (queue, env); all others take (queue,)
-        if name == "nosana-sidecar":
-            return (queue, env)
-        return (queue,)
-
-    processes = [
-        multiprocessing.Process(target=target, name=name, args=_make_args(name))
-        for name, target in specs
-    ]
-
-    print("[CLI] Starting All Services...")
-    for p in processes:
-        p.start()
-
-    ui.run()  # Blocking call to run the UI
-
-    try:
-        for p in processes:
-            p.join()
-    except KeyboardInterrupt:
-        print("\n[CLI] Shutting down Inferia...")
-        for p in processes:
-            if p.is_alive():
-                p.terminate()
-        for p in processes:
-            p.join()
-
-
-def wants_help(flags: set[str]) -> bool:
-    return any(f.startswith(("-h", "--help", "help")) for f in flags)
+    _supervise(_unified_process_specs(), env)
 
 
 def main(argv=None):
@@ -700,10 +568,6 @@ def main(argv=None):
 
     if argv is None:
         argv = sys.argv[1:]
-
-    if not argv or argv[0] in ("help", "--help", "-h"):
-        show_inferia()
-        return
 
     parser = argparse.ArgumentParser(
         prog="inferiallm",
@@ -734,7 +598,6 @@ def main(argv=None):
             "api-gateway",
             "inference",
             "orchestration",
-            "skypilot",
         ],
         help="Service to start (default: all)",
     )
@@ -766,6 +629,8 @@ def main(argv=None):
     providers_sub = providers_parser.add_subparsers(
         dest="providers_action", required=True, help="Action"
     )
+
+    providers_sub.add_parser("enabled", help="Validate and print enabled compute plugins as JSON")
 
     # list
     list_p = providers_sub.add_parser("list", help="List provider credentials")
@@ -895,11 +760,8 @@ def main(argv=None):
     )
     cmp_p.add_argument(
         "--worker-image",
-        default="ghcr.io/inferiaai/inferia-worker:0.2.10",
-        help="Worker container image (full repository:tag). Published via the "
-             "InferiaAI/inferia-worker GitHub Action on v* tags. Note that "
-             "docker/metadata-action strips the leading 'v' from semver tags, "
-             "so git tag v0.2.10 produces GHCR tag 0.2.10.",
+        default=None,
+        help="Override the worker image selected by the control plane (repository:tag).",
     )
     cmp_p.add_argument(
         "--inference-port", type=int, default=8080,
@@ -1035,48 +897,22 @@ def main(argv=None):
     np_show.add_argument("--internal-api-key", default=None)
     np_show.add_argument("--org-id", default=None)
 
-    args, unknown = parser.parse_known_args(argv)
-
+    if not argv or argv == ["help"]:
+        parser.print_help()
+        return
+    args = parser.parse_args(argv)
     cmd = args.command
-    flags = set(unknown)
-
-    if cmd not in KNOWN_COMMANDS:
-        print(f"Unknown command: {cmd}")
-        print("Use 'inferiallm --help' to see available commands.")
-        sys.exit(1)
 
     try:
-        # --- Handle NEW Command Structure ---
         if cmd == "start":
-            service = getattr(args, "service", "all")
-            env = getattr(args, "env", "production")
-
-            if service == "all":
-                if wants_help(flags):
-                    show_inferia()
-                else:
-                    run_all(env=env)
-
-            elif service == "api-gateway":
-                if wants_help(flags):
-                    show_api_gateway_docs()
-                else:
-                    run_api_gateway_service()
-
-            elif service == "inference":
-                if wants_help(flags):
-                    show_inference_docs()
-                else:
-                    run_inference_service()
-
-            elif service == "orchestration":
-                if wants_help(flags):
-                    show_orchestration_docs()
-                else:
-                    run_orchestration_stack(env=env)
-
-            elif service == "skypilot":
-                run_skypilot_server()
+            if args.service == "all":
+                run_all(env=args.env)
+            elif args.service == "api-gateway":
+                run_api_gateway_service()
+            elif args.service == "inference":
+                run_inference_service()
+            elif args.service == "orchestration":
+                run_orchestration_stack(env=args.env)
 
         elif cmd == "init":
             env = getattr(args, "env", "production")
@@ -1090,6 +926,11 @@ def main(argv=None):
             run_write_dashboard_config(dashboard_dir=dashboard_dir)
 
         elif cmd == "providers":
+            if args.providers_action == "enabled":
+                import json
+                from orchestration.provisioning.engine.registry import get_provider_info
+                print(json.dumps(get_provider_info(), indent=2))
+                return
             from cli.providers import run_providers_command
             run_providers_command(args)
 

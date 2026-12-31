@@ -157,20 +157,26 @@ class Settings(BaseSettings):
 
     # Upstream Concurrency Guards
     upstream_global_max_in_flight: int = Field(
-        default=0,
+        default=0, ge=0,
         alias="UPSTREAM_GLOBAL_MAX_IN_FLIGHT",
         validation_alias="UPSTREAM_GLOBAL_MAX_IN_FLIGHT",
         description="0 disables global limit",
     )
     upstream_per_deployment_max_in_flight: int = Field(
-        default=100,
+        default=100, ge=0,
         alias="UPSTREAM_PER_DEPLOYMENT_MAX_IN_FLIGHT",
         validation_alias="UPSTREAM_PER_DEPLOYMENT_MAX_IN_FLIGHT",
     )
     upstream_slot_acquire_timeout_seconds: float = Field(
-        default=20.0,
+        default=20.0, ge=0, allow_inf_nan=False,
         alias="UPSTREAM_SLOT_ACQUIRE_TIMEOUT_SECONDS",
         validation_alias="UPSTREAM_SLOT_ACQUIRE_TIMEOUT_SECONDS",
+    )
+    upstream_max_queued: int = Field(
+        default=1024, ge=0, description="Maximum pending admissions per process, 0 to reject immediately."
+    )
+    upstream_per_deployment_max_queued: int = Field(
+        default=128, ge=0, description="Maximum pending admissions for one deployment per process."
     )
 
     # Upstream Security

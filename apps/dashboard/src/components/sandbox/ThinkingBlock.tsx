@@ -13,7 +13,7 @@ export function ThinkingBlock({ thinking }: { thinking: string | null | undefine
   if (!thinking || !thinking.trim()) return null;
 
   return (
-    <div className="mb-2 overflow-hidden rounded-lg border border-border/70 bg-muted/30">
+    <div className="mb-2 overflow-hidden border border-border/70 bg-muted/30">
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}

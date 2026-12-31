@@ -1,0 +1,227 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import DashboardLayout from "@/layouts/DashboardLayout";
+import DeploymentDetail from "../DeploymentDetail";
+import Sandbox from "../Sandbox";
+
+const get = vi.hoisted(() => vi.fn());
+let isSuperadmin = false;
+vi.mock("@/lib/api", () => ({
+  computeApi: { get }, managementApi: { get }, api: { get }, INFERENCE_URL: "/inf",
+}));
+vi.mock("@/context/AuthContext", () => ({
+  useAuth: () => ({
+    user: { email: "operator@example.org", totp_enabled: true },
+    isSuperadmin,
+    hasPermission: (permission: string) => ["deployment:list", "model:list"].includes(permission),
+  }),
+}));
+vi.mock("@/hooks/useExtensionPages", () => ({ useExtensionPages: () => ({ pages: [] }) }));
+vi.mock("@/hooks/useTheme", () => ({ useTheme: () => ({ theme: "light" }) }));
+vi.mock("@/components/sandbox/ChatInterface", () => ({
+  ChatInterface: ({ deployment }: { deployment: { id: string } }) => <div>Chat for {deployment.id}</div>,
+}));
+
+const deployment = {
+  deployment_id: "second", state: "READY", pool_provider: "managed", engine: "vllm",
+  model_name: "Customer support", replicas: 4, inference_model: "internal/model-7b",
+};
+const first = { ...deployment, deployment_id: "first", model_name: "First model" };
+
+function renderRoute(path: string) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={[path]}>
+        <Routes>
+          <Route path="/dashboard" element={<DashboardLayout />} />
+          <Route path="/dashboard/deployments/:id" element={<DeploymentDetail />} />
+          <Route path="/dashboard/sandbox" element={<Sandbox />} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+afterEach(() => vi.unstubAllGlobals());
+
+beforeEach(() => {
+  isSuperadmin = false;
+  get.mockReset().mockImplementation(async (path: string) => {
+    if (path === "/deployment/deployments") return { data: { deployments: [first, deployment] } };
+    if (path === "/deployment/pool/pool") return { data: { pool_name: "Managed pool" } };
+    if (path === "/deployment/status/first") return { data: first };
+    if (path === "/deployment/status/second") return { data: deployment };
+    if (path === "/inventory/providers") return { data: { providers: { managed: {
+      display_name: "Managed endpoints", description: "Attach a service", adapter_type: "cloud",
+      credential_mode: "operator", pool_mode: "direct", capabilities: { supports_log_streaming: false },
+    } } } };
+    throw new Error("Unexpected request " + path);
+  });
+});
+
+describe("deployment navigation", () => {
+  it("keeps build tools out of Monitor when the user cannot see Overview", () => {
+    renderRoute("/dashboard");
+    const build = within(screen.getByRole("navigation", { name: "Build navigation" }));
+    expect(build.getByRole("link", { name: "Sandbox" })).toHaveAttribute("href", "/dashboard/sandbox");
+    const monitor = within(screen.getByRole("navigation", { name: "Primary navigation" }));
+    expect(monitor.queryByRole("link", { name: "Overview" })).not.toBeInTheDocument();
+    expect(monitor.queryByRole("link", { name: "Sandbox" })).not.toBeInTheDocument();
+  });
+
+  it("hides the shared model cache from regular users with model list permission", () => {
+    renderRoute("/dashboard");
+    expect(screen.queryByRole("link", { name: /model cache/i })).not.toBeInTheDocument();
+  });
+
+  it("shows the model cache only under Administration for the superadmin", () => {
+    isSuperadmin = true;
+    renderRoute("/dashboard");
+    const admin = within(screen.getByRole("navigation", { name: "Settings navigation" }));
+    expect(admin.getByRole("link", { name: "Model cache" })).toHaveAttribute("href", "/dashboard/models");
+    const workspace = within(screen.getByRole("navigation", { name: "Primary navigation" }));
+    expect(workspace.queryByRole("link", { name: /models|cache/i })).not.toBeInTheDocument();
+  });
+
+  it("retries a status failure without falling back to partial deployment rows", async () => {
+    get.mockRejectedValueOnce({ response: { status: 503 } });
+    renderRoute("/dashboard/deployments/second");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load deployment status");
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText("Configuration")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("heading", { name: "Customer support" })).toBeInTheDocument();
+  });
+
+  it("reports a missing deployment only on 404", async () => {
+    get.mockRejectedValueOnce({ response: { status: 404 } });
+    renderRoute("/dashboard/deployments/second");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Deployment not found");
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText("Retry")).not.toBeInTheDocument();
+  });
+
+  it("rejects an unexpected deployment ID in a status response", async () => {
+    get.mockResolvedValueOnce({ data: first });
+    renderRoute("/dashboard/deployments/second");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load deployment status");
+    expect(screen.queryByText("First model")).not.toBeInTheDocument();
+  });
+
+  it("does not request a terminal stream for external endpoints, even on a deep link", async () => {
+    get.mockResolvedValueOnce({ data: {
+      ...deployment, pool_provider: null, pool_id: "", engine: "openai", configuration: { workload_type: "external" },
+    } });
+    renderRoute("/dashboard/deployments/second?tab=terminal");
+    expect(await screen.findByText("Status Overview")).toBeInTheDocument();
+    expect(screen.queryByText("Terminal Logs")).not.toBeInTheDocument();
+    expect(get).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps terminal logs available for worker deployments", async () => {
+    get.mockImplementation(async (path: string) => {
+      if (path === "/deployment/status/second") return { data: { ...deployment, pool_id: "pool", pool_provider: "on_prem" } };
+      if (path === "/deployment/pool/pool") return { data: { pool_name: "Workers" } };
+      if (path === "/inventory/providers") return { data: { providers: { worker: {
+        display_name: "Worker", description: "Registered host", adapter_type: "on_prem",
+        credential_mode: "none", pool_mode: "worker", capabilities: { supports_log_streaming: true },
+      } } } };
+      throw new Error("Unexpected request " + path);
+    });
+    renderRoute("/dashboard/deployments/second");
+    expect(await screen.findByRole("button", { name: "Terminal Logs" })).toBeInTheDocument();
+  });
+
+  it("renders the registered provider and replica count, then opens that deployment in Sandbox", async () => {
+    get.mockResolvedValueOnce({ data: { ...deployment, pool_id: "pool" } });
+    renderRoute("/dashboard/deployments/second");
+    expect(await screen.findByText("Managed endpoints")).toBeInTheDocument();
+    expect(screen.getByText("4")).toBeInTheDocument();
+    expect(screen.getByText("internal/model-7b")).toBeInTheDocument();
+    expect(screen.queryByText("RollingUpdate")).not.toBeInTheDocument();
+    expect(screen.queryByText("Terminal Logs")).not.toBeInTheDocument();
+    expect(screen.getByText(location.origin + "/inf/v1/chat/completions")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "Open in Sandbox" }));
+    expect(await screen.findByText("Chat for second")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Completions" })).not.toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Deployment" })).toHaveValue("second");
+  });
+
+  it("offers audio through Multi-model and keeps other Sandbox selections usable", async () => {
+    const audio = { ...first, model_type: "audio_generation", engine: "speaches" };
+    get.mockResolvedValueOnce({ data: { deployments: [audio, deployment] } })
+      .mockResolvedValueOnce({ data: audio });
+    renderRoute("/dashboard/sandbox?deployment=first");
+    expect(await screen.findByRole("link", { name: "Open Multi-model" })).toHaveAttribute("href", "/dashboard/multi-model");
+    expect(screen.queryByText("Chat for first")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByRole("combobox", { name: "Deployment" }), { target: { value: "second" } });
+    expect(await screen.findByText("Chat for second")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["image_generation", "images/generations"],
+    ["inference", "chat/completions"],
+  ])("uses the matching gateway route for an Omni %s deployment", async (type, route) => {
+    const omni = { ...first, model_type: type, engine: "vllm-omni", deployment_id: "omni-" + type };
+    get.mockResolvedValueOnce({ data: { deployments: [omni] } })
+      .mockResolvedValueOnce({ data: omni });
+    const request = vi.fn().mockResolvedValue(Response.json({
+      data: [{ b64_json: "YQ==" }], choices: [{ message: { content: "Done" } }],
+    }));
+    vi.stubGlobal("fetch", request);
+    renderRoute("/dashboard/sandbox");
+    fireEvent.change(await screen.findByLabelText("Image prompt"), { target: { value: "sunrise" } });
+    fireEvent.click(screen.getByRole("button", { name: "Generate" }));
+    expect(request.mock.calls[0][0]).toBe("/inf/v1/" + route);
+    const body = JSON.parse(request.mock.calls[0][1].body);
+    if (type === "image_generation") {
+      expect(body.prompt).toBe("sunrise");
+      expect(await screen.findByRole("img", { name: "Generated" })).toBeInTheDocument();
+    } else {
+      expect(body.messages).toEqual([{ role: "user", content: "sunrise" }]);
+      expect(await screen.findByText("Done")).toBeInTheDocument();
+    }
+  });
+
+  it("opens the exact linked embedding model beyond the first page", async () => {
+    const id = "0bfc8e2b-eae7-45b3-8f22-d9e48b918dba";
+    get.mockResolvedValueOnce({ data: { deployments: [first], total: 501 } })
+      .mockResolvedValueOnce({ data: { ...deployment, deployment_id: id, engine: "openai", model_type: "embedding" } });
+    renderRoute("/dashboard/sandbox?deployment=" + id);
+    expect(await screen.findByRole("textbox", { name: "Text to embed" })).toBeInTheDocument();
+    expect(get).toHaveBeenCalledWith("/deployment/status/" + id);
+    expect(screen.getByRole("combobox", { name: "Deployment" })).toHaveValue(id);
+    expect(screen.queryByText("Chat for first")).not.toBeInTheDocument();
+  });
+
+  it("never uses another deployment for a stopped link", async () => {
+    const id = "bb246564-bf69-4387-ba48-d48aa64705d9";
+    get.mockResolvedValueOnce({ data: { deployments: [first] } })
+      .mockResolvedValueOnce({ data: { ...deployment, deployment_id: id, state: "STOPPED" } });
+    renderRoute("/dashboard/sandbox?deployment=" + id);
+    expect(await screen.findByText("This deployment is unavailable")).toBeInTheDocument();
+    expect(screen.queryByText(/Chat for/)).not.toBeInTheDocument();
+  });
+
+  it("loads details for the first selection and waits for an explicit choice if a linked deployment disappeared", async () => {
+    const page = renderRoute("/dashboard/sandbox");
+    expect(await screen.findByText("Chat for first")).toBeInTheDocument();
+    expect(get).toHaveBeenCalledWith("/deployment/status/first");
+    page.unmount();
+    renderRoute("/dashboard/sandbox?deployment=removed");
+    expect(await screen.findByText("This deployment is unavailable")).toBeInTheDocument();
+    expect(screen.queryByText("Chat for first")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByRole("combobox", { name: "Deployment" }), { target: { value: "second" } });
+    expect(await screen.findByText("Chat for second")).toBeInTheDocument();
+  });
+
+  it("offers a route to deployments instead of an impossible selection in an empty sandbox", async () => {
+    get.mockResolvedValueOnce({ data: { deployments: [] } });
+    renderRoute("/dashboard/sandbox");
+    expect(await screen.findByRole("link", { name: "View deployments" })).toHaveAttribute("href", "/dashboard/deployments");
+    expect(screen.queryByText("Model Info")).not.toBeInTheDocument();
+  });
+});

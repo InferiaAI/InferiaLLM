@@ -5,8 +5,7 @@ Regression target: ollama deploys persist the real model tag in
 ``configuration.model_id`` (e.g. "gemma3:4b") with NO scheme, while the
 spec builders previously read only ``model.artifact_uri`` / ``artifact_uri`` /
 ``model_name`` — so they shipped the display name (e.g. "hjg"), which the
-worker's recipe rejected (no scheme) → deploy FAILED. See
-docs/plans/2026-05-31-deploy-ec2-visibility-modelload-delete.md.
+worker's recipe rejected (no scheme) → deploy FAILED.
 """
 from __future__ import annotations
 

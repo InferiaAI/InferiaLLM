@@ -1,7 +1,7 @@
 from fastapi import HTTPException
 from inference.client import api_gateway_client
 from inference.config import settings
-from common.circuit_breaker import circuit_breaker_registry
+from common.circuit_breaker import CircuitBreaker, circuit_breaker_registry
 from typing import Dict, Any, AsyncGenerator, Optional
 import json
 import logging
@@ -67,6 +67,7 @@ class GatewayService:
         # If endpoint already contains the full path, use it as-is
         if (
             endpoint.endswith("/chat/completions")
+            or (chat_path == "/v1/chat" and endpoint.endswith(chat_path))
             or endpoint.endswith("/messages")
             or endpoint.endswith("/embeddings")
             or endpoint.endswith("/images/generations")
@@ -140,6 +141,7 @@ class GatewayService:
         concurrency_key: str = "default",
         error_sink: Optional[Dict[str, Any]] = None,
         resolve_names: bool = True,
+        breaker: CircuitBreaker | None = None,
     ) -> AsyncGenerator[bytes, None]:
         adapter = get_adapter(engine)
         chat_path = adapter.get_chat_path()
@@ -155,7 +157,7 @@ class GatewayService:
             yield _upstream_error(error_sink, 500, "Invalid upstream configuration")
             return
 
-        breaker = circuit_breaker_registry.get_or_create(
+        breaker = breaker or circuit_breaker_registry.get_or_create(
             f"upstream:{concurrency_key}",
             failure_threshold=5,
             recovery_timeout=30.0,
@@ -172,29 +174,30 @@ class GatewayService:
 
         max_bytes = settings.upstream_max_response_bytes
         try:
-            # Acquire concurrency slot only for connection establishment,
-            # then release it so long-running streams don't cause
-            # head-of-line blocking for new requests.
+            # A live token stream consumes GPU capacity until its body ends.
+            # Also count it during decoding for the autoscaler's load gauges.
             async with upstream_concurrency_limiter.limit(concurrency_key):
                 request = client.build_request(
                     "POST", full_url, json=transformed_payload, headers=headers
                 )
                 response = await client.send(request, stream=True)
                 response.raise_for_status()
-            await breaker._record_success()
-            # Slot released — stream body without holding it
-            try:
-                total_bytes = 0
-                async for chunk in response.aiter_raw():
-                    total_bytes += len(chunk)
-                    if total_bytes > max_bytes:
-                        yield _upstream_error(
-                            error_sink, 502, "Upstream response exceeded size limit"
-                        )
-                        return
-                    yield chunk
-            finally:
-                await response.aclose()
+                try:
+                    total_bytes = 0
+                    async for chunk in response.aiter_raw():
+                        total_bytes += len(chunk)
+                        if total_bytes > max_bytes:
+                            yield _upstream_error(
+                                error_sink, 502, "Upstream response exceeded size limit"
+                            )
+                            return
+                        yield chunk
+                    await breaker._record_success()
+                finally:
+                    await response.aclose()
+        except HTTPException as e:
+            # Local admission failure, independent of the selected worker.
+            yield _upstream_error(error_sink, e.status_code, "Upstream capacity unavailable")
         except httpx.HTTPStatusError as e:
             # A 4xx is about this request, not the upstream's health.
             if e.response.status_code >= 500:
@@ -299,6 +302,7 @@ class GatewayService:
         timeout: float = None,
         transform_response: bool = True,
         resolve_names: bool = True,
+        breaker: CircuitBreaker | None = None,
     ) -> Dict:
         adapter = get_adapter(engine)
         # Use custom path if provided, otherwise use adapter's chat path
@@ -318,7 +322,7 @@ class GatewayService:
         transformed_payload = adapter.transform_request(payload)
         max_bytes = settings.upstream_max_response_bytes
 
-        breaker = circuit_breaker_registry.get_or_create(
+        breaker = breaker or circuit_breaker_registry.get_or_create(
             f"upstream:{concurrency_key}",
             failure_threshold=5,
             recovery_timeout=30.0,

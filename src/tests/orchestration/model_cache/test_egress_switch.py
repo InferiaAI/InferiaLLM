@@ -98,6 +98,16 @@ def _clean():
     deps._reset()
 
 
+@pytest.mark.asyncio
+async def test_offline_preflight_skips_docker_hub(tmp_path, monkeypatch):
+    from orchestration.models.model_deployment import preflight
+
+    _configure(tmp_path)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: pytest.fail("registry request"))
+    check = await preflight.check_docker_image_exists("docker.io/org/image:1")
+    assert check.skipped
+
+
 class TestTheSetting:
     """An empty mirror base leaves the mirror dormant, so declaring no egress
     without one would send every worker to an origin it cannot reach."""

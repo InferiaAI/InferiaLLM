@@ -2,9 +2,6 @@ from uuid import UUID
 from datetime import datetime, timedelta, timezone
 import grpc
 import logging
-import uuid as uuid_module
-import asyncio
-from typing import Optional
 from orchestration.v1 import compute_pool_pb2, compute_pool_pb2_grpc
 
 
@@ -42,7 +39,8 @@ class ComputePoolManagerService(compute_pool_pb2_grpc.ComputePoolManagerServicer
             adapter = get_adapter(request.provider)
             capabilities = adapter.get_capabilities()
         except ValueError:
-            logger.warning(f"No adapter found for provider '{request.provider}'")
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "Unknown or disabled compute provider")
+            return
 
         pool_type = (
             "cluster" if capabilities and capabilities.supports_cluster_mode else "job"
@@ -61,7 +59,6 @@ class ComputePoolManagerService(compute_pool_pb2_grpc.ComputePoolManagerServicer
         region_constraint = (
             list(request.region_constraint) if request.region_constraint else []
         )
-        use_spot = request.use_spot if hasattr(request, "use_spot") else False
         gpu_count = request.gpu_count if hasattr(request, "gpu_count") and request.gpu_count > 0 else 1
 
         pool_data = {
@@ -93,8 +90,6 @@ class ComputePoolManagerService(compute_pool_pb2_grpc.ComputePoolManagerServicer
                 return
             pool_data["provider_credential_name"] = request.provider_credential_name
 
-        # Create pool in DB FIRST
-        # Create pool in DB FIRST
         # is_active=True means 'exists/not deleted' in this system
         pool_data["is_active"] = True
         pool_data["lifecycle_state"] = "running"
@@ -110,106 +105,13 @@ class ComputePoolManagerService(compute_pool_pb2_grpc.ComputePoolManagerServicer
                 return
             raise e
 
-        # Handle provisioning
-        if (
-            pool_type == "cluster"
-            and adapter
-            and capabilities
-            and capabilities.supports_cluster_mode
-            # AWS provisioning runs via /createpool's _kick_aws_provision
-            # so a per-call adapter instance gets the progress writer and
-            # owns its own asyncpg connection. Running this gRPC-side
-            # cluster task in parallel would race on the same Pulumi stack
-            # and emit no progress events.
-            and request.provider != "aws"
-        ):
-            # Background the provisioning for cluster-based providers
-            asyncio.create_task(
-                self._provision_cluster_task(
-                    pool_id=pool_id,
-                    pool_name=request.pool_name,
-                    org_id=request.owner_id,
-                    adapter=adapter,
-                    gpu_type=(
-                        request.allowed_gpu_types[0]
-                        if request.allowed_gpu_types
-                        else "A100"
-                    ),
-                    gpu_count=gpu_count,
-                    region=region_constraint[0] if region_constraint else None,
-                    use_spot=use_spot,
-                    provider_name=request.provider,
-                    provider_credential_name=request.provider_credential_name,
-                )
-            )
-
-            # Return immediately for clusters
-            return compute_pool_pb2.PoolResponse(
-                pool_id=str(pool_id),
-                pool_name=request.pool_name,
-                provider=request.provider,
-                is_active=True,
-            )
-
-        # For job-based providers, we are done
+        # Creating a pool is metadata only. Deployment owns provisioning.
         return compute_pool_pb2.PoolResponse(
             pool_id=str(pool_id),
             pool_name=request.pool_name,
             provider=request.provider,
             is_active=True,
         )
-
-    async def _provision_cluster_task(
-        self,
-        pool_id: uuid_module.UUID,
-        pool_name: str,
-        org_id: str,
-        adapter,
-        gpu_type: str,
-        gpu_count: int,
-        region: Optional[str],
-        use_spot: bool,
-        provider_name: str,
-        provider_credential_name: Optional[str],
-    ):
-        """Background task to provision a cluster and update the pool record.
-
-        pool_id and org_id are passed to provision_cluster as kwargs so
-        adapters that need them (e.g. Pulumi adapters that mint a
-        bootstrap_token tied to the pool) can use them. Older adapters
-        that ignore unknown kwargs still work."""
-        try:
-            logger.info(f"Provisioning cluster for pool '{pool_name}' (ID: {pool_id}), gpu_count={gpu_count}")
-
-            # Load provider config from DB and apply credentials
-            db_config = await self.repo.get_provider_config(provider_name)
-            if db_config and hasattr(adapter, 'apply_config'):
-                adapter.apply_config(db_config)
-
-            cluster_name = f"inferia-{provider_name}-{uuid_module.uuid4().hex[:8]}"
-
-            cluster_info = await adapter.provision_cluster(
-                cluster_name=cluster_name,
-                gpu_type=gpu_type,
-                gpu_count=gpu_count,
-                region=region,
-                use_spot=use_spot,
-                provider_credential_name=provider_credential_name,
-                pool_id=str(pool_id),
-                org_id=org_id,
-            )
-
-            cluster_id = cluster_info["cluster_id"]
-            await self.repo.update_pool_cluster_id(pool_id, cluster_id)
-            # await self.repo.set_pool_active(pool_id, True) # Already True
-
-            logger.info(
-                f"Cluster '{cluster_id}' provisioned successfully for pool '{pool_name}'"
-            )
-
-        except Exception as e:
-            logger.error(f"Failed to provision cluster for pool '{pool_name}': {e}")
-            # We don't mark as inactive here for now, but we could add a state field later
 
     async def UpdatePool(self, request, context):
         await self.repo.update_pool(

@@ -5,7 +5,7 @@
  * orchestration service's /v1/nodes/<path> router.
  */
 
-import { computeApi } from "@/lib/api";
+import { computeApi, toWsUrl } from "@/lib/api";
 
 export interface NodeView {
   id: string;
@@ -88,50 +88,34 @@ export async function deleteNode(nodeId: string): Promise<DeleteNodeResult> {
   return { terminating: false };
 }
 
-/**
- * Log-stream descriptor returned by GET /v1/nodes/{id}/log-stream.
- *
- * - Worker nodes resolve to the worker control-channel logs WS.
- * - DePIN nodes (nosana/akash) resolve to the deployment WS sidecar, whose
- *   `ws_url` already carries the `/api` prefix.
- * - Before a provider job is assigned the backend returns `{ error }`.
- */
+/** Stream descriptor supplied by a provider through the gateway. */
 export interface NodeLogStream {
   ws_url?: string;
   provider?: string;
   subscription?: Record<string, unknown>;
   error?: string;
+  message?: string;
+  supported?: boolean;
+  streaming_supported?: boolean;
+}
+
+export function logStreamUrl(stream: NodeLogStream): string {
+  if (stream.supported === false || stream.streaming_supported === false) {
+    throw new Error(stream.message || "This provider does not support live logs.");
+  }
+  if (stream.error) throw new Error(stream.error);
+  const path = stream.ws_url;
+  if (!path) throw new Error("No live log stream is available.");
+  if (/^(?:http|ws)s?:\/\//.test(path)) return path.replace(/^http/, "ws");
+
+  // A path can already contain the gateway mount. Resolve it against the
+  // configured gateway host, including for a split dashboard and API.
+  const gateway = new URL(toWsUrl("/"));
+  if (path.startsWith(gateway.pathname)) return gateway.origin + path;
+  return toWsUrl(path.startsWith("/") ? path : "/" + path);
 }
 
 export async function getNodeLogStream(nodeId: string): Promise<NodeLogStream> {
   const res = await computeApi.get<NodeLogStream>(`/nodes/${nodeId}/log-stream`);
-  return res.data;
-}
-
-/**
- * DePIN (nosana/akash) instance details returned by
- * GET /v1/nodes/{id}/depin-details. Any field may be null until the
- * provider job has been scheduled and its addresses resolved.
- */
-export interface DepinDetails {
-  provider: string | null;
-  job_address: string | null;
-  node_address: string | null;
-  deployment_address: string | null;
-  run_address: string | null;
-  market: string | null;
-  service_url: string | null;
-  image: string | null;
-  mode: string | null;
-  tx: string | null;
-  provider_credential_name: string | null;
-  gpu_total: number | null;
-  price: string | null;
-  job_state: string | null;
-  created_at: string | null;
-}
-
-export async function getDepinDetails(nodeId: string): Promise<DepinDetails> {
-  const res = await computeApi.get<DepinDetails>(`/nodes/${nodeId}/depin-details`);
   return res.data;
 }

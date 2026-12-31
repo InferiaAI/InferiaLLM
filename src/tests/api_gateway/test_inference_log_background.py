@@ -99,6 +99,7 @@ class TestPersistLogBackground:
 
         mock_enc = MagicMock()
         mock_enc.encrypt.return_value = "encrypted_blob"
+        mock_session.scalars.return_value = ["dep-1"]
 
         orig_available = router.encryption_available
         orig_service = router.encryption_service
@@ -194,3 +195,28 @@ async def test_the_request_id_is_stored_on_the_row():
         await _persist_log_background(_make_log_data(), "log-no-rid")
 
     assert [row.request_id for row in added] == ["trace-42", None]
+
+
+def test_no_plaintext_fallback_when_encryption_is_unavailable(monkeypatch):
+    from api_gateway.gateway import router
+
+    monkeypatch.setattr(router, "encryption_available", False)
+    record = router.prepare_inference_log(_make_log_data(), "redacted")
+    assert record.request_payload is None
+    assert record.total_tokens == 15
+
+
+def test_client_ip_protected_on_ingestion_and_before_shared_write(monkeypatch):
+    from api_gateway.gateway.router import prepare_inference_log
+    from api_gateway.schemas.logging import AuditLogCreate
+
+    monkeypatch.setenv("INFERIA_LOG_CLIENT_IPS", "true")
+    captured = _make_log_data(request_payload=None)
+    assert prepare_inference_log(captured, "enabled").ip_address == "1.2.3.4"
+    monkeypatch.delenv("INFERIA_LOG_CLIENT_IPS")
+    assert _make_log_data().ip_address is None
+    row = prepare_inference_log(captured, "queued")
+    assert row.ip_address is None
+    assert row.total_tokens == 15
+    audit = AuditLogCreate(action="user.login", ip_address="1.2.3.4")
+    assert audit.ip_address == "1.2.3.4"

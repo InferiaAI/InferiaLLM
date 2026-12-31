@@ -1,0 +1,10 @@
+# Apply in the dedicated serving namespace as a cluster operator.
+# Match requests.<gpu_resource> to vllm-profile.yaml. Budget all deployments
+# together, including fixed replicas and concurrent KEDA scale-outs.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: inferia-gpu-budget
+spec:
+  hard:
+    requests.nvidia.com/gpu: "4"

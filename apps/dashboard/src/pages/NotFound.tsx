@@ -22,12 +22,10 @@ export default function NotFound() {
             <ArrowLeft className="mr-2 h-4 w-4" />
             Go Back
           </Button>
-          <Button asChild>
-            <Link to="/dashboard">
+          <Link to="/dashboard" className="inline-flex items-center rounded-md px-4 py-2 text-sm font-medium bg-ember-600 text-white hover:bg-ember-700">
               <Home className="mr-2 h-4 w-4" />
               Dashboard
-            </Link>
-          </Button>
+          </Link>
         </div>
       </div>
     </div>

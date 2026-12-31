@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react"
+import { useState } from "react"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { Save } from "lucide-react"
 import { toast } from "sonner"
 import api from "@/lib/api"
@@ -7,63 +8,60 @@ interface DeploymentRateLimitProps {
     deploymentId: string
 }
 
-interface ConfigResponse {
-    policy_type: string
-    config_json: Record<string, any>
-    updated_at?: string
-}
-
-const DEFAULT_CONFIG = { enabled: true, rpm: 60 }
+type RateLimit = { enabled: boolean; rpm?: number }
 
 export default function DeploymentRateLimit({ deploymentId }: DeploymentRateLimitProps) {
-    const [loading, setLoading] = useState(false)
-    const [jsonInput, setJsonInput] = useState("{}")
-    const [dbConfig, setDbConfig] = useState<ConfigResponse | null>(null)
+    return <RateLimitEditor key={deploymentId} deploymentId={deploymentId} />
+}
 
-    const fetchConfig = async () => {
-        setLoading(true)
-        try {
-            const { data } = await api.get(`/management/config/rate_limit?deployment_id=${deploymentId}`)
+function RateLimitEditor({ deploymentId }: DeploymentRateLimitProps) {
+    const client = useQueryClient()
+    const queryKey = ["deployment-rate-limit", deploymentId]
+    const [draft, updateConfig] = useState<RateLimit | null>(null)
+    const [saving, setSaving] = useState(false)
+    const policy = useQuery({
+        queryKey,
+        enabled: !!deploymentId,
+        retry: false,
+        gcTime: 0,
+        queryFn: async ({ signal }): Promise<RateLimit> => {
+            const { data } = await api.get<{ config_json: Partial<RateLimit> }>("/management/config/rate_limit", {
+                params: { deployment_id: deploymentId }, signal,
+            })
+            const config = data?.config_json
+            if (!config || typeof config !== "object" || Array.isArray(config) ||
+                (config.enabled !== undefined && typeof config.enabled !== "boolean")) {
+                throw new Error("Invalid rate limit policy")
+            }
+            return { ...config, enabled: config.enabled ?? Number(config.rpm) > 0 }
+        },
+    })
+    if (policy.isError) return (
+        <p role="alert">Could not load the rate limit. <button className="underline" disabled={policy.isFetching}
+            onClick={() => void policy.refetch()}>Retry</button></p>
+    )
+    if (!policy.data) return <p role="status">Loading rate limit…</p>
 
-            const config = (data.config_json && Object.keys(data.config_json).length > 0)
-                ? data.config_json
-                : DEFAULT_CONFIG
-
-            if (config.enabled === undefined) config.enabled = true
-
-            setDbConfig(data)
-            setJsonInput(JSON.stringify(config, null, 2))
-        } catch (error) {
-            setJsonInput(JSON.stringify(DEFAULT_CONFIG, null, 2))
-            setDbConfig(null)
-        } finally {
-            setLoading(false)
-        }
-    }
-
-    useEffect(() => {
-        if (deploymentId) fetchConfig()
-    }, [deploymentId])
-
+    const config = draft ?? policy.data
+    const valid = !config.enabled || (Number.isSafeInteger(config.rpm) && Number(config.rpm) > 0)
+    const loading = policy.isFetching || saving
     const handleSave = async () => {
+        if (!draft || !valid || loading) return
+        setSaving(true)
         try {
-            const parsed = JSON.parse(jsonInput)
             await api.post("/management/config", {
                 policy_type: "rate_limit",
                 deployment_id: deploymentId,
-                config_json: parsed
+                config_json: config,
             })
-            toast.success("Configuration updated successfully")
-            setDbConfig({ ...dbConfig!, config_json: parsed, policy_type: "rate_limit" })
-        } catch (e) {
-            console.error(e)
-            toast.error("Invalid JSON format")
+            client.setQueryData(queryKey, config)
+            updateConfig(null)
+            toast.success("Rate limit saved")
+        } catch {
+            toast.error("Could not save the rate limit.")
+        } finally {
+            setSaving(false)
         }
-    }
-
-    const config = JSON.parse(jsonInput)
-    const updateConfig = (newConfig: any) => {
-        setJsonInput(JSON.stringify(newConfig, null, 2))
     }
 
     return (
@@ -75,6 +73,7 @@ export default function DeploymentRateLimit({ deploymentId }: DeploymentRateLimi
                     </h3>
                     <button
                         onClick={handleSave}
+                        disabled={loading || !draft || !valid}
                         className="flex items-center gap-2 bg-primary text-primary-foreground px-4 py-2 rounded-md text-sm font-medium hover:bg-primary/90 transition-colors"
                     >
                         <Save className="w-4 h-4" /> Save Changes
@@ -85,12 +84,14 @@ export default function DeploymentRateLimit({ deploymentId }: DeploymentRateLimi
                     <div className="flex items-center justify-between p-4 bg-muted/30 rounded-lg border">
                         <div>
                             <div className="font-medium text-sm">Enable Rate Limiting</div>
-                            <div className="text-xs text-muted-foreground">Restrict RPM per API key or IP</div>
+                            <div className="text-xs text-muted-foreground">Limit requests across this deployment.</div>
                         </div>
                         <label className="relative inline-flex items-center cursor-pointer">
                             <input
                                 type="checkbox"
                                 className="sr-only peer"
+                                aria-label="Enable rate limiting"
+                                disabled={loading}
                                 checked={config.enabled}
                                 onChange={(e) => updateConfig({ ...config, enabled: e.target.checked })}
                             />
@@ -100,15 +101,16 @@ export default function DeploymentRateLimit({ deploymentId }: DeploymentRateLimi
 
                     {config.enabled && (
                         <div className="grid gap-2">
-                            <label className="text-sm font-medium">Requests Per Minute (RPM)</label>
+                            <label htmlFor="deployment-rpm" className="text-sm font-medium">Requests Per Minute (RPM)</label>
                             <input
                                 type="number"
                                 className="flex h-10 w-full rounded-md border border-input bg-card text-foreground px-3 py-2 text-sm ring-offset-background placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
-                                value={config.rpm}
-                                onChange={(e) => updateConfig({ ...config, rpm: parseInt(e.target.value) })}
+                                id="deployment-rpm" disabled={loading} aria-invalid={!valid}
+                                value={config.rpm ?? ""}
+                                onChange={(e) => updateConfig({ ...config, rpm: e.target.value ? e.target.valueAsNumber : undefined })}
                                 min={1}
                             />
-                            <p className="text-xs text-muted-foreground">Global limit applied to this deployment endpoint.</p>
+                            <p className="text-xs text-muted-foreground">Enter a positive whole number.</p>
                         </div>
                     )}
                 </div>

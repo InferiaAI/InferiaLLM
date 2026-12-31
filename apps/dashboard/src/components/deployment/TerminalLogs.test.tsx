@@ -7,7 +7,7 @@
  * `new WebSocket(url)`.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, act } from "@testing-library/react";
+import { render, screen, act } from "@testing-library/react";
 
 // ── WebSocket stub ────────────────────────────────────────────────────────────
 const capturedWsUrls: string[] = [];
@@ -78,6 +78,19 @@ describe("TerminalLogs — WS URL resolution", () => {
 
   afterEach(() => {
     window.WebSocket = origWS;
+  });
+
+  it("loads the saved snapshot when the adapter has no live stream", async () => {
+    const { computeApi } = await import("@/lib/api");
+    const { default: TerminalLogs } = await import("./TerminalLogs");
+    vi.mocked(computeApi.get)
+      .mockResolvedValueOnce({ data: { supported: false, message: "Live logs unavailable" } })
+      .mockResolvedValueOnce({ data: { logs: ["first", { message: "finished" }] } });
+    render(<TerminalLogs deploymentId="dep-1" />);
+    expect(await screen.findByText("Saved logs")).toBeInTheDocument();
+    expect(screen.getByText("first finished")).toBeInTheDocument();
+    expect(computeApi.get).toHaveBeenLastCalledWith("/deployment/logs/dep-1/persisted");
+    expect(capturedWsUrls).toHaveLength(0);
   });
 
   it("builds an absolute ws:// URL from a relative ws_url starting with /", async () => {

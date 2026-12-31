@@ -121,6 +121,7 @@ Thumbs.db
 *.swo
 
 # --- Project Specific ---
+/deploy/recipes/hosted.yaml
 test.py
 verify_integrated_flow.py
 seed_db.py
@@ -130,8 +131,6 @@ sync_package.sh
 apps/docs
 
 *.bin
-chroma_db
-dist/
 sync_dashboard.sh
 
 chroma_db

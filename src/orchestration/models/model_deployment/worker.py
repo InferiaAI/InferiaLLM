@@ -2,7 +2,7 @@ import logging
 from uuid import UUID
 
 from orchestration.scheduling.placement_scoring import score_node
-from orchestration.provisioning.engine.registry import get_adapter
+from orchestration.provisioning.engine.registry import get_adapter, is_direct_provision_provider, is_ephemeral_provider
 from orchestration.repositories.model_deployment_repo import ENDED_STATES
 
 log = logging.getLogger(__name__)
@@ -114,7 +114,7 @@ class ModelDeploymentWorker:
             except Exception as e:
                 log.warning(f"Could not get adapter for {pool['provider']}: {e}")
 
-        # Check if this is a cluster-based pool (e.g., SkyPilot)
+        # Check if this is a cluster-based pool
         is_cluster_pool = pool and pool.get("pool_type") == "cluster"
         cluster_id = pool.get("cluster_id") if pool else None
 
@@ -122,7 +122,7 @@ class ModelDeploymentWorker:
         registered_node_id = None
 
         # ------------------------------------
-        # CLUSTER-BASED DEPLOYMENT (SkyPilot)
+        # CLUSTER-BASED DEPLOYMENT
         # ------------------------------------
         if (
             is_cluster_pool
@@ -156,8 +156,12 @@ class ModelDeploymentWorker:
                 if d.get("engine"):
                     metadata["engine"] = d["engine"]
 
-                # Get image from metadata or use default
-                image = metadata.get("image", "vllm/vllm:latest")
+                # A cluster must run the selected engine, including on legacy deployments.
+                from orchestration.recipes import resolve
+
+                image = metadata.get("image") or resolve(metadata.get("engine"), "gpu").image
+                if not image:
+                    raise ValueError("Choose a recipe with an engine image for this cluster")
 
                 # Prepare ports (handle both 'ports' and 'expose' keys)
                 ports = metadata.get("ports") or metadata.get("expose") or [{"port": 8000, "type": "http"}]
@@ -255,7 +259,7 @@ class ModelDeploymentWorker:
                 return
 
         # ------------------------------------
-        # JOB-BASED DEPLOYMENT (Nosana, Akash) or PLACEMENT
+        # JOB-BASED DEPLOYMENT (Nosana) or PLACEMENT
         # ------------------------------------
 
         node_spec = None
@@ -367,11 +371,8 @@ class ModelDeploymentWorker:
                 # than an opaque NotImplementedError that leaks into the outer
                 # except and produces a cryptic error_message.
                 # ----------------------------------------------------------
-                _RECONCILER_MANAGED_PROVIDERS = frozenset(
-                    {"aws", "gcp", "azure", "on_prem", "worker"}
-                )
                 _provider = pool.get("provider", "")
-                if _provider in _RECONCILER_MANAGED_PROVIDERS:
+                if not is_direct_provision_provider(_provider):
                     _msg = (
                         f"resume/auto-provision for provider '{_provider}' must go "
                         "through the pool-first reconciler (POST /deployment/start or "
@@ -394,7 +395,7 @@ class ModelDeploymentWorker:
                 # attach_runtime → update_state RUNNING) is superseded by
                 # direct_provision.provision_direct_node, which is the LIVE
                 # path invoked from place_and_provision on both POST /deploy and
-                # POST /start for nosana/akash/k8s providers (via the
+                # POST /start for nosana/k8s providers (via the
                 # _provisioning_route "direct_adapter" arm, T4).
                 #
                 # Liveness: the model.deploy.requested stream is published by
@@ -623,17 +624,6 @@ class ModelDeploymentWorker:
             if not await self._set_state(deployment_id, "FAILED", error_message=str(e)):
                 log.info(f"Skipping FAILED state update for {deployment_id}: it already ended")
 
-    # Providers whose nodes are owned by the pool-first reconciler. For these,
-    # teardown MUST go through the node-scoped refcount-aware path
-    # (terminate_deployment_core -> _initiate_node_destroy -> force_cancel ->
-    # CancelHandler runs `pulumi destroy inferia-<node_id>`), NOT the legacy
-    # adapter.deprovision_node below (which destroys the POOL-scoped stack and
-    # does no refcount release -> EC2 leak / wrong teardown). Matches the
-    # _RECONCILER_MANAGED_PROVIDERS fence in handle_deploy_requested (Task 1.4).
-    _RECONCILER_MANAGED_PROVIDERS = frozenset(
-        {"aws", "gcp", "azure", "on_prem", "worker"}
-    )
-
     async def handle_terminate_requested(self, deployment_id: UUID):
         d = await self.deployments.get(deployment_id)
         if not d:
@@ -666,7 +656,7 @@ class ModelDeploymentWorker:
         # stack and leaked the EC2.
         # ------------------------------------------------------------------
         provider = (pool or {}).get("provider")
-        if provider in self._RECONCILER_MANAGED_PROVIDERS:
+        if provider and not is_direct_provision_provider(provider):
             await self._terminate_via_reconciler(deployment_id, pool=pool)
             return
 
@@ -754,7 +744,7 @@ class ModelDeploymentWorker:
                                 f"Could not get capabilities for {node['provider']}: {e}"
                             )
                             # Fallback: check if provider is known to be ephemeral
-                            is_ephemeral = node.get("provider") in ["nosana", "akash"]
+                            is_ephemeral = is_ephemeral_provider(node.get("provider"))
 
                     # For cluster-based deployments: always recycle (cluster stays alive)
                     # For ephemeral job-based: mark as terminated

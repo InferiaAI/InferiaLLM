@@ -12,7 +12,8 @@ import re
 import shlex
 from orchestration.config import settings
 
-# Internal API key used for service-to-service auth and vLLM security
+_OLLAMA_IMAGE = "docker.io/ollama/ollama:0.40.26@sha256:668c3d617fb5909328accbb74eb435e2fde5573a6b8227636c6d90fa0abf52b5"
+_INFINITY_IMAGE = "docker.io/michaelf34/infinity:0.0.80@sha256:65bb78e332654e02b35997d1a044dd11a164965228801e4ec6809693e23e9426"
 
 # CUDA forward-compat fix for the vllm/vllm-openai (and vllm-omni) images.
 #
@@ -255,7 +256,7 @@ def create_vllm_job(
 
 def create_ollama_job(
     model_id: str,
-    image: str = "docker.io/ollama/ollama:latest",
+    image: str = _OLLAMA_IMAGE,
     api_key: Optional[str] = None,
     min_vram: int = 4,
     required_cuda: Optional[List[str]] = None,
@@ -277,7 +278,7 @@ def create_ollama_job(
     # Use provided key or fall back to global
     effective_api_key = api_key
 
-    ollama_image = image if "ollama" in image else "docker.io/ollama/ollama:latest"
+    ollama_image = image if "ollama" in image else _OLLAMA_IMAGE
     safe_model_id = shlex.quote(model_id)
 
     final_cmd: List[str]
@@ -558,7 +559,7 @@ def create_triton_job(
 
 def create_infinity_job(
     model_id: str,
-    image: str = "michaelf34/infinity:latest",
+    image: str = _INFINITY_IMAGE,
     hf_token: Optional[str] = None,
     api_key: Optional[str] = None,
     port: int = 7997,
@@ -630,9 +631,19 @@ def create_infinity_job(
     return {"op": container_op, "meta": meta_data}
 
 
+_TEI_CPU_IMAGE = (
+    "ghcr.io/huggingface/text-embeddings-inference:cpu-1.10.1"
+    "@sha256:65757d88b73e0a897d63716e4069116e90789b3dd7524dab420133f175e3718f"
+)
+_TEI_CUDA_IMAGE = (
+    "ghcr.io/huggingface/text-embeddings-inference:cuda-1.10.1"
+    "@sha256:e61b9db3c92578a7a87b2938fd2bef731bc342c7cdff2f21b31e74fc10155c44"
+)
+
+
 def create_tei_job(
     model_id: str,
-    image: str = "ghcr.io/huggingface/text-embeddings-inference:latest",
+    image: Optional[str] = None,
     hf_token: Optional[str] = None,
     api_key: Optional[str] = None,
     port: int = 8080,
@@ -687,7 +698,7 @@ def create_tei_job(
         "type": "container/run",
         "id": "tei-service",
         "args": {
-            "image": image,
+            "image": image or (_TEI_CUDA_IMAGE if gpu else _TEI_CPU_IMAGE),
             "cmd": cmd_args,
             "env": envs,
             "gpu": gpu,
@@ -706,9 +717,19 @@ def create_tei_job(
     return {"op": container_op, "meta": meta_data}
 
 
+_LOCALAI_CPU_IMAGE = (
+    "docker.io/localai/localai:v5.3.1"
+    "@sha256:f0f8ec6b36a5987277f6c063210f9d52dc08bc8896f124254b8fff00b7885c42"
+)
+_LOCALAI_CUDA_IMAGE = (
+    "docker.io/localai/localai:v5.3.1-gpu-nvidia-cuda-12"
+    "@sha256:aff83146786aa600f8f21d88f90a26f44131d596011cf3837dfb15f239d3c905"
+)
+
+
 def create_localai_job(
     model_id: str,
-    image: str = "docker.io/localai/localai:latest-gpu-nvidia-cuda-12",
+    image: Optional[str] = None,
     hf_token: Optional[str] = None,
     api_key: Optional[str] = None,
     # Hardware
@@ -814,7 +835,7 @@ def create_localai_job(
         "type": "container/run",
         "id": "localai-image-service",
         "args": {
-            "image": image,
+            "image": image or (_LOCALAI_CUDA_IMAGE if gpu else _LOCALAI_CPU_IMAGE),
             "entrypoint": ["/bin/bash"],
             "cmd": ["-c", cmd_str],
             "env": envs,
@@ -841,7 +862,7 @@ def create_localai_job(
 
 def create_inferia_diffusion_job(
     model_id: str = "sdxl-turbo",
-    image: str = "docker.io/inferiaai/inferiadiffusion:latest",
+    image: Optional[str] = None,
     api_key: Optional[str] = None,
     hf_token: Optional[str] = None,
     port: int = 8000,
@@ -872,6 +893,9 @@ def create_inferia_diffusion_job(
     Returns:
         Dict with 'op' (container operation) and 'meta' (job metadata)
     """
+    image = image or os.environ.get("INFERIA_IMAGE_INFERIA_DIFFUSION", "")
+    if not re.fullmatch(r"[a-z0-9][a-zA-Z0-9._:/-]*@sha256:[0-9a-f]{64}", image):
+        raise ValueError("A digest-pinned image is required for this optional engine")
     effective_api_key = api_key
 
     health_headers: Dict[str, str] = {}
@@ -1006,7 +1030,7 @@ def build_job_definition(
     elif engine == "ollama":
         job = create_ollama_job(
             model_id=model_id,
-            image=image or "docker.io/ollama/ollama:latest",
+            image=image or _OLLAMA_IMAGE,
             api_key=api_key,
             **{
                 k: v
@@ -1051,7 +1075,7 @@ def build_job_definition(
     elif engine == "infinity":
         job = create_infinity_job(
             model_id=model_id,
-            image=image or "michaelf34/infinity:latest",
+            image=image or _INFINITY_IMAGE,
             hf_token=hf_token,
             api_key=api_key,
             **{
@@ -1064,7 +1088,7 @@ def build_job_definition(
     elif engine == "tei":
         job = create_tei_job(
             model_id=model_id,
-            image=image or "ghcr.io/huggingface/text-embeddings-inference:latest",
+            image=image,
             hf_token=hf_token,
             api_key=api_key,
             **{
@@ -1085,7 +1109,7 @@ def build_job_definition(
     elif engine in ("inferia-diffusion",):
         job = create_inferia_diffusion_job(
             model_id=model_id,
-            image=image or "docker.io/inferiaai/inferiadiffusion:latest",
+            image=image,
             api_key=api_key,
             hf_token=hf_token,
             **{

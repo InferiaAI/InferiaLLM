@@ -79,8 +79,8 @@ message RegisterPoolRequest {
   string scheduling_policy_json = 8;
   string provider_pool_id = 9;
   string provider_credential_name = 10;
-  repeated string region_constraint = 11;  // For SkyPilot: region preference
-  bool use_spot = 12;  // For SkyPilot: use spot instances
+  repeated string region_constraint = 11;  // region preference
+  bool use_spot = 12;  // use spot instances
   int32 gpu_count = 13;  // Number of GPUs per node (default 1)
 }
 

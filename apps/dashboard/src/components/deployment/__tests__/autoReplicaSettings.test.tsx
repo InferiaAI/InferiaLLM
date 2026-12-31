@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 
-import { AutoReplicaSettings } from "../DeploymentConfig";
+import DeploymentConfig, { AutoReplicaSettings } from "../DeploymentConfig";
 
 const KEDA_LABELS = [
   /p95 latency target/i,
@@ -102,5 +102,21 @@ describe("the validation bounds match the API", () => {
       expect(input).toHaveAttribute("min", min);
       expect(input).toHaveAttribute("max", max);
     }
+  });
+});
+
+describe("approved deployments", () => {
+  it("keeps the launch settings and identifier read-only", () => {
+    const recipe = {
+      id: "site-a", name: "Customer support", digest: "d".repeat(64), revision: "a".repeat(40),
+      model: "org/release", model_type: "inference", engine: "vllm", replicas: 1, gpu_per_replica: 2,
+      settings: { max_model_len: 8192, enable_prefix_caching: false }, evidence: null,
+    };
+    render(<DeploymentConfig deployment={{configuration:{approved_recipe: recipe}}} />);
+    expect(screen.getByText("Customer support")).toBeVisible();
+    expect(screen.getByText("8192")).toBeVisible();
+    expect(screen.getByText("Off")).toBeVisible();
+    expect(screen.getByText(/SHA-256/)).toHaveTextContent(recipe.digest);
+    expect(screen.queryByRole("button", {name: /save/i})).toBeNull();
   });
 });

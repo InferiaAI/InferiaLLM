@@ -4,7 +4,7 @@ The fake-conn unit test (test_delete_pool_rest.py) asserts the SQL *shape*;
 this one runs against a real Postgres to prove the cascade actually:
   * hard-deletes every deployment in the pool,
   * removes dependent inference_logs,
-  * detaches (NULLs) policies.deployment_id / api_keys.deployment_id,
+  * removes deployment-specific policies and retains revoked keys,
   * soft-deletes the pool row.
 
 delete_pool_rest connects via the module-level POSTGRES_DSN (not app.state),
@@ -91,8 +91,8 @@ async def _seed(pool, *, with_node=False):
             f"pol-{deploy_id}", org_id, deploy_id,
         )
         await c.execute(
-            "INSERT INTO api_keys(id, name, key_hash, prefix, org_id, deployment_id) "
-            "VALUES($1,'k',$2,$3,$4,$5)",
+            "INSERT INTO api_keys(id, name, key_hash, prefix, org_id, deployment_id, is_active) "
+            "VALUES($1,'k',$2,$3,$4,$5,true)",
             f"ak-{deploy_id}", f"hash-{deploy_id}", f"pre{str(deploy_id)[:6]}",
             org_id, deploy_id,
         )
@@ -108,6 +108,82 @@ async def _seed(pool, *, with_node=False):
                 uuid4(), pool_id, str(uuid4()), f"node-{pool_id}",
             )
     return pool_id, deploy_id, org_id
+
+
+async def test_direct_delete_handles_only_the_scoped_grants_and_rolls_back(pool):
+    """Exercise the database path independently of the REST cleanup SQL."""
+    async with pool.acquire() as conn:
+        tx = conn.transaction()
+        await tx.start()
+        try:
+            target, sibling, org = uuid4(), uuid4(), str(uuid4())
+            await conn.execute("INSERT INTO organizations(id, name) VALUES ($1, $1)", org)
+            for deployment_id in (target, sibling):
+                await conn.execute(
+                    "INSERT INTO model_deployments(deployment_id, model_name, replicas, "
+                    "gpu_per_replica, state, org_id) VALUES ($1, 'm', 1, 0, 'STOPPED', $2)",
+                    deployment_id, org,
+                )
+            for scope in (target, sibling, None):
+                grant = f"{org}-{scope}"
+                await conn.execute(
+                    "INSERT INTO api_keys(id, name, key_hash, prefix, org_id, deployment_id, is_active) "
+                    "VALUES ($1, 'k', $1, 'pre', $2, $3, true)", grant, org, scope,
+                )
+                await conn.execute(
+                    "INSERT INTO policies(id, policy_type, config_json, org_id, deployment_id) "
+                    "VALUES ($1, 'rate_limit', '{}', $2, $3)", grant, org, scope,
+                )
+
+            savepoint = conn.transaction()
+            await savepoint.start()
+            await conn.execute("DELETE FROM model_deployments WHERE deployment_id=$1", target)
+            assert await conn.fetchval(
+                "SELECT count(*) FROM policies WHERE org_id=$1", org
+            ) == 2
+            assert await conn.fetchval(
+                "SELECT count(*) FROM api_keys WHERE org_id=$1 AND is_active", org
+            ) == 2
+            for scope in (sibling, None):
+                assert await conn.fetchval(
+                    "SELECT k.is_active AND k.deployment_id IS NOT DISTINCT FROM $2::uuid "
+                    "AND p.deployment_id IS NOT DISTINCT FROM $2::uuid "
+                    "FROM api_keys k JOIN policies p ON p.id = k.id WHERE k.id = $1",
+                    f"{org}-{scope}", scope,
+                )
+            await savepoint.rollback()
+            assert await conn.fetchval(
+                "SELECT k.is_active AND k.retired_deployment_id IS NULL "
+                "FROM api_keys k JOIN policies p ON k.deployment_id=p.deployment_id "
+                "WHERE k.deployment_id=$1", target,
+            )
+        finally:
+            await tx.rollback()
+
+
+async def test_worker_pool_requires_detaching_hosts_before_deletion(pool):
+    pool_id, deploy_id, org_id = await _seed(pool, with_node=True)
+    async with pool.acquire() as conn:
+        await conn.execute("UPDATE compute_pools SET provider='worker' WHERE id=$1", pool_id)
+        await conn.execute("UPDATE compute_inventory SET provider='worker' WHERE pool_id=$1", pool_id)
+    app = FastAPI()
+    app.include_router(deployment_server.router)
+    with patch.object(deployment_server, "POSTGRES_DSN", _DSN), \
+         patch.object(deployment_server, "log_audit_event", AsyncMock()), \
+         patch.object(deployment_server, "_lookup_org_id", AsyncMock(return_value=None)):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test",
+            headers={"X-Organization-ID": org_id},
+        ) as client:
+            path = f"/deployment/pool/{pool_id}"
+            response = await client.delete(path)
+            assert response.status_code == 409
+            assert await pool.fetchval(
+                "SELECT is_active FROM api_keys WHERE deployment_id=$1", deploy_id,
+            )
+            await pool.execute("UPDATE compute_inventory SET state='terminated' WHERE pool_id=$1", pool_id)
+            assert (await client.delete(path)).status_code == 202
+            assert not await pool.fetchval("SELECT id FROM compute_pools WHERE id=$1", pool_id)
 
 
 async def test_delete_pool_cascades_to_deployments(pool):
@@ -144,13 +220,15 @@ async def test_delete_pool_cascades_to_deployments(pool):
             "SELECT count(*) FROM inference_logs WHERE deployment_id=$1",
             deploy_id,
         ) == 0
-        # policies / api_keys rows survive but are detached.
+        # The deployment's policy is gone, and its key survives only for audit.
         assert await c.fetchval(
-            "SELECT deployment_id FROM policies WHERE id=$1", f"pol-{deploy_id}",
-        ) is None
-        assert await c.fetchval(
-            "SELECT deployment_id FROM api_keys WHERE id=$1", f"ak-{deploy_id}",
-        ) is None
+            "SELECT count(*) FROM policies WHERE id=$1", f"pol-{deploy_id}",
+        ) == 0
+        key = await c.fetchrow(
+            "SELECT deployment_id, is_active, retired_deployment_id FROM api_keys WHERE id=$1",
+            f"ak-{deploy_id}",
+        )
+        assert key and tuple(key) == (None, False, deploy_id)
         # Pool soft-deleted to the NON-FINAL 'terminating' state (NOT
         # 'terminated'): the EC2 destroys are async, so the pool row must
         # outlive the delete request. The reconciler's PHASE-2 finalizer
@@ -251,8 +329,7 @@ async def test_delete_empty_pool_hard_deletes_and_frees_name(pool):
                 await c.execute(
                     "DELETE FROM compute_pools WHERE id=$1", new_pool_id,
                 )
-            # policies / api_keys were detached (deployment_id NULLed) but
-            # survive and still reference org_id — remove before the org.
+            # Remove any residual dependents before deleting the test org.
             await c.execute("DELETE FROM policies WHERE id=$1", f"pol-{deploy_id}")
             await c.execute("DELETE FROM api_keys WHERE id=$1", f"ak-{deploy_id}")
             await c.execute("DELETE FROM organizations WHERE id=$1", org_id)

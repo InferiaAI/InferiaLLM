@@ -1,75 +1,17 @@
-# API Gateway Service
+# Access and administration
 
-The **API Gateway Service** (`services/api_gateway`) contains the core business logic for security, authentication, and policy enforcement in InferiaLLM. It is designed as a modular library that the API Gateway application wraps.
+The [web process](../unified_web/app.py) mounts this API at `/api`. Clients send model requests to [the inference gateway](../inference/README.md) under `/inf`. Keep the management and internal routes private.
 
-## Architecture
+| Responsibility | Start here |
+| --- | --- |
+| Sign-in, organization membership and permissions | [Identity middleware](rbac/middleware.py) · [Permission catalog](rbac/catalog_declare.py) · [Authentication modes](../../docs/operations/auth.md) |
+| Key issuance, access checks and daily quotas | [Key management](management/api_keys.py) · [Policy engine](policy/engine.py) |
+| Organization settings, deployments and usage | [Management routes](management/router.py) · [Reports](management/insights.py) |
+| Internal identity and deployment lookup | [Internal middleware](gateway/internal_middleware.py) · [Context resolution](gateway/router.py) |
+| Operator activity | [Audit service](audit/service.py) · [Security controls](../../docs/operations/security.md) |
 
-The service is composed of several independent components that work together to secure the LLM lifecycle.
+## Verify a change
 
-```mermaid
-graph TD
-    Request --> Gateway
-    
-    subgraph "API Gateway Service Logic"
-        Gateway[Gateway Logic/Router]
-        
-        %% Core Security
-        Gateway -->|Auth| RBAC[RBAC]
-        Gateway -->|Check| Policy[Policy & Quotas]
-        Gateway -->|Scan| Engine[Guardrail Engine]
-        Gateway -->|Render| Prompt[Prompt Engine]
-        Gateway -->|Manage| Mgmt[Management/CRUD]
-        
-        %% Logging
-        Gateway -->|Log| Audit[Audit Logger]
-        
-        %% Data Access Layer
-        Mgmt -.->|CRUD| Data[Data Access Layer]
-        
-        %% Sub-systems
-        subgraph "Guardrail System"
-            Engine -->|Select| Prv{Provider}
-            Prv -->|Default| LLM["LLM Guard (Local)"]
-            Prv -->|Config| Llama["Llama Guard (API)"]
-            Prv -->|Config| Lakera["Lakera Guard (API)"]
-            
-            Engine -->|Redact| PII[PII Service]
-        end
-    end
-    
-    %% Persistence
-    RBAC --> DB[(PostgreSQL)]
-    Policy --> Redis[(Redis)]
-    Audit --> DB
-    Data --> DB
-```
+Run `uv run --locked --extra dev pytest src/tests/api_gateway` against a disposable test database prepared with the [contributor instructions](../../CONTRIBUTING.md). Include denied requests, revoked keys and isolation between organizations. Use the [serving lab](../../docs/operations/simulation.md) to compare response totals with the reports.
 
-## Component Modules
-
-| Module | Description | Documentation |
-| :--- | :--- | :--- |
-| **`guardrail/`** | The core safety engine. Manages Providers (LLM/Llama/Lakera) and PII redaction. | [README](./guardrail/README.md) |
-| **`rbac/`** | Role-Based Access Control. Handles JWT validation, user context, and permissions. | [README](./rbac/README.md) |
-| **`gateway/`** | Service-level routing logic, internal API security, and rate limiting buckets. | [README](./gateway/README.md) |
-| **`audit/`** | Centralized structured logging for security events and inference usage. | [README](./audit/README.md) |
-| **`policy/`** | logic for enforcing usage quotas and injecting context based on policy. | [README](./policy/README.md) |
-| **`prompt/`** | Template engine for rendering prompts with dynamic variables. | [README](./prompt/README.md) |
-
-## Configuration
-
-The service uses a centralized `config.py` in each module, typically loading from the shared `.env` file.
-
-**Key Environment Variables:**
-
-- **Authentication**: `JWT_SECRET_KEY`
-- **Guardrails**: `GUARDRAIL_GROQ_API_KEY`, `GUARDRAIL_LAKERA_API_KEY`
-- **Database**: `DATABASE_URL`
-
-## Development
-
-To run tests for the API Gateway logic:
-
-```bash
-# from root
-pytest src/tests/api_gateway/
-```
+For customer access, expose only the [documented public methods and paths](../../docs/operations/distribution.md#prepare-the-service) on a separate origin. Keep credit grants, organization administration and internal service keys off that origin.

@@ -47,7 +47,7 @@ pytestmark = pytest.mark.asyncio
 # ---------------------------------------------------------------------------
 
 _FENCING_PROVIDERS = ["aws", "gcp", "azure", "on_prem", "worker"]
-_NON_FENCING_PROVIDERS = ["nosana", "akash"]
+_NON_FENCING_PROVIDERS = ["nosana", "k8s"]
 
 
 def _make_deployment(deployment_id, pool_id, *, provider="aws"):
@@ -307,7 +307,7 @@ async def test_fenced_provider_returns_cleanly_no_exception_raised():
 
 @pytest.mark.parametrize("provider", _NON_FENCING_PROVIDERS)
 async def test_non_fenced_provider_calls_provision_node(provider):
-    """Providers not in _RECONCILER_MANAGED_PROVIDERS (nosana, akash) must still
+    """Providers not in _RECONCILER_MANAGED_PROVIDERS (nosana, k8s) must still
     go through adapter.provision_node — the legacy path must NOT be broken."""
     deploy_id = uuid4()
     pool_id = uuid4()

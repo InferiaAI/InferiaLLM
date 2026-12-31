@@ -129,6 +129,7 @@ async def test_preflight_named_token_resolved_and_passed_to_checks(app):
                     "model_id": "meta-llama/Llama-3-8B",
                     "engine": "vllm",
                     "hf_token_name": "my-prod-token",
+                    "revision": "a" * 40,
                 },
             )
 
@@ -144,6 +145,16 @@ async def test_preflight_named_token_resolved_and_passed_to_checks(app):
     assert mock_info.call_args.args[1] == resolved
     mock_fmt.assert_called_once()
     assert mock_fmt.call_args.args[2] == resolved
+    for helper in (mock_info, mock_fmt, mock_access):
+        assert helper.call_args.kwargs["revision"] == "a" * 40
+
+
+async def test_preflight_rejects_a_branch_before_network_lookup(app):
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/deployment/preflight", json={
+            "model_id": "org/model", "engine": "vllm", "revision": "main",
+        })
+    assert response.status_code == 422
 
 
 async def test_preflight_explicit_hf_token_takes_priority_over_name(app):

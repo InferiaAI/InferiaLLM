@@ -1,0 +1,28 @@
+name: Build the release pair
+description: Build the console and worker at the same revision before registry login.
+inputs:
+  labels:
+    description: Application image labels from docker/metadata-action
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/build-scan
+      with:
+        context: apps/worker
+        file: apps/worker/Dockerfile
+        local-tag: inferia-worker:checked
+        labels: |
+          org.opencontainers.image.title=InferiaLLM worker
+          org.opencontainers.image.revision=${{ github.sha }}
+          org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+    - uses: ./.github/actions/build-scan
+      with:
+        labels: ${{ inputs.labels }}
+    - name: Check both release revisions
+      shell: bash
+      run: |
+        for image in inferia-worker:checked inferia-local:checked; do
+          revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")
+          test "$revision" = "$GITHUB_SHA"
+        done

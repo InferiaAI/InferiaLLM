@@ -7,6 +7,7 @@ quotas, rate limiting, routing and logging identical to
 """
 
 import codecs
+from contextlib import aclosing
 import logging
 from typing import Dict, Optional
 
@@ -57,19 +58,23 @@ class MessagesHandler:
         """
         decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
         try:
-            async for chunk in source:
-                text = (
-                    decoder.decode(chunk)
-                    if isinstance(chunk, bytes)
-                    else str(chunk)
-                )
-                for event in surface.iter_openai_events(text):
-                    if event is None:
-                        continue  # `[DONE]`: Anthropic closes differently
-                    for out in translator.chunk(event):
-                        yield out
-        finally:
-            # The envelope must close even if the client disconnects or
-            # upstream dies, or a reader is left waiting on `message_stop`.
+            async with aclosing(source):
+                async for chunk in source:
+                    text = (
+                        decoder.decode(chunk)
+                        if isinstance(chunk, bytes)
+                        else str(chunk)
+                    )
+                    for event in surface.iter_openai_events(text):
+                        if event is None:
+                            continue  # `[DONE]`: Anthropic closes differently
+                        for out in translator.chunk(event):
+                            yield out
+        except Exception:
+            # Close the envelope after upstream failure. A cancelled client
+            # has no reader and yielding during GeneratorExit is illegal.
             for out in translator.finish():
                 yield out
+            raise
+        for out in translator.finish():
+            yield out

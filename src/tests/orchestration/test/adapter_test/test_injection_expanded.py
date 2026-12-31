@@ -1,7 +1,6 @@
-"""Tests for expanded injection vectors in job/SDL builders."""
+"""Tests for expanded injection vectors in job builders."""
 
 import shlex
-import yaml
 from unittest.mock import patch
 
 
@@ -13,11 +12,6 @@ with patch("orchestration.config.settings", _mock_settings):
         create_vllm_job,
         create_training_job,
     )
-
-from providers.akash.sdl_builder import (
-    build_inference_sdl,
-)
-
 
 class TestEnvVarInjection:
     """Test environment variable expansion injection."""
@@ -50,14 +44,6 @@ class TestEnvVarInjection:
 class TestUnicodeHomoglyph:
     """Test unicode homoglyph injection in model names."""
 
-    def test_unicode_in_sdl_image_preserved(self):
-        """Unicode characters in image name don't break SDL YAML."""
-        # Cyrillic 'а' looks like Latin 'a'
-        image = "nginx\u0430:latest"
-        sdl = build_inference_sdl(image=image)
-        parsed = yaml.safe_load(sdl)
-        assert parsed["services"]["app"]["image"] == image
-
     def test_unicode_in_model_id(self):
         """Unicode in vLLM model_id is passed through safely."""
         model = "meta-llama/Llаmа-2-7b"  # Cyrillic 'а'
@@ -65,46 +51,3 @@ class TestUnicodeHomoglyph:
         cmd = result["op"]["args"]["cmd"]
         # Should contain the model ID somewhere in the command
         assert model in cmd
-
-
-class TestNullByteInjection:
-    """Test null byte injection vectors."""
-
-    def test_null_byte_in_sdl_env(self):
-        """Null bytes in env vars don't corrupt SDL YAML structure."""
-        env = {"KEY": "value\x00injected"}
-        sdl = build_inference_sdl(image="nginx:latest", env=env)
-        # YAML dump should succeed and produce valid YAML
-        parsed = yaml.safe_load(sdl)
-        assert "services" in parsed
-
-    def test_newline_in_sdl_env_value(self):
-        """Newline chars in env values don't break YAML structure."""
-        env = {"KEY": "line1\nline2\nline3"}
-        sdl = build_inference_sdl(image="nginx:latest", env=env)
-        parsed = yaml.safe_load(sdl)
-        envs = parsed["services"]["app"]["env"]
-        # The env entry should contain the newlines in a single entry
-        matching = [e for e in envs if e.startswith("KEY=")]
-        assert len(matching) == 1
-
-
-class TestYAMLInjection:
-    """Test YAML structure injection in SDL builder."""
-
-    def test_yaml_value_injection_in_env(self):
-        """YAML special characters in env values don't inject structure."""
-        env = {"KEY": "value: [injected, yaml]\n  nested: true"}
-        sdl = build_inference_sdl(image="nginx:latest", env=env)
-        parsed = yaml.safe_load(sdl)
-        # The env should still be a flat list of strings
-        envs = parsed["services"]["app"]["env"]
-        assert all(isinstance(e, str) for e in envs)
-
-    def test_image_tag_with_semicolon(self):
-        """Image name with shell metacharacters doesn't execute."""
-        image = "nginx:latest;rm -rf /"
-        sdl = build_inference_sdl(image=image)
-        parsed = yaml.safe_load(sdl)
-        # Image should be stored as-is (Akash validates it)
-        assert parsed["services"]["app"]["image"] == image

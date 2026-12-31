@@ -4,8 +4,7 @@ pre-pulled + extracted, so cold GPU nodes skip the ~15-20 min pull+extract.
 Sync boto3 (mirrors aws_orphan_sweep.py): client seams are monkeypatchable;
 ``aws_env`` is resolved by the async caller and passed in. The builder is a
 CPU instance (avoids the G-vCPU quota; docker pull+extract needs no GPU); the
-resulting AMI is launchable on x86_64 GPU instances. See
-docs/specs/2026-06-09-vllm-deploy-robustness-design.md.
+resulting AMI is launchable on x86_64 GPU instances.
 """
 from __future__ import annotations
 

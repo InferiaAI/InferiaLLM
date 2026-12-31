@@ -24,6 +24,7 @@ from common.service_ports import orchestration_grpc_addr, depin_sidecar_url
 from orchestration.models.model_deployment.vllm_settings import (
     VLLM_ENGINES,
     invalid_settings,
+    revision_from,
     settings_for_dispatch,
 )
 from common.exception_handlers import errors_without_input
@@ -34,12 +35,14 @@ from orchestration.repositories.provider_repo import (
 
 from orchestration.provisioning.engine.registry import (
     get_adapter,
-    ADAPTER_REGISTRY,
+    ADAPTER_REGISTRY, adapter_class,
     is_direct_provision_provider,
     _deprovision_direct_node,
 )
-from orchestration.provisioning.engine.base import AdapterType
 from orchestration.ownership import caller_org, owns, owns_pool
+from orchestration.workers.worker_controller.gpu_inventory import live_specs
+from orchestration.recipes import approved
+from orchestration.recipes.approved import AutoscalingTargets
 from orchestration.models.model_deployment.model_ref import (
     resolve_artifact_uri,
 )
@@ -337,62 +340,17 @@ def _model_spec_from_request(req: "DeployModelRequest") -> dict:
 
 
 def _provisioning_route(provider: str, pool_meta: dict | None = None) -> ProvisioningRoute:
-    """Classify a deploy request into one of three provisioning routes.
-
-    Parameters
-    ----------
-    provider : str
-        Provider key that must match an ADAPTER_REGISTRY key exactly (keys are
-        lowercase, e.g. ``"aws"``, ``"nosana"``).  An unrecognised key falls
-        back to ``"reconciler"`` (see Rule 2).
-    pool_meta : dict | None
-        Pool-level metadata dict (e.g. from the ``metadata`` jsonb column).
-        ``None`` is treated as an empty dict.
-
-    Returns
-    -------
-    "self_register"   — inferia-worker agent self-registers (worker/on_prem pools).
-    "reconciler"      — IaC cloud provisioning via the AWS/Pulumi reconciler (aws/gcp/azure).
-    "direct_adapter"  — DePIN/k8s providers provisioned via adapter.provision_node()
-                        (nosana/akash/k8s).
-
-    Rule priority
-    -------------
-    1. pool_meta["agent_kind"] == "worker"  →  "self_register"
-    2. Unknown provider (not in ADAPTER_REGISTRY)  →  "reconciler"
-       (preserves today's enqueue-by-default behaviour)
-    3. CLOUD adapter type  →  "reconciler"
-    4. adapter class CAPABILITIES.supports_direct_provisioning  →  "direct_adapter"
-    5. Fallback  →  "self_register"
-
-    Implementation note: we read ADAPTER_TYPE and CAPABILITIES from the adapter
-    CLASS (via ADAPTER_REGISTRY) rather than instantiating via get_adapter().
-    Instantiation triggers environment-dependent side-effects in some adapters
-    (e.g. KubernetesAdapter loads kube config at __init__ time), which would
-    crash this pure classifier in unit-test environments with no k8s/cloud
-    credentials. Both ADAPTER_TYPE and CAPABILITIES are class-level attributes;
-    get_capabilities() is a @classmethod, so no instance is needed.
-    """
-    pool_meta = pool_meta or {}
-
-    # Rule 1: explicit worker pool override
-    if pool_meta.get("agent_kind") == "worker":
-        return "self_register"
-
-    # Rule 2: unknown provider → preserve existing enqueue-by-default path
-    adapter_cls = ADAPTER_REGISTRY.get(provider)
-    if adapter_cls is None:
-        return "reconciler"
-
-    # Rule 3: cloud providers use the Pulumi/IaC reconciler
-    if adapter_cls.ADAPTER_TYPE == AdapterType.CLOUD:
-        return "reconciler"
-
-    # Rule 4: DePIN / k8s adapters with direct provisioning support
-    if adapter_cls.get_capabilities().supports_direct_provisioning:
+    """Only the operator-enabled AWS driver can enqueue an EC2 job."""
+    try:
+        cls = adapter_class(provider)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if cls.POOL_MODE == "direct":
         return "direct_adapter"
-
-    # Rule 5: remaining ON_PREM adapters that rely on agent self-registration
+    if (pool_meta or {}).get("agent_kind") == "worker":
+        return "self_register"
+    if cls.POOL_MODE == "aws":
+        return "reconciler"
     return "self_register"
 
 
@@ -535,7 +493,11 @@ async def _initiate_node_destroy(
     it down. The periodic reaper re-arms the real teardown for such a node;
     clearing the flag here just avoids a misleading UI in the interim.
     """
-    # Direct-provision (DePIN: nosana/akash/k8s) teardown. These nodes have NO
+    cls = ADAPTER_REGISTRY.get(provider)
+    if cls and cls.POOL_MODE in ("worker", "cluster"):
+        # Unloading the final model must not retire an operator-owned host.
+        return True
+    # Direct-provision (DePIN: nosana/k8s) teardown. These nodes have NO
     # reconciler provisioning_job, so force_cancel below would be a no-op and
     # the EXTERNAL PAID job (e.g. the Nosana job at provider_instance_id) would
     # keep running and billing. Stop it INLINE (fast sidecar call) here, then
@@ -642,31 +604,6 @@ async def _initiate_node_destroy(
 # status start stop
 
 
-class AutoscalingTargets(BaseModel):
-    """What a deployment is held to when auto_replica_enabled is set.
-
-    The k8s adapter reads these from `configuration` under the `autoscale_`
-    names, so `as_configuration` is the only shape that reaches KEDA.
-    """
-
-    p95_seconds: int | None = Field(default=None, ge=1, le=300)
-    max_replicas: int | None = Field(default=None, ge=1, le=50)
-    in_flight_per_replica: int | None = Field(default=None, ge=1, le=100)
-    min_samples: int | None = Field(default=None, ge=1, le=1000)
-
-    def as_configuration(self) -> dict:
-        return {
-            f"autoscale_{name}": value
-            for name, value in (
-                ("p95_seconds", self.p95_seconds),
-                ("max_replicas", self.max_replicas),
-                ("in_flight_per_replica", self.in_flight_per_replica),
-                ("min_samples", self.min_samples),
-            )
-            if value is not None
-        }
-
-
 AUTOSCALING_CONFIG_KEYS = (
     "autoscale_p95_seconds",
     "autoscale_max_replicas",
@@ -718,6 +655,7 @@ class DeployModelRequest(BaseModel):
 
 class PreflightRequest(BaseModel):
     model_id: str
+    revision: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
     hf_token: str | None = None
     hf_token_name: str | None = None
     engine: str | None = None
@@ -775,7 +713,8 @@ class CreatePoolRequest(BaseModel):
     provider_credential_name: str | None = (
         None  # Generic: which credential to use for this provider
     )
-    gpu_count: int = 1  # Number of GPUs per node (for cluster provisioning)
+    gpu_count: int = Field(1, ge=0)
+    max_nodes: int | None = Field(None, ge=1, le=2147483647)
     region_constraint: list[str] | None = None  # e.g. ["us-east-1"]; the region EC2/Pulumi launches in
     metadata: Optional[dict[str, Any]] = None  # Provider-specific pool config (e.g. AWS subnet_id)
 
@@ -871,7 +810,7 @@ async def _lookup_org_id(resource_type: str, resource_id: str) -> str | None:
             )
         elif resource_type == "compute_pool":
             row = await conn.fetchrow(
-                "SELECT owner_type, owner_id FROM compute_pools WHERE id = $1",
+                "SELECT owner_type, owner_id, lifecycle_state, region_constraint, max_nodes FROM compute_pools WHERE id = $1",
                 UUID(resource_id),
             )
             if row and row["owner_type"] in ("organization", "user"):
@@ -1022,7 +961,8 @@ async def deployment_preflight(req: PreflightRequest):
 
     if not is_external and not uses_own_registry and req.model_id:
         # Check 1: Model accessibility
-        result = await check_model_accessibility(req.model_id, _hf_token)
+        pin = {"revision": req.revision} if req.revision else {}
+        result = await check_model_accessibility(req.model_id, _hf_token, **pin)
         if result.skipped:
             checks.append(PreflightCheckResult(
                 check="model_accessible",
@@ -1045,11 +985,11 @@ async def deployment_preflight(req: PreflightRequest):
 
         # Fetch full HF metadata once (used by checks 2-5)
         if result.accessible and not result.skipped:
-            hf_info = await fetch_hf_model_info(req.model_id, _hf_token)
+            hf_info = await fetch_hf_model_info(req.model_id, _hf_token, **pin)
 
         # Check 2: Model format compatibility
         if hf_info and req.engine:
-            fmt = await check_model_format(req.model_id, req.engine, _hf_token)
+            fmt = await check_model_format(req.model_id, req.engine, _hf_token, **pin)
             if fmt.skipped:
                 checks.append(PreflightCheckResult(
                     check="model_format",
@@ -1264,154 +1204,44 @@ async def place_and_provision(
     try:
         async with db_pool.acquire() as conn:
             async with conn.transaction():
-                decision = await placer.place(
-                    pool_id=pool_id,
-                    gpu_required=gpu_per_replica or 0,
-                    tx=conn,
-                )
-
-                if isinstance(decision, BindToReady):
-                    ok = await inventory.allocate_gpu(
-                        decision.node_id, gpu_per_replica or 0, tx=conn,
-                    )
-                    if not ok:
-                        # capacity raced; one retry inside the same tx
-                        decision = await placer.place(
-                            pool_id=pool_id,
-                            gpu_required=gpu_per_replica or 0,
-                            tx=conn,
-                        )
-                        if isinstance(decision, BindToReady):
-                            ok = await inventory.allocate_gpu(
-                                decision.node_id, gpu_per_replica or 0,
-                                tx=conn,
-                            )
-                            if not ok:
-                                raise HTTPException(
-                                    status_code=503,
-                                    detail="capacity race lost twice; retry",
-                                )
-                            await deploys.bind_to_node(
-                                deploy_id, decision.node_id, tx=conn,
-                            )
-                            await deploys.set_state(
-                                deploy_id, "DEPLOYING", tx=conn,
-                            )
-                            bound_for_load = (decision.node_id, deploy_id)
-                            response_body = {
-                                "deployment_id": str(deploy_id),
-                                "state": "DEPLOYING",
-                                "target_node_id": str(decision.node_id),
-                            }
-                            response_status = 200
-                        elif isinstance(decision, CoWaitOnProvisioning):
-                            await inventory.allocate_gpu(
-                                decision.node_id, gpu_per_replica or 0,
-                                tx=conn,
-                            )
-                            await deploys.bind_to_node(
-                                deploy_id, decision.node_id, tx=conn,
-                            )
-                            await deploys.set_state(
-                                deploy_id, "PENDING_NODE", tx=conn,
-                            )
-                            response_body = {
-                                "deployment_id": str(deploy_id),
-                                "state": "PENDING_NODE",
-                                "target_node_id": str(decision.node_id),
-                                "message": "co-waiting on existing provisioning",
-                            }
-                            response_status = 202
-                        else:
-                            # ColdStart on retry
-                            assert isinstance(decision, ColdStart)
-                            node_id = await inventory.create_placeholder(
-                                pool_id=pool_id,
-                                gpu_total=decision.gpu_total_per_node,
-                                initial_alloc=gpu_per_replica or 0,
-                                tx=conn,
-                            )
-                            await deploys.bind_to_node(deploy_id, node_id, tx=conn)
-                            await deploys.set_state(deploy_id, "PENDING_NODE", tx=conn)
-                            route = _provisioning_route(decision.provider, pool_meta)
-                            response_body = {
-                                "deployment_id": str(deploy_id),
-                                "state": "PENDING_NODE",
-                                "target_node_id": str(node_id),
-                                "message": "waiting for worker registration"
-                                if route == "self_register" else "provisioning compute",
-                            }
-                            response_status = 202
-                            if route == "reconciler":
-                                # Collect for post-tx enqueue (FK needs committed node)
-                                pending_enqueue = {
-                                    "node_id": node_id,
-                                    "pool_id": pool_id,
-                                    "org_id": str(org_id) if org_id else "",
-                                    "provider": decision.provider,
-                                    "spec": await _build_provisioning_spec(
-                                        pool_row=pool_row, pool_meta=pool_meta,
-                                        decision=decision, org_id=org_id,
-                                        ami_id=ami_id,
-                                    ),
-                                }
-                            elif route == "direct_adapter":
-                                # DePIN/k8s: provision via the background helper
-                                # post-tx (scheduled after the placeholder commits).
-                                pending_direct = {
-                                    "deploy_id": deploy_id,
-                                    "node_id": node_id,
-                                    "pool_row": pool_row,
-                                    "pool_meta": pool_meta,
-                                    "provider": decision.provider,
-                                    "gpu_per_replica": gpu_per_replica,
-                                }
-                            # route == "self_register": neither (unchanged behavior)
-                    else:
-                        # first allocate_gpu succeeded — BindToReady warm path
-                        await deploys.bind_to_node(deploy_id, decision.node_id, tx=conn)
-                        await deploys.set_state(deploy_id, "DEPLOYING", tx=conn)
-                        bound_for_load = (decision.node_id, deploy_id)
-                        response_body = {
-                            "deployment_id": str(deploy_id),
-                            "state": "DEPLOYING",
-                            "target_node_id": str(decision.node_id),
-                        }
-                        response_status = 200
-
-                elif isinstance(decision, CoWaitOnProvisioning):
-                    await inventory.allocate_gpu(
-                        decision.node_id, gpu_per_replica or 0, tx=conn,
-                    )
-                    await deploys.bind_to_node(deploy_id, decision.node_id, tx=conn)
-                    await deploys.set_state(deploy_id, "PENDING_NODE", tx=conn)
-                    response_body = {
-                        "deployment_id": str(deploy_id),
-                        "state": "PENDING_NODE",
-                        "target_node_id": str(decision.node_id),
-                        "message": "co-waiting on existing provisioning",
-                    }
-                    response_status = 202
-
+                required = gpu_per_replica or 0
+                for _ in range(2):
+                    decision = await placer.place(pool_id=pool_id, gpu_required=required, tx=conn)
+                    if isinstance(decision, ColdStart):
+                        break
+                    if await inventory.allocate_gpu(decision.node_id, required, tx=conn):
+                        break
                 else:
-                    assert isinstance(decision, ColdStart)
+                    raise HTTPException(status_code=503, detail="Capacity changed. Retry placement.")
+
+                response_body = {"deployment_id": str(deploy_id)}
+                if isinstance(decision, (BindToReady, CoWaitOnProvisioning)):
+                    ready = isinstance(decision, BindToReady)
+                    state = "DEPLOYING" if ready else "PENDING_NODE"
+                    await deploys.bind_to_node(deploy_id, decision.node_id, tx=conn)
+                    await deploys.set_state(deploy_id, state, tx=conn)
+                    response_body.update(state=state, target_node_id=str(decision.node_id))
+                    if ready:
+                        bound_for_load = (decision.node_id, deploy_id)
+                    else:
+                        response_body["message"] = "co-waiting on existing provisioning"
+                        response_status = 202
+                else:
+                    route = _provisioning_route(decision.provider, pool_meta)
+                    response_status = 202
+                    await deploys.set_state(deploy_id, "PENDING_NODE", tx=conn)
+                    response_body["state"] = "PENDING_NODE"
+                    if route == "self_register":
+                        # The next worker chooses its own ID. The linker matches
+                        # pending unbound requests when its channel connects.
+                        response_body.update(target_node_id=None, message="waiting for worker registration")
+                        return response_body, response_status
                     node_id = await inventory.create_placeholder(
-                        pool_id=pool_id,
-                        gpu_total=decision.gpu_total_per_node,
-                        initial_alloc=gpu_per_replica or 0,
-                        tx=conn,
+                        pool_id=pool_id, gpu_total=decision.gpu_total_per_node,
+                        initial_alloc=required, tx=conn,
                     )
                     await deploys.bind_to_node(deploy_id, node_id, tx=conn)
-                    await deploys.set_state(deploy_id, "PENDING_NODE", tx=conn)
-                    route = _provisioning_route(decision.provider, pool_meta)
-                    response_body = {
-                        "deployment_id": str(deploy_id),
-                        "state": "PENDING_NODE",
-                        "target_node_id": str(node_id),
-                        "message": "waiting for worker registration"
-                        if route == "self_register" else "provisioning compute",
-                    }
-                    response_status = 202
+                    response_body.update(target_node_id=str(node_id), message="provisioning compute")
                     if route == "reconciler":
                         # Collect for post-tx enqueue (FK needs committed node)
                         pending_enqueue = {
@@ -1436,7 +1266,6 @@ async def place_and_provision(
                             "provider": decision.provider,
                             "gpu_per_replica": gpu_per_replica,
                         }
-                    # route == "self_register": neither (unchanged behavior)
 
     except PoolAtCapacity as e:
         await deploys.set_state(deploy_id, "FAILED")
@@ -1670,6 +1499,8 @@ async def _create_external_deployment(req, deploys) -> tuple[dict, int]:
 
     deploy_id = uuid4()
     cfg = dict(req.configuration or {})
+    if cfg.get("api_key") and not (req.endpoint or "").lower().startswith("https://"):
+        raise HTTPException(422, "Endpoints with API keys require HTTPS")
     cfg["workload_type"] = "external"
 
     policies_val = req.policies
@@ -1698,8 +1529,115 @@ async def _create_external_deployment(req, deploys) -> tuple[dict, int]:
     return {"deployment_id": str(deploy_id), "state": "RUNNING"}, 200
 
 
+async def _approved_recipes(
+    pool_id: UUID, request: Request
+) -> list[approved.ApprovedRecipe]:
+    from orchestration.repositories.pool_repo import ComputePoolRepository
+
+    pool = await ComputePoolRepository(request.app.state.pool).get(pool_id)
+    if not owns_pool(request, pool):
+        raise HTTPException(404, "Pool not found")
+    if str(pool.get("lifecycle_state")).lower() in {
+        "terminating",
+        "terminated",
+        "failed",
+    }:
+        raise HTTPException(409, "Pool unavailable")
+    return await _load_pool_recipes(pool_id, pool)
+
+
+async def _load_pool_recipes(pool_id: UUID, pool):
+    try:
+        return await asyncio.to_thread(
+            approved.for_pool, pool_id, pool, adapter_class(pool["provider"])
+        )
+    except (OSError, ValueError, RecursionError) as exc:
+        logger.error(
+            "Cannot load approved recipes for pool %s (%s)", pool_id, type(exc).__name__
+        )
+        raise HTTPException(
+            503, "Ask the infrastructure team to check the recipe file and adapter"
+        ) from exc
+
+
+@router.get("/recipes")
+async def list_approved_recipes(pool_id: UUID, request: Request):
+    recipes = await _approved_recipes(pool_id, request)
+    return {"recipes": [recipe.public() for recipe in recipes]}
+
+
+@router.post("/deploy-recipe")
+async def deploy_recipe(launch: approved.RecipeLaunch, request: Request):
+    recipes = await _approved_recipes(launch.pool_id, request)
+    recipe = next((r for r in recipes if r.id == launch.recipe_id), None)
+    if not recipe or recipe.digest != launch.digest:
+        raise HTTPException(
+            409, "Recipe changed or no longer available. Review the current settings."
+        )
+
+    config = {
+        "model_id": recipe.model,
+        "approved_recipe": recipe.public(),
+        **recipe.settings.model_dump(exclude_none=True),
+    }
+    if recipe.pinned_weights:
+        config["revision"] = recipe.revision
+        from orchestration.models.model_cache import deps as cache
+
+        token = None
+        if recipe.hf_token_name:
+            from orchestration.models.model_deployment.hf_token_resolver import resolve_hf_token
+
+            token = await resolve_hf_token(recipe.hf_token_name, require_named=True)
+            if not token:
+                raise HTTPException(409, "The approved model credential is unavailable")
+            config["env"] = {"HF_TOKEN": token}
+        if cache.egress_allowed():
+            check = await deployment_preflight(
+                PreflightRequest(
+                    model_id=recipe.model,
+                    revision=recipe.revision,
+                    engine=recipe.engine,
+                    model_type=recipe.model_type,
+                    hf_token=token,
+                    gpu_per_replica=recipe.gpu_per_replica,
+                    max_model_len=recipe.settings.max_model_len,
+                )
+            )
+            if not check.ready:
+                reason = next((c.message for c in check.checks if not c.passed), None)
+                raise HTTPException(422, reason or "Model preflight failed")
+
+    return await _launch_deployment(
+        DeployModelRequest(
+            pool_id=str(launch.pool_id),
+            model_name=launch.model_name,
+            inference_model=recipe.model,
+            model_type=recipe.model_type,
+            model_version=recipe.revision,
+            engine=recipe.engine,
+            gpu_per_replica=recipe.gpu_per_replica,
+            replicas=1,
+            owner_id=request.headers.get("x-user-id"),
+            configuration=config,
+            ami_id=recipe.ami_id,
+            autoscaling=recipe.autoscaling,
+            auto_replica_enabled=recipe.autoscaling is not None,
+        ),
+        request,
+    )
+
+
 @router.post("/deploy")
 async def deploy_model(req: DeployModelRequest, request: Request):
+    if "approved_recipe" in (req.configuration or {}):
+        raise HTTPException(422, "Recipe metadata is assigned by the controller")
+    if approved.configured() and req.workload_type.lower() != "external":
+        raise HTTPException(409, "Select an approved recipe for this pool")
+    return await _launch_deployment(req, request)
+
+
+async def _launch_deployment(req: DeployModelRequest, request: Request):
     """Pool-first deploy.
 
     1. Validate pool exists and is running.
@@ -1804,11 +1742,17 @@ async def deploy_model(req: DeployModelRequest, request: Request):
     if not isinstance(pool_meta, dict):
         pool_meta = {}
 
+    _provisioning_route(pool_row.get("provider"), pool_meta)
+    reviewed = (req.configuration or {}).get("approved_recipe")
+    if reviewed and not any(
+        r.public() == reviewed for r in await _load_pool_recipes(pool_id_uuid, pool_row)
+    ):
+        raise HTTPException(409, "Pool or recipe changed during preflight")
     await _reject_duplicate_deployment(db_pool, req)
 
     # 1b. vLLM on AWS requires an explicit ami_id (the DLAMI to boot); reject
     # early so the operator sees an actionable 422 instead of a provisioning
-    # failure. This is AWS-only: DePIN/direct providers (nosana/akash/k8s) and
+    # failure. This is AWS-only: DePIN/direct providers (nosana/k8s) and
     # worker pools provision their own runtime and never consume an AMI, so the
     # gate must not fire for them (mirrors _build_provisioning_spec, which only
     # AWS-scopes ami_id).
@@ -1864,13 +1808,19 @@ async def deploy_model(req: DeployModelRequest, request: Request):
         derive_cache_key,
     )
     _recipe = (req.engine or "vllm").lower()
-    _blocked = await blocking_uncached_model(
+    _revision = revision_from(req.configuration) if _recipe in VLLM_ENGINES else None
+    _uri = resolve_artifact_uri(
+        configuration=req.configuration,
+        inference_model=req.inference_model,
+        model_name=req.model_name,
+    )
+    if _revision and not (_uri or "").startswith("hf://"):
+        raise HTTPException(status_code=422, detail="revision requires a Hugging Face model")
+    _existing_endpoint = (req.configuration or {}).get("approved_recipe", {}).get("source") == "endpoint"
+    _blocked = None if _existing_endpoint else await blocking_uncached_model(
         recipe=_recipe,
-        artifact_uri=resolve_artifact_uri(
-            configuration=req.configuration,
-            inference_model=req.inference_model,
-            model_name=req.model_name,
-        ),
+        artifact_uri=_uri,
+        revision=_revision,
         cache_repo=_mc_deps.get("repo"),
         cache_paths=_mc_deps.get("paths"),
     )
@@ -1928,11 +1878,6 @@ async def deploy_model(req: DeployModelRequest, request: Request):
         # req.inference_model directly diverged (scheme prefix on HF, or a
         # display name vs configuration.model_id on ollama) -> get_by_key miss
         # -> worker re-downloaded from origin instead of the CP mirror.
-        _uri = resolve_artifact_uri(
-            configuration=req.configuration,
-            inference_model=req.inference_model,
-            model_name=req.model_name,
-        )
         # Skip the CP cache pre-warm for public-cloud providers: their VMs pull
         # weights from origin directly (the load spec also bypasses the mirror),
         # so pre-warming would download to the CP for nothing — and over a
@@ -1944,8 +1889,8 @@ async def deploy_model(req: DeployModelRequest, request: Request):
             provider_prefers_origin_model_fetch(pool_row.get("provider"))
             and _mc_deps.egress_allowed()
         )
-        if _dl and _uri and not _origin_fetch and _recipe in MIRRORED_RECIPES:
-            _src, _mid, _rev = derive_cache_key(_recipe, str(_uri))
+        if _dl and _uri and not _existing_endpoint and not _origin_fetch and _recipe in MIRRORED_RECIPES:
+            _src, _mid, _rev = derive_cache_key(_recipe, str(_uri), _revision)
             _dl.start(source=_src, model_id=_mid, revision=_rev, engine_hint=req.engine)
     except Exception:
         pass  # pre-warm is best-effort; never block a deploy
@@ -1993,6 +1938,7 @@ async def deploy_model(req: DeployModelRequest, request: Request):
             "model_name": req.model_name,
             "pool_id": str(pool_id_uuid),
             "final_state": response_body.get("state"),
+            "recipe_digest": (req.configuration or {}).get("approved_recipe", {}).get("digest"),
         },
         status="success",
         org_id=str(req.org_id) if req.org_id else None,
@@ -2094,10 +2040,9 @@ async def get_deployment_status(deployment_id: str, request: Request):
                 model_deployment_pb2.GetDeploymentRequest(deployment_id=deployment_id)
             )
         except grpc.RpcError as e:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Deployment not found: {e.details()}",
-            )
+            if e.code() == grpc.StatusCode.NOT_FOUND:
+                raise HTTPException(status_code=404, detail="Deployment not found") from e
+            raise HTTPException(status_code=503, detail="Deployment status unavailable") from e
 
     # Fetch node_ids directly from the DB (not in proto response).
     node_ids: list[str] = []
@@ -2136,6 +2081,7 @@ async def get_deployment_status(deployment_id: str, request: Request):
         "pool_id": resp.pool_id,
         "model_name": resp.model_name,
         "model_version": resp.model_version,
+        "model_type": getattr(resp, "model_type", None) or "inference",
         "configuration": (
             _without_secrets(json.loads(resp.configuration))
             if resp.configuration
@@ -2193,6 +2139,10 @@ async def update_deployment(
     await _require_own_deployment(request, deployment_id)
     if req.endpoint is not None and await _in_a_pool(request, deployment_id):
         raise _pool_endpoint_refused()
+    if "approved_recipe" in (req.configuration or {}):
+        raise HTTPException(422, "Recipe metadata is assigned by the controller")
+    if approved.configured() and await _in_a_pool(request, deployment_id):
+        raise HTTPException(409, "Deploy a new approved recipe to change this pool deployment")
     _refuse_invalid_vllm_settings(req.configuration)
     # Persist control-plane-only fields (auto_replica) directly to DB
     # before/after the gRPC call, since gRPC doesn't carry these.
@@ -2255,7 +2205,7 @@ async def update_deployment(
                 action="deployment.update",
                 resource_type="deployment",
                 resource_id=deployment_id,
-                details=req.model_dump(exclude_none=True),
+                details={"fields": sorted(req.model_fields_set)},
                 org_id=await _lookup_org_id("deployment", deployment_id),
             )
 
@@ -2754,6 +2704,22 @@ async def _start_deployment_impl(
     if not isinstance(pool_meta, dict):
         pool_meta = {}
 
+    _provisioning_route(pool_row.get("provider"), pool_meta)
+
+    _resume_cfg = _source_field(row, "configuration")
+    if isinstance(_resume_cfg, str):
+        try:
+            _resume_cfg = json.loads(_resume_cfg)
+        except (ValueError, TypeError):
+            _resume_cfg = {}
+    _resume_ami = _resume_cfg.get("ami_id") if isinstance(_resume_cfg, dict) else None
+
+    if approved.configured():
+        current = await _load_pool_recipes(pool_id, pool_row)
+        original = _resume_cfg.get("approved_recipe") if isinstance(_resume_cfg, dict) else None
+        if not any(r.public() == original for r in current):
+            raise HTTPException(409, "Deployment no longer approved. Review the current pool recipes.")
+
     # 4. Clear the stale binding + reset to CREATED so PoolPlacer /
     # create_placeholder run on a clean slate (the old target_node_id points at
     # a destroyed node).
@@ -2763,17 +2729,6 @@ async def _start_deployment_impl(
             await deploys.set_state(deploy_uuid, "CREATED", tx=conn)
 
     # 5. Re-run the shared place+provision core.
-    # Read back the persisted ami_id from the deployment row's configuration so
-    # the operator's AMI selection is honoured on resume instead of falling back
-    # to resolve_ami's auto-pick.
-    _resume_cfg = _source_field(row, "configuration")
-    if isinstance(_resume_cfg, str):
-        try:
-            _resume_cfg = json.loads(_resume_cfg)
-        except (ValueError, TypeError):
-            _resume_cfg = {}
-    _resume_ami = _resume_cfg.get("ami_id") if isinstance(_resume_cfg, dict) else None
-
     deps = SimpleNamespace(
         db_pool=db_pool,
         controller=controller,
@@ -2966,15 +2921,16 @@ async def delete_deployment(deployment_id: str, request: Request):
                         _target_node_id, dep_uuid, exc_info=True,
                     )
 
-            # Clean up dependent records explicitly so deletion works even when
-            # DB constraints were created without ON DELETE behaviors.
+            # NULL means organization-wide access. Remove scoped policies and
+            # revoke the keys before detaching them, retaining their audit rows.
             async with conn.transaction():
                 await conn.execute(
-                    "UPDATE policies SET deployment_id = NULL WHERE deployment_id = $1",
+                    "DELETE FROM policies WHERE deployment_id = $1",
                     dep_uuid,
                 )
                 await conn.execute(
-                    "UPDATE api_keys SET deployment_id = NULL WHERE deployment_id = $1",
+                    "UPDATE api_keys SET is_active = FALSE, deployment_id = NULL "
+                    "WHERE deployment_id = $1",
                     dep_uuid,
                 )
                 await conn.execute(
@@ -3029,9 +2985,9 @@ async def create_pool(req: CreatePoolRequest, request: Request):
         ComputePoolRepository,
     )
 
-    # 1. Validate provider
+    # Validate the operator configuration without opening a cloud client.
     try:
-        get_adapter(req.provider)
+        cls = adapter_class(req.provider)
     except ValueError as e:
         raise HTTPException(
             status_code=400, detail=f"Invalid provider '{req.provider}'. {str(e)}",
@@ -3088,14 +3044,11 @@ async def create_pool(req: CreatePoolRequest, request: Request):
     db_pool = request.app.state.pool
     pool_repo = ComputePoolRepository(db_pool)
 
-    # 4. Determine pool_type from adapter capabilities (preserves the
-    #    legacy 'cluster' vs 'job' shape the gRPC servicer used to set).
-    try:
-        adapter = get_adapter(req.provider)
-        caps = adapter.get_capabilities()
-        pool_type = "cluster" if caps and caps.supports_cluster_mode else "job"
-    except Exception:
-        pool_type = "job"
+    pool_type = "cluster" if cls.POOL_MODE == "aws" else "job"
+    if cls.POOL_MODE == "direct" and not (req.allowed_gpu_types and req.allowed_gpu_types[0].strip()):
+        raise HTTPException(422, "Direct providers require a resource in allowed_gpu_types")
+    if req.provider == "worker":
+        req.provider = "on_prem"
 
     # 5. Build pool data and insert
     pool_id = uuid4()
@@ -3113,7 +3066,9 @@ async def create_pool(req: CreatePoolRequest, request: Request):
         "scheduling_policy": req.scheduling_policy_json or '{"strategy":"best_fit"}',
         "is_active": True,
         "lifecycle_state": "running",
-        "gpu_count": req.gpu_count or 1,
+        "gpu_count": req.gpu_count,
+        "max_nodes": req.max_nodes,
+        "metadata": req.metadata,
     }
     if req.region_constraint:
         # Persist the region so deploy-time provisioning can read it. Without
@@ -3160,26 +3115,6 @@ async def create_pool(req: CreatePoolRequest, request: Request):
         },
         org_id=req.owner_id if req.owner_type in ("org", "organization") else None,
     )
-
-    # 7. Persist org_id + metadata into compute_pools (separate UPDATE so
-    #    the pool create stays minimal). Non-fatal if it fails — the pool
-    #    row exists either way.
-    try:
-        async with db_pool.acquire() as conn:
-            await conn.execute(
-                """
-                UPDATE compute_pools
-                   SET org_id = $2,
-                       metadata = COALESCE($3::jsonb, metadata),
-                       updated_at = now()
-                 WHERE id = $1
-                """,
-                final_pool_id,
-                req.owner_id,
-                json.dumps(req.metadata) if req.metadata else None,
-            )
-    except Exception as e:
-        logger.warning("createpool: metadata/org_id update failed: %s", e)
 
     return {"pool_id": str(final_pool_id), "status": "CREATED"}
 
@@ -3250,114 +3185,48 @@ async def list_pools(
     request: Request,
     owner_id: str | None = None,
     limit: int = Query(100, ge=1, le=500),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=2_147_483_647),
+    q: str = Query("", max_length=128),
 ):
-    # The org comes from the gateway; the path segment is kept only so
-    # existing callers do not break.
+    from orchestration.repositories.pool_repo import ComputePoolRepository
+
+    # Keep the legacy path, but only the authenticated organization sets scope.
     owner_id = caller_org(request)
     if not owner_id:
         return {"pools": [], "total": 0}
 
-    async with _auth_channel() as channel:
-        stub = compute_pool_pb2_grpc.ComputePoolManagerStub(channel)
-
-        try:
-            resp = await stub.ListPools(
-                compute_pool_pb2.ListPoolsRequest(owner_id=owner_id)
-            )
-        except grpc.RpcError as e:
-            raise HTTPException(status_code=500, detail=e.details())
-
-    # Enrich with GPU Specs from DB
-    enriched_pools = []
-    conn = None
-    try:
-        conn = await asyncpg.connect(POSTGRES_DSN)
-        # Fetch available GPU specs
-        resources = await conn.fetch(
-            "SELECT DISTINCT gpu_type, gpu_memory_gb FROM provider_resources WHERE gpu_type IS NOT NULL"
-        )
-        gpu_resource_map = {
-            r["gpu_type"].upper(): r["gpu_memory_gb"] for r in resources
-        }
-        pool_states = await conn.fetch(
-            """
-            SELECT id::text AS pool_id, lifecycle_state::text AS lifecycle_state
-            FROM compute_pools
-            WHERE is_active = TRUE
-            """
-        )
-        pool_state_map = {
-            row["pool_id"]: row["lifecycle_state"] or POOL_STATE_RUNNING
-            for row in pool_states
-        }
-
-        for p in resp.pools:
-            pool_dict = {
-                "pool_id": p.pool_id,
-                "pool_name": p.pool_name,
-                "provider": p.provider,
-                "is_active": p.is_active,
-                "owner_type": p.owner_type,
-                "owner_id": p.owner_id,
-                "allowed_gpu_types": list(p.allowed_gpu_types),
-                "max_cost_per_hour": p.max_cost_per_hour,
-                "is_dedicated": p.is_dedicated,
-                "scheduling_policy_json": p.scheduling_policy_json,
-                "provider_pool_id": p.provider_pool_id,
-                "provider_credential_name": p.provider_credential_name,
-                "cluster_id": p.cluster_id,
-                "pool_type": p.pool_type,
-                "gpu_count": p.gpu_count or 1,
-                "lifecycle_state": pool_state_map.get(p.pool_id, POOL_STATE_RUNNING),
-                "created_at": p.created_at,
-                "updated_at": p.updated_at,
-                "gpu_specs": [],
-            }
-            pool_dict["gpu_specs"] = resolve_gpu_specs(
-                p.allowed_gpu_types, gpu_resource_map,
-            )
-
-            enriched_pools.append(pool_dict)
-    except Exception:
-        # Fallback to non-enriched if DB fails
-        return {
-            "pools": [
-                {
-                    "pool_id": p.pool_id,
-                    "pool_name": p.pool_name,
-                    "provider": p.provider,
-                    "is_active": p.is_active,
-                    "owner_type": p.owner_type,
-                    "owner_id": p.owner_id,
-                    "allowed_gpu_types": list(p.allowed_gpu_types),
-                    "max_cost_per_hour": p.max_cost_per_hour,
-                    "is_dedicated": p.is_dedicated,
-                    "scheduling_policy_json": p.scheduling_policy_json,
-                    "provider_pool_id": p.provider_pool_id,
-                    "provider_credential_name": p.provider_credential_name,
-                    "cluster_id": p.cluster_id,
-                    "pool_type": p.pool_type,
-                    "gpu_count": p.gpu_count or 1,
-                    "lifecycle_state": POOL_STATE_RUNNING,
-                    "created_at": p.created_at,
-                    "updated_at": p.updated_at,
-                }
-                for p in resp.pools
-            ]
-        }
-    finally:
-        if conn:
-            await conn.close()
-
-    # Apply server-side pagination
-    paginated = enriched_pools[offset : offset + limit]
-    return {"pools": paginated, "total": len(enriched_pools)}
+    repository = ComputePoolRepository(request.app.state.pool)
+    pools, total, resources = await repository.list_page(
+        owner_id, limit=limit, offset=offset, search=q.strip(),
+    )
+    # Membership comes from this page's inventory. A live control channel
+    # is stronger evidence than a previous heartbeat or lifecycle flag.
+    controller = getattr(request.app.state, "worker_controller", None)
+    for pool in pools:
+        worker_ids = pool.pop("worker_ids", None)
+        pool["gpu_specs"] = resolve_gpu_specs(pool["allowed_gpu_types"], resources)
+        adapter = ADAPTER_REGISTRY.get(pool["provider"])
+        pool["provider_enabled"] = adapter is not None
+        if adapter:
+            pool["provider_name"] = adapter.DISPLAY_NAME
+            uses_workers = adapter.POOL_MODE in ("worker", "cluster")
+            pool["uses_worker_registration"] = uses_workers
+            if uses_workers and worker_ids is not None:
+                pool["worker_count"] = len(worker_ids)
+                if controller is not None:
+                    connected = [
+                        conn for node_id in worker_ids
+                        if (conn := controller.registry.get(node_id)) is not None
+                    ]
+                    pool["connected_workers"] = len(connected)
+                    if not pool["gpu_specs"]:
+                        pool["gpu_specs"] = live_specs(connected)
+    return {"pools": pools, "total": total}
 
 
 @router.get("/pool/{pool_id}")
 async def get_pool(pool_id: str, request: Request):
-    await _require_own_pool(request, pool_id)
+    constraints = await _require_own_pool(request, pool_id) or {}
     async with _auth_channel() as channel:
         stub = compute_pool_pb2_grpc.ComputePoolManagerStub(channel)
 
@@ -3367,13 +3236,6 @@ async def get_pool(pool_id: str, request: Request):
             if e.code() == grpc.StatusCode.NOT_FOUND:
                 raise HTTPException(status_code=404, detail="Pool not found")
             raise HTTPException(status_code=500, detail=e.details())
-
-    try:
-        lifecycle_state = (
-            await _get_pool_lifecycle_state(UUID(pool_id))
-        ) or POOL_STATE_RUNNING
-    except Exception:
-        lifecycle_state = POOL_STATE_RUNNING
 
     return {
         "pool_id": p.pool_id,
@@ -3391,7 +3253,9 @@ async def get_pool(pool_id: str, request: Request):
         "cluster_id": p.cluster_id,
         "pool_type": p.pool_type,
         "gpu_count": p.gpu_count or 1,
-        "lifecycle_state": lifecycle_state,
+        "lifecycle_state": constraints.get("lifecycle_state") or POOL_STATE_RUNNING,
+        "region_constraint": constraints.get("region_constraint") or [],
+        "max_nodes": constraints.get("max_nodes"),
         "created_at": p.created_at,
         "updated_at": p.updated_at,
     }
@@ -3657,7 +3521,7 @@ async def delete_pool_rest(pool_id: str, request: Request):
         if not pool:
             raise HTTPException(status_code=404, detail="Pool not found")
 
-        # DIRECT-PROVISION (DePIN: nosana/akash/k8s) pool teardown. These pools
+        # DIRECT-PROVISION (DePIN: nosana/k8s) pool teardown. These pools
         # have NO reconciler provisioning_jobs, so step 2's force-cancel SQL
         # below is a no-op and every node's EXTERNAL PAID job (e.g. the Nosana
         # job at provider_instance_id) would keep running and billing after the
@@ -3673,6 +3537,8 @@ async def delete_pool_rest(pool_id: str, request: Request):
         _pool_provider = (
             pool.get("provider") if hasattr(pool, "get") else pool["provider"]
         )
+        if _pool_provider and _pool_provider not in ADAPTER_REGISTRY:
+            raise HTTPException(409, "Re-enable the pool provider before removing its resources")
         if is_direct_provision_provider(_pool_provider):
             _pool_cred = (
                 pool.get("provider_credential_name")
@@ -3721,6 +3587,22 @@ async def delete_pool_rest(pool_id: str, request: Request):
         # pool half-deleted (e.g. jobs cancelled but the pool row still
         # active, or deployments orphaned onto torn-down nodes).
         async with conn.transaction():
+            adapter = ADAPTER_REGISTRY.get(_pool_provider)
+            if adapter and adapter.POOL_MODE in ("worker", "cluster"):
+                # Registration takes the same lock. A self-managed host has
+                # no cloud deletion job that can finish the teardown later.
+                await conn.fetchval(
+                    "SELECT id FROM compute_pools WHERE id=$1 FOR NO KEY UPDATE",
+                    pool_uuid,
+                )
+                if await conn.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM compute_inventory "
+                    "WHERE pool_id=$1 AND state IS DISTINCT FROM 'terminated')",
+                    pool_uuid,
+                ):
+                    raise HTTPException(
+                        409, "Stop deployments and revoke all workers before deleting this pool"
+                    )
             # 1. DELETE EVERY deployment in the pool. The pool is going away,
             #    so its deployments go with it (the EC2 nodes are torn down in
             #    step 2, reclaiming any GPUs — no per-node refcount needed).
@@ -3728,13 +3610,13 @@ async def delete_pool_rest(pool_id: str, request: Request):
             #    created without ON DELETE behavior (same cleanup as the
             #    single-deployment DELETE /deployment/delete/{id} path).
             await conn.execute(
-                "UPDATE policies SET deployment_id = NULL "
+                "DELETE FROM policies "
                 "WHERE deployment_id IN "
                 "(SELECT deployment_id FROM model_deployments WHERE pool_id = $1)",
                 pool_uuid,
             )
             await conn.execute(
-                "UPDATE api_keys SET deployment_id = NULL "
+                "UPDATE api_keys SET is_active = FALSE, deployment_id = NULL "
                 "WHERE deployment_id IN "
                 "(SELECT deployment_id FROM model_deployments WHERE pool_id = $1)",
                 pool_uuid,
@@ -3905,7 +3787,7 @@ async def _pool_owner(pool_id: str):
     try:
         conn = await asyncpg.connect(POSTGRES_DSN)
         return await conn.fetchrow(
-            "SELECT owner_type, owner_id FROM compute_pools WHERE id = $1",
+            "SELECT owner_type, owner_id, lifecycle_state, region_constraint, max_nodes FROM compute_pools WHERE id = $1",
             UUID(pool_id),
         )
     except Exception as e:
@@ -3916,10 +3798,12 @@ async def _pool_owner(pool_id: str):
             await conn.close()
 
 
-async def _require_own_pool(request, pool_id: str) -> None:
+async def _require_own_pool(request, pool_id: str):
     """404 unless the caller's org owns the pool, as for deployments."""
-    if not owns_pool(request, await _pool_owner(pool_id)):
+    pool = await _pool_owner(pool_id)
+    if not owns_pool(request, pool):
         raise HTTPException(status_code=404, detail="Pool not found")
+    return pool
 
 
 @router.get("/logs/{deployment_id}")
@@ -4109,7 +3993,7 @@ async def get_deployment_log_stream_info(deployment_id: str, request: Request):
         # — the dashboard's toWsUrl helper owns it and would produce /api/api/...
         # if it were also present in this string.
         #
-        # Route by PROVIDER, NOT agent_kind: a DePIN (Nosana/Akash) placeholder
+        # Route by PROVIDER, NOT agent_kind: a DePIN (Nosana) placeholder
         # node keeps agent_kind="worker" even though it has no worker channel,
         # so the old `agent_kind == "worker"` gate sent Nosana deployments down
         # the worker path → "worker offline" and the Terminal Logs tab showed
@@ -4173,6 +4057,7 @@ async def get_deployment_log_stream_info(deployment_id: str, request: Request):
 async def list_all_deployments(
     request: Request,
     org_id: str | None = None,
+    pool_id: UUID | None = None,
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
 ):
@@ -4182,79 +4067,14 @@ async def list_all_deployments(
     The org comes from the gateway, never the query string, which is kept
     only so existing callers do not break. A caller with no org owns nothing.
     """
-    import logging
+    from orchestration.repositories.model_deployment_repo import ModelDeploymentRepository
 
     org_id = caller_org(request)
     if not org_id:
         return {"deployments": [], "total": 0}
 
-    logger = logging.getLogger("deployment-server")
-    logger.info(f"list_all_deployments called for org_id: {org_id}")
-
-    async with _auth_channel() as channel:
-        stub = model_deployment_pb2_grpc.ModelDeploymentServiceStub(channel)
-        try:
-            logger.info("Calling gRPC ListDeployments...")
-            resp = await stub.ListDeployments(
-                model_deployment_pb2.ListDeploymentsRequest(
-                    pool_id="", org_id=org_id or ""
-                )
-            )
-            logger.info(f"gRPC ListDeployments returned {len(resp.deployments)} items")
-        except grpc.RpcError as e:
-            logger.error(f"gRPC ListDeployments failed: {e.code()} - {e.details()}")
-            raise HTTPException(
-                status_code=500,
-                detail=f"Failed to list all deployments: {e.details()}",
-            )
-
-    # Enrich with created_at from DB (not available in gRPC response)
-    created_at_map = {}
-    conn = None
-    try:
-        dep_ids = [d.deployment_id for d in resp.deployments]
-        if dep_ids:
-            conn = await asyncpg.connect(POSTGRES_DSN)
-            rows = await conn.fetch(
-                "SELECT deployment_id::text, created_at FROM model_deployments WHERE deployment_id = ANY($1::uuid[])",
-                dep_ids,
-            )
-            created_at_map = {
-                row["deployment_id"]: row["created_at"].isoformat() if row["created_at"] else None
-                for row in rows
-            }
-    except Exception as e:
-        logger.warning(f"Failed to fetch created_at for deployments: {e}")
-    finally:
-        if conn:
-            await conn.close()
-
-    all_deployments = [
-        {
-            "deployment_id": d.deployment_id,
-            "model_name": d.model_name,
-            # The real model slug (e.g. hf://gemma3:4b), distinct from the
-            # human deployment name in model_name. The dashboard's Model column
-            # binds to this; without it the column falls back to model_name and
-            # shows the deployment name twice.
-            "inference_model": d.inference_model,
-            "model_version": d.model_version,
-            "state": d.state,
-            "replicas": d.replicas,
-            "pool_id": d.pool_id,
-            "created_at": created_at_map.get(d.deployment_id),
-            "engine": d.engine,
-            "endpoint": d.endpoint,
-            "org_id": d.org_id,
-            "model_type": d.model_type or "inference",
-            "error_message": d.error_message or None,
-        }
-        for d in resp.deployments
-    ]
-
-    # Apply server-side pagination
-    paginated = all_deployments[offset : offset + limit]
-    return {"deployments": paginated, "total": len(all_deployments)}
+    repository = ModelDeploymentRepository(request.app.state.pool, event_bus=None)
+    return await repository.list_page(org_id, limit=limit, offset=offset, pool_id=pool_id)
 
 
 @router.get("/provider/resources")
@@ -4280,7 +4100,7 @@ async def list_provider_resources(provider: str | None = None):
             all_resources = []
             errors = []
 
-            for provider_name in ADAPTER_REGISTRY.keys():
+            for provider_name in ADAPTER_REGISTRY.keys() - {"on_prem"}:
                 try:
                     adapter = get_adapter(provider_name)
                     provider_resources = await adapter.discover_resources()
@@ -4436,13 +4256,12 @@ async def _trusted_subscription(websocket: WebSocket, data: dict) -> dict | None
 async def websocket_logs_endpoint(websocket: WebSocket):
     """
     WebSocket endpoint for log streaming.
-    Supported providers: skypilot, k8s, nosana
+    Stream logs for registered Kubernetes or Nosana deployments.
     """
     await websocket.accept()
     logger.info("WebSocket connection accepted")
 
     stream_task = None
-    process = None
 
     try:
         # 1. Wait for subscription message
@@ -4465,63 +4284,7 @@ async def websocket_logs_endpoint(websocket: WebSocket):
         # Import asyncio for both branches
         import asyncio
 
-        if provider == "skypilot":
-            cluster_id = data.get("cluster_id")
-            service_name = data.get("service_name")
-
-            if not cluster_id or not service_name:
-                await websocket.send_json(
-                    {"type": "error", "message": "Missing cluster_id or service_name"}
-                )
-                await websocket.close()
-                return
-
-            logger.info(
-                f"Streaming logs for SkyPilot cluster {cluster_id}, service {service_name}"
-            )
-
-            # Start streaming process
-            # Use 'sky exec' to tail docker logs
-            cmd = [
-                "sky",
-                "exec",
-                cluster_id,
-                "--",
-                f"docker logs --tail 100 -f {service_name}",
-            ]
-
-            process = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
-            )
-
-            async def read_logs():
-                try:
-                    while True:
-                        line = await process.stdout.readline()
-                        if not line:
-                            break
-                        decoded = line.decode().strip()
-                        await websocket.send_json(
-                            {"type": "log", "data": decoded}
-                        )
-                except asyncio.CancelledError:
-                    pass
-                except Exception as e:
-                    logger.error(f"Error reading logs: {e}")
-
-            stream_task = asyncio.create_task(read_logs())
-
-            try:
-                # Wait for client to close or process to end
-                while True:
-                    try:
-                        await websocket.receive_text()
-                    except WebSocketDisconnect:
-                        break
-            finally:
-                stream_task.cancel()
-
-        elif provider == "k8s":
+        if provider == "k8s":
             instance = data.get("instance")
             namespace = data.get("namespace") or "default"
 
@@ -4701,9 +4464,4 @@ async def websocket_logs_endpoint(websocket: WebSocket):
     finally:
         if stream_task:
             stream_task.cancel()
-        if process and process.returncode is None:
-            try:
-                process.terminate()
-            except:
-                pass
         logger.info("WebSocket connection closed")

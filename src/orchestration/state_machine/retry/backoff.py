@@ -1,7 +1,5 @@
 """Exponential backoff with jitter for transient retries.
 
-Spec: docs/specs/2026-05-27-aws-ec2-node-allocation-design.md → 'Backoff math'.
-
 Formula:
     base = min(60, 2 ** attempt)
     delay = base/2 + random.uniform(0, base)

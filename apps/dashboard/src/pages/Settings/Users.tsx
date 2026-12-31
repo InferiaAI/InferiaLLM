@@ -1,3 +1,4 @@
+import { Select } from "@/components/ui/select";
 import { useCallback, useEffect, useMemo, useReducer } from "react";
 import { rbacService } from "@/services/rbacService";
 import type { User, Role, Invitation } from "@/services/rbacService";
@@ -284,23 +285,19 @@ export default function Users() {
                   </td>
                   <td className="px-6 py-4 text-muted-foreground">{user.email}</td>
                   <td className="px-6 py-4">
-                    <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-purple-500/10 text-purple-600 dark:text-purple-400 text-xs font-semibold relative max-w-[140px]">
-                      <UsersIcon className="w-3.5 h-3.5" />
-                      <select
-                        className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                    <Select className="w-36"
                         value={user.role}
                         onChange={(event) => handleRoleChange(user.id, event.target.value)}
                         disabled={user.email === currentUser?.email || !canManageRoles}
                         aria-label={`Set role for ${user.email}`}
                       >
+                        {!roles.some(r => r.name === user.role) && <option value={user.role}>{user.role}</option>}
                         {roles.map((role) => (
                           <option key={role.name} value={role.name}>
                             {role.name}
                           </option>
                         ))}
-                      </select>
-                      <span className="truncate capitalize">{user.role}</span>
-                    </div>
+                      </Select>
                   </td>
                   <td className="px-6 py-4 text-muted-foreground">
                     {user.created_at ? new Date(user.created_at).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }) : "-"}
@@ -434,9 +431,8 @@ export default function Users() {
               </div>
               <div>
                 <label htmlFor="invite-role" className="block text-sm font-medium mb-1">Role</label>
-                <select
+                <Select
                   id="invite-role"
-                  className="w-full p-2 border rounded bg-background"
                   value={inviteRole}
                   onChange={(event) => dispatch({ type: 'SET_FIELD', field: 'inviteRole', value: event.target.value })}
                 >
@@ -452,7 +448,7 @@ export default function Users() {
                       <option value="admin">Admin</option>
                     </>
                   )}
-                </select>
+                </Select>
               </div>
               <div className="flex justify-end gap-2 pt-2">
                 <button type="button" onClick={() => dispatch({ type: 'SET_SHOW_MODAL', payload: false })} className="px-4 py-2 text-sm font-medium">

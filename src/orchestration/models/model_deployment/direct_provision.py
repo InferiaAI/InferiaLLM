@@ -1,5 +1,5 @@
 """Shared background helper that provisions a DePIN/direct-adapter node
-(Nosana/Akash/k8s) and drives a deployment to RUNNING.
+(Nosana/k8s) and drives a deployment to RUNNING.
 
 This is the live replacement for the now-dead legacy ``worker.py`` DePIN tail
 (``ModelDeploymentWorker._provision_and_link``). It reuses the existing
@@ -139,7 +139,7 @@ def _build_metadata(d: dict) -> dict:
             except json.JSONDecodeError:
                 config = {}
         if isinstance(config, dict):
-            metadata = config
+            metadata = dict(config)
 
     # Inject model identifiers for job_builder (API key security).
     if d.get("inference_model"):
@@ -157,7 +157,7 @@ def _build_metadata(d: dict) -> dict:
         metadata["autoscale"] = True
     # Adapters read the GPU count from here; without it they assume none.
     if d.get("gpu_per_replica") is not None:
-        metadata.setdefault("gpu_allocated", int(d["gpu_per_replica"]))
+        metadata["gpu_allocated"] = int(d["gpu_per_replica"])
 
     return metadata
 
@@ -166,7 +166,7 @@ async def _apply_mirror(metadata: dict, provider, pool_id=None) -> None:
     """Point an in-cluster engine at the control plane's model mirror when the
     install has no egress, so the mirror is the only source.
 
-    Only Kubernetes pods can reach the control plane; Nosana and Akash nodes
+    Only Kubernetes pods can reach the control plane; Nosana nodes
     are on the public internet. Ollama pulls in its start script, which does
     not take the mirror yet.
     """
@@ -274,11 +274,17 @@ async def provision_direct_node(
     provider_instance_id = None
     try:
         metadata = _build_metadata(d)
+        # Overwrite untrusted deployment configuration with the actual owner.
+        metadata["organization_id"] = str(pool_row.get("owner_id") or "")
+        metadata["deployment_id"] = str(deploy_id)
+        metadata["model_id"] = d.get("inference_model") or d.get("model_name")
+        metadata["engine"] = d.get("engine")
         await _apply_mirror(metadata, provider, pool_id=pool_row.get("id"))
 
         node_spec = await adapter.provision_node(
             provider_resource_id=pool_row["allowed_gpu_types"][0],
             pool_id=pool_row["provider_pool_id"],
+            region=(pool_row.get("region_constraint") or [None])[0],
             metadata=metadata,
             provider_credential_name=cred_name,
         )

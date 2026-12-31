@@ -8,11 +8,12 @@ vi.mock("@/lib/api", () => ({
   computeApi: { get: vi.fn(), post: vi.fn(), delete: vi.fn() },
 }));
 
+const auth = vi.hoisted(() => ({ writable: true }));
 vi.mock("@/context/AuthContext", () => ({
   useAuth: () => ({
     user: { org_id: "org-1" },
     organizations: [],
-    hasPermission: () => true,
+    hasPermission: () => auth.writable,
   }),
 }));
 
@@ -21,14 +22,14 @@ import Deployments from "./Deployments";
 
 const api = computeApi as unknown as Record<"get" | "post" | "delete", ReturnType<typeof vi.fn>>;
 
-function renderWithState(state: string) {
+function renderWithState(state: string, route = "/dashboard/deployments") {
   api.get.mockResolvedValue({
     data: { deployments: [{ deployment_id: "dep-1", model_name: "qwen", state }] },
   });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
-      <MemoryRouter>
+      <MemoryRouter initialEntries={[route]}>
         <Deployments />
       </MemoryRouter>
     </QueryClientProvider>,
@@ -36,6 +37,7 @@ function renderWithState(state: string) {
 }
 
 beforeEach(() => {
+  auth.writable = true;
   api.post.mockResolvedValue({ data: {} });
   vi.spyOn(window, "confirm").mockReturnValue(true);
 });
@@ -62,5 +64,67 @@ describe("Deployments actions", () => {
     await screen.findAllByRole("button", { name: "Start" });
     expect(screen.getAllByRole("button", { name: "Delete" }).length).toBeGreaterThan(0);
     expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+  });
+
+  it("links to details and omits write controls for read-only users", async () => {
+    auth.writable = false;
+    renderWithState("STOPPED");
+    expect(await screen.findByRole("link", { name: "qwen" })).toHaveAttribute("href", "/dashboard/deployments/dep-1");
+    expect(screen.queryByRole("link", { name: "New deployment" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Start" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Delete" })).not.toBeInTheDocument();
+  });
+
+  it("names the deployment in destructive confirmations and respects cancellation", async () => {
+    vi.mocked(window.confirm).mockReturnValue(false);
+    renderWithState("FAILED");
+    await userEvent.click(await screen.findByRole("button", { name: "Delete" }));
+    expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining("qwen"));
+    expect(api.delete).not.toHaveBeenCalled();
+  });
+
+  it("distinguishes an unavailable list from an empty deployment history", async () => {
+    api.get.mockRejectedValueOnce(new Error("unavailable"));
+    renderWithState("RUNNING");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load deployments");
+    expect(screen.queryByText("No deployments yet")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Running")).toBeInTheDocument();
+  });
+
+  it("resets a filtered URL with no matches and retains the deployment action", async () => {
+    renderWithState("PENDING_NODE", "/dashboard/deployments?q=other&page=3");
+    await userEvent.click(await screen.findByRole("button", { name: "Clear search" }));
+    expect(screen.getByRole("searchbox", { name: "Search deployments" })).toHaveValue("");
+    expect(screen.getByText("Pending node")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
+  });
+
+  it("offers the next API batch when a matching model is outside the loaded results", async () => {
+    api.get.mockResolvedValueOnce({ data: {
+      deployments: [{ deployment_id: "dep-0", model_name: "test", state: "RUNNING" }],
+      total: 2,
+    } });
+    renderWithState("READY", "/dashboard/deployments?q=qwen");
+    await userEvent.click(await screen.findByRole("button", { name: /Load more deployments/ }));
+    expect(await screen.findByRole("link", { name: "qwen" })).toBeInTheDocument();
+    expect(api.get).toHaveBeenLastCalledWith("/deployment/deployments", {
+      params: { org_id: "org-1", limit: 500, offset: 1 },
+    });
+  });
+
+  it("paginates rows, filters by engine and returns to page one", async () => {
+    api.get.mockResolvedValueOnce({ data: {
+      deployments: Array.from({ length: 21 }, (_, index) => ({
+        deployment_id: String(index), model_name: "member-" + index,
+        engine: index === 0 ? "vllm" : "ollama", state: "READY",
+      })),
+    } });
+    renderWithState("READY");
+    await userEvent.click(await screen.findByRole("button", { name: "Next" }));
+    expect(screen.getByRole("link", { name: "member-20" })).toBeInTheDocument();
+    await userEvent.type(screen.getByRole("searchbox"), "vllm");
+    expect(screen.getByRole("link", { name: "member-0" })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "member-20" })).toBeNull();
   });
 });

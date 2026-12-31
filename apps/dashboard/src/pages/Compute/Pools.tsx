@@ -1,210 +1,197 @@
-import { useState, useEffect, useCallback } from "react";
-import { RefreshCw, Search } from "lucide-react";
-import { toast } from "sonner";
-import { cn } from "@/lib/utils";
-import { Link, useNavigate } from "react-router-dom";
+import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { Plus, RefreshCw, Search } from "lucide-react";
+import { Link } from "react-router-dom";
+import { InfoHint } from "@/components/ui/info-hint";
 import { useAuth } from "@/context/AuthContext";
-import { listPools, type PoolView } from "@/services/poolService";
+import { cn } from "@/lib/utils";
+import { listPoolsPage, type PoolView } from "@/services/poolService";
+
+const pageSize = 25;
+
+function isCount(value: number | null | undefined): value is number {
+  return value != null && Number.isSafeInteger(value) && value >= 0;
+}
+
+function poolStatus(pool: PoolView): { label: string; dot?: string; awaiting?: boolean } {
+  const state = pool.lifecycle_state?.toLowerCase();
+  if (state === "failed" || state === "error") return { label: "Failed", dot: "bg-red-500" };
+  if (state === "stopped" || state === "terminated") return { label: "Stopped" };
+  if (state === "terminating" || state === "stopping") return { label: "Stopping" };
+  if (pool.is_active === false) return { label: "Inactive" };
+  if (pool.provider_enabled === false) return { label: "Provider unavailable" };
+  if (state === "provisioning" || state === "pending") return { label: "Pending" };
+  if (!pool.is_active || !["active", "running", "ready"].includes(state)) return { label: "Unknown" };
+
+  const { worker_count: total, connected_workers: online } = pool;
+  const usesWorkers = pool.uses_worker_registration ??
+    (total != null || online != null || pool.provider === "on_prem" || pool.provider === "worker");
+  if (!usesWorkers) return { label: "Configured" };
+  if (total === 0 && (online === 0 || online == null)) return { label: "Awaiting worker", awaiting: true };
+  if (!isCount(total) || !isCount(online) || online > total) return { label: "Connection unknown" };
+  if (online === 0) return { label: "Disconnected", dot: "bg-red-500" };
+  return {
+    label: `${online} of ${total} connected`,
+    dot: online === total ? "bg-emerald-500" : "bg-amber-500",
+  };
+}
 
 export default function Pools() {
   const { hasPermission, user, organizations } = useAuth();
   const canCreate = hasPermission("deployment:create");
-  const navigate = useNavigate();
-
-  const [pools, setPools] = useState<PoolView[]>([]);
-  const [isLoading, setIsLoading] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
-  const [search, setSearch] = useState("");
-
   const orgId = user?.org_id || organizations?.[0]?.id || "";
+  return <PoolList key={orgId} orgId={orgId} canCreate={canCreate} />;
+}
 
-  const fetchPools = useCallback(
-    async (silent = false) => {
-      if (!orgId) return;
-      if (!silent) setIsLoading(true);
-      try {
-        const rows = await listPools(orgId);
-        setPools(rows);
-      } catch (e) {
-        console.error("listPools failed", e);
-        if (!silent) toast.error("Failed to load pools");
-      } finally {
-        if (!silent) setIsLoading(false);
-        setRefreshing(false);
-      }
-    },
-    [orgId],
-  );
-
+function PoolList({ orgId, canCreate }: { orgId: string; canCreate: boolean }) {
+  const [search, setSearch] = useState("");
+  const [{ q, offset }, setPage] = useState({ q: "", offset: 0 });
+  const filtering = q !== search.trim();
   useEffect(() => {
-    void fetchPools();
-    const interval = window.setInterval(() => void fetchPools(true), 15_000);
-    return () => window.clearInterval(interval);
-  }, [fetchPools]);
+    if (!filtering) return;
+    const timer = window.setTimeout(() => setPage({ q: search.trim(), offset: 0 }), 250);
+    return () => window.clearTimeout(timer);
+  }, [filtering, search]);
 
-  const handleRefresh = () => {
-    setRefreshing(true);
-    void fetchPools();
-  };
-
-  const filteredPools = pools.filter((p) => {
-    const haystack = [p.pool_name, p.pool_id, p.provider, p.pool_type]
-      .filter(Boolean)
-      .join(" ")
-      .toLowerCase();
-    return haystack.includes(search.toLowerCase());
+  const list = useQuery({
+    queryKey: ["pools", orgId, "list", q, offset],
+    queryFn: ({ signal }) => listPoolsPage(orgId, { limit: pageSize, offset, q }, signal),
+    enabled: !!orgId,
+    refetchInterval: 15_000,
+    refetchOnMount: "always",
+    retry: false,
   });
+  const { pools: matches = [], total = 0 } = list.data ?? {};
+  const showSearch = total > 0 || offset > 0 || !!search || !!q;
 
   return (
-    <div className="space-y-4 font-sans text-foreground dark:text-cream">
-      <div className="flex flex-col gap-4">
-        <h1 className="text-2xl font-bold tracking-tight">Compute Pools</h1>
-        <div className="flex items-center justify-between gap-4 flex-wrap">
-          <div className="flex items-center gap-2 flex-wrap">
-            <button
-              className="h-9 px-3 flex items-center gap-2 border rounded-md bg-card dark:border-border hover:bg-muted dark:hover:bg-card transition-colors text-sm font-medium text-fg-secondary dark:text-cream/85 shadow-sm"
-              onClick={handleRefresh}
-            >
-              <RefreshCw
-                className={cn("w-3.5 h-3.5", refreshing && "animate-spin")}
-              />
-              Refresh
-            </button>
-            <div className="relative">
-              <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
-              <input
-                placeholder="Search pools…"
-                className="h-9 w-56 rounded-md border dark:border-border bg-card pl-9 pr-4 text-sm outline-none focus:ring-1 focus:ring-ember-500 shadow-sm placeholder:text-muted-foreground dark:text-cream/85"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-              />
-            </div>
-          </div>
-
-          {canCreate && (
-            <Link
-              to="/dashboard/compute/pools/new"
-              className="h-9 px-4 bg-ember-600 text-white rounded-md text-sm font-medium hover:bg-ember-700 transition-colors shadow-sm inline-flex items-center gap-2"
-            >
-              + New Pool
+    <div className="min-w-0 space-y-6 text-foreground">
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <h1 className="text-[27px] font-semibold tracking-[-.04em]">Compute pools</h1>
+          <InfoHint label="Pool status">
+            Worker pools show how many registered hosts are connected. Configured means the pool is set up.
+            Check each deployment for readiness. The deployment count includes stopped deployments.
+          </InfoHint>
+        </div>
+        <div className="flex items-center gap-2">
+          <button type="button" className="console-button w-9 px-0"
+            aria-label="Refresh pools" title="Refresh pools"
+            disabled={!orgId || list.isFetching}
+            onClick={() => void list.refetch()}>
+            <RefreshCw aria-hidden size={15} className={cn(list.isFetching && "motion-safe:animate-spin")} />
+          </button>
+          {canCreate && orgId && (showSearch || list.isError) && (
+            <Link to="/dashboard/compute/pools/new" className="console-primary" aria-label="New pool">
+              <Plus aria-hidden size={16} /> <span>New<span className="hidden sm:inline"> pool</span></span>
             </Link>
           )}
         </div>
-      </div>
+      </header>
 
-      <div className="border rounded-xl bg-card overflow-hidden shadow-sm">
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead className="bg-muted/40 text-xs text-muted-foreground uppercase tracking-wider">
-              <tr>
-                <th className="px-6 py-3 text-left font-mono">Name</th>
-                <th className="px-6 py-3 text-left font-mono">Provider</th>
-                <th className="px-6 py-3 text-left font-mono">Type</th>
-                <th className="px-6 py-3 text-left font-mono">GPU Count</th>
-                <th className="px-6 py-3 text-left font-mono">GPU Types</th>
-                <th className="px-6 py-3 text-left font-mono">State</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y">
-              {isLoading && filteredPools.length === 0 ? (
-                <tr>
-                  <td
-                    colSpan={6}
-                    className="px-6 py-8 text-center text-muted-foreground"
-                  >
-                    Loading…
-                  </td>
-                </tr>
-              ) : filteredPools.length === 0 ? (
-                <tr>
-                  <td
-                    colSpan={6}
-                    className="px-6 py-12 text-center text-muted-foreground"
-                  >
-                    <div className="flex flex-col items-center gap-2">
-                      <div>No pools yet.</div>
-                      {canCreate && (
-                        <Link
-                          to="/dashboard/compute/pools/new"
-                          className="text-xs text-ember-600 hover:text-ember-700 underline"
-                        >
-                          Create your first pool
-                        </Link>
-                      )}
-                    </div>
-                  </td>
-                </tr>
-              ) : (
-                filteredPools.map((p) => (
-                  <tr
-                    key={p.pool_id}
-                    className="bg-background hover:bg-muted/50 dark:hover:bg-muted/10 transition-colors cursor-pointer"
-                    onClick={() =>
-                      navigate(`/dashboard/compute/pools/${p.pool_id}`)
-                    }
-                  >
-                    <td className="px-6 py-4">
-                      <div className="font-mono text-ember-600 hover:text-ember-700">
-                        {p.pool_name || p.pool_id.slice(0, 8)}
-                      </div>
-                      <div className="text-xs text-muted-foreground truncate max-w-[280px]">
-                        {p.pool_id}
-                      </div>
-                    </td>
-                    <td className="px-6 py-4 font-mono text-xs">
-                      {p.provider || "—"}
-                    </td>
-                    <td className="px-6 py-4 font-mono text-xs">
-                      {p.pool_type || "—"}
-                    </td>
-                    <td className="px-6 py-4 font-mono text-xs">
-                      {p.gpu_count ?? "—"}
-                    </td>
-                    <td className="px-6 py-4">
-                      <div className="flex flex-wrap gap-1 max-w-[200px]">
-                        {(p.allowed_gpu_types || []).slice(0, 3).map((g) => (
-                          <span
-                            key={g}
-                            className="text-xs font-mono bg-muted/40 px-1.5 py-0.5 rounded border"
-                          >
-                            {g}
-                          </span>
-                        ))}
-                        {(p.allowed_gpu_types || []).length > 3 && (
-                          <span className="text-xs text-muted-foreground">
-                            +{(p.allowed_gpu_types || []).length - 3} more
-                          </span>
-                        )}
-                        {(p.allowed_gpu_types || []).length === 0 && (
-                          <span className="text-xs text-muted-foreground">
-                            —
-                          </span>
-                        )}
-                      </div>
-                    </td>
-                    <td className="px-6 py-4">
-                      <span
-                        className={cn(
-                          "inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-xs font-medium",
-                          p.lifecycle_state === "active" ||
-                            p.lifecycle_state === "ready"
-                            ? "border-ember-500/20 text-ember-600 dark:text-ember-400 bg-ember-500/10"
-                            : p.lifecycle_state === "terminated" ||
-                                p.lifecycle_state === "failed"
-                              ? "border-red-500/20 text-red-600 dark:text-red-400 bg-red-500/10"
-                              : "border-muted-foreground/20 text-muted-foreground bg-muted-foreground/10",
-                        )}
-                      >
-                        {p.lifecycle_state || "unknown"}
-                      </span>
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+      {showSearch && (
+        <div className="flex items-center justify-between gap-3">
+          <div className="relative w-full max-w-sm">
+            <Search aria-hidden className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-muted-foreground" />
+            <input
+              type="search"
+              maxLength={128}
+              aria-label="Search pools"
+              placeholder="Search pools"
+              className="h-9 w-full border bg-background pl-9 pr-3 text-sm"
+              value={search}
+              onChange={e => setSearch(e.target.value)}
+            />
+          </div>
+          <span role="status" className="shrink-0 text-sm tabular-nums text-muted-foreground">
+            {filtering || list.isLoading ? "Searching…" : list.data && `${total} ${total === 1 ? "pool" : "pools"}`}
+          </span>
         </div>
-      </div>
+      )}
+
+      {list.isError && (
+        <p role="alert" className="text-sm">
+          {list.data ? "Could not update pools. Showing saved results." : "Could not load pools."}{" "}
+          <button type="button" className="font-medium underline underline-offset-4" onClick={() => void list.refetch()}>Retry</button>
+        </p>
+      )}
+      {!orgId || list.isLoading ? (
+        <p role="status" className="border-t py-12 text-center text-sm text-muted-foreground">
+          {orgId ? "Loading pools…" : "Select an organization to view pools."}
+        </p>
+      ) : matches.length === 0 && offset > 0 && !list.isError ? (
+        <p className="border-t py-12 text-center text-sm">This page is empty.{" "}
+          <button type="button" className="underline underline-offset-4" onClick={() => setPage({ q, offset: 0 })}>
+            Return to first page
+          </button>
+        </p>
+      ) : matches.length === 0 && !list.isError ? (
+        <div className="space-y-2 border-t py-16 text-center text-sm">
+          <p role="status" className="font-semibold">{q ? "No matching pools" : "No pools yet"}</p>
+          {q ? (
+            <button type="button" className="underline underline-offset-4" onClick={() => {
+              setSearch("");
+              setPage({ q: "", offset: 0 });
+            }}>Clear search</button>
+          ) : canCreate && (
+            <Link to="/dashboard/compute/pools/new" className="console-primary">Create your first pool</Link>
+          )}
+        </div>
+      ) : matches.length > 0 && (
+        <table aria-label="Compute pools" className="block w-full border-y text-left text-sm lg:table lg:table-fixed">
+          <thead className="sr-only border-b text-xs text-muted-foreground lg:not-sr-only">
+            <tr className="[&>th]:py-3 [&>th]:pr-3 [&>th]:font-medium">
+              <th scope="col" className="w-[30%]">Pool</th>
+              <th scope="col">Provider</th>
+              <th scope="col" className="w-[28%]">Status</th>
+              <th scope="col" className="w-[18%] text-right">Deployments</th>
+            </tr>
+          </thead>
+          <tbody className="block divide-y lg:table-row-group">
+            {matches.map(pool => {
+              const status = poolStatus(pool);
+              const tab = canCreate && status.awaiting ? "/workers" : "";
+              return (
+                <tr key={pool.pool_id} className="group relative grid grid-cols-2 gap-x-4 gap-y-2 py-4 hover:bg-muted/30 lg:table-row lg:[&>td]:py-4 lg:[&>td]:pr-3 [&>td]:min-w-0 [&>td]:[overflow-wrap:anywhere]">
+                  <td>
+                    <Link
+                      title={pool.pool_id}
+                      to={`/dashboard/compute/pools/${pool.pool_id}${tab}`}
+                      className="font-semibold after:absolute after:inset-0 group-hover:underline group-hover:underline-offset-4"
+                    >
+                      {pool.pool_name || pool.pool_id.slice(0, 8)}
+                    </Link>
+                  </td>
+                  <td className="text-muted-foreground">{pool.provider_name || pool.provider || "Unknown"}</td>
+                  <td className="col-start-2 row-start-1 text-right lg:text-left">
+                    <span className="inline-flex items-center gap-2 tabular-nums">
+                      <span aria-hidden className={cn("h-1.5 w-1.5 shrink-0 rounded-full", status.dot ?? "bg-muted-foreground")} />
+                      {status.label}
+                    </span>
+                  </td>
+                  <td className="text-right tabular-nums">
+                    <span className="text-muted-foreground lg:hidden">Deployments </span>
+                    {isCount(pool.deployment_count) ? pool.deployment_count : "Unavailable"}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      )}
+      {(total > pageSize || offset > 0) && (
+        <nav aria-label="Pool pages" className="flex flex-wrap items-center justify-between gap-3 text-sm">
+          <span className="tabular-nums text-muted-foreground">
+            {matches.length > 0 && `${offset + 1}–${offset + matches.length} of ${total}`}
+          </span>
+          <div className="flex gap-2">
+            <button type="button" className="console-button" disabled={!offset || filtering || list.isLoading}
+              onClick={() => setPage({ q, offset: Math.max(0, offset - pageSize) })}>Previous</button>
+            <button type="button" className="console-button" disabled={offset + pageSize >= total || filtering || list.isLoading}
+              onClick={() => setPage({ q, offset: offset + pageSize })}>Next</button>
+          </div>
+        </nav>
+      )}
     </div>
   );
 }

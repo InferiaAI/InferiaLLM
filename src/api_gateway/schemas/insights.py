@@ -44,13 +44,23 @@ class InsightsThroughput(BaseModel):
     avg_tokens_per_second: float = 0.0
 
 
+class ServiceTargets(BaseModel):
+    success_pct: float
+    first_token_ms: int
+    first_token_pct: float
+    on_time_streams: int
+
+
 class InsightsSummaryResponse(BaseModel):
+    targets: ServiceTargets | None = None
     totals: InsightsTotals
     latency_ms: InsightsLatency
     # Separate from latency: it is a fraction of a request's duration, not a
     # kind of it, and only streaming requests have one.
     ttft_ms: InsightsLatency = InsightsLatency()
     throughput: InsightsThroughput
+    # Optional chart sample, in request order. No customer or prompt data.
+    recent_latency_ms: list[int] = Field(default_factory=list, max_length=48)
 
 
 class InsightsTimeseriesBucket(BaseModel):
@@ -113,6 +123,7 @@ class InsightsDeploymentFilterOption(BaseModel):
 
 
 class InsightsFiltersResponse(BaseModel):
+    client_ip_logging: bool = False
     deployments: List[InsightsDeploymentFilterOption] = Field(default_factory=list)
     models: List[str] = Field(default_factory=list)
     ip_addresses: List[str] = Field(default_factory=list)

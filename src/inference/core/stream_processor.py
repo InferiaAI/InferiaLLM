@@ -25,6 +25,7 @@ class StreamProcessor:
         adapter: Any = None,
         state: Optional[Dict[str, Any]] = None,
         drop_usage_only: bool = False,
+        observe=None,
     ) -> Optional[str]:
         """Rewrite one SSE line. None means drop it entirely.
 
@@ -35,59 +36,53 @@ class StreamProcessor:
         hold more than one `data:` event separated by a blank line, or nothing
         at all when the provider sent something with no OpenAI equivalent.
         """
-        carriage = "\r" if line.endswith("\r") else ""
+        translating = adapter is not None and not getattr(
+            adapter, "stream_is_openai_format", True
+        )
         stripped = line.rstrip("\r")
-        if not stripped.startswith("data: "):
-            # While translating, the output is a fresh OpenAI stream, so the
-            # provider's own SSE field lines (`event: message_start` and the
-            # like) must not reach the client. Blank lines stay: they separate
-            # events.
-            translating = adapter is not None and not getattr(
-                adapter, "stream_is_openai_format", True
-            )
-            if translating and stripped.strip():
-                return None
-            return line
-
-        payload = stripped[6:].strip()
+        if stripped.startswith("data:"):
+            payload = stripped[5:].strip()
+        elif (
+            translating
+            and adapter.stream_json_lines
+            and stripped.lstrip().startswith("{")
+        ):
+            payload = stripped.strip()
+        else:
+            # Native translators generate fresh frames, including separators.
+            return None if translating else line
         if not payload or payload == "[DONE]":
-            return line
+            return None if translating else line
         try:
             event = json.loads(payload)
         except json.JSONDecodeError:
-            return line
+            return None if translating else line
         if not isinstance(event, dict):
-            return line
-
-        # `_parse_usage` has already taken the numbers from the raw chunk, so
-        # this drops nothing. The client never asked for the frame.
-        if drop_usage_only and event.get("usage") and not event.get("choices"):
-            return None
+            return None if translating else line
 
         events = [event]
-        if adapter is not None and not getattr(
-            adapter, "stream_is_openai_format", True
-        ):
+        if translating:
             try:
                 events = adapter.transform_stream_event(event, state) or []
             except Exception:
-                # Drop it. Passing the provider's own event through would hand
-                # the client a chunk it cannot parse, mid-stream and silently;
-                # raising would throw away a response already half-read.
                 logger.warning("stream transform failed", exc_info=True)
-                events = []
+                return None
 
-        if model is not None:
-            for ev in events:
-                if isinstance(ev, dict) and "model" in ev:
-                    ev["model"] = model
-
-        if not events:
+        lines = []
+        for ev in events:
+            # Count translated usage before hiding an unrequested usage frame.
+            if translating and observe:
+                observe(ev)
+            if drop_usage_only and ev.get("usage") and not ev.get("choices"):
+                continue
+            if model is not None and "model" in ev:
+                ev["model"] = model
+            lines.append("data: " + json.dumps(ev, separators=(",", ":")))
+        if not lines:
             return None
-        return "\n\n".join(
-            f"data: {json.dumps(ev, separators=(',', ':'))}{carriage}"
-            for ev in events
-        )
+        # _framed adds the line ending. Each JSON line needs a full SSE separator.
+        suffix = "\n" if translating else ("\r" if line.endswith("\r") else "")
+        return "\n\n".join(lines) + suffix
 
     @staticmethod
     def _sse(event: Any) -> bytes:
@@ -107,6 +102,7 @@ class StreamProcessor:
         rewrite_model: Optional[str] = None,
         adapter: Any = None,
         drop_usage_chunk: bool = False,
+        error_sink: Optional[Dict[str, Any]] = None,
     ) -> AsyncGenerator[bytes, None]:
         """
         Wraps a stream generator to track usage.
@@ -137,7 +133,22 @@ class StreamProcessor:
         pending = ""
         # One per stream. Adapters are shared singletons, so a translator that
         # needs to remember anything between events keeps it here.
-        stream_state: Dict[str, Any] = {}
+        translating = adapter is not None and not getattr(
+            adapter, "stream_is_openai_format", True
+        )
+        stream_state: Dict[str, Any] = {
+            "model": rewrite_model or usage_tracker.get("_tokenizer_model", "")
+        }
+
+        def observe(event):
+            if "error" in event and error_sink is not None and not error_sink:
+                error_sink.update(status_code=502, message="Upstream generation failed")
+            if (
+                StreamProcessor._record_usage(event, usage_tracker)
+                and usage_tracker.get("ttft_ms") is None
+            ):
+                usage_tracker["ttft_ms"] = int((time.time() - start_time) * 1000)
+
         # Incremental, so a multibyte character split across two chunks is held
         # until its remaining bytes arrive. A plain bytes.decode(errors="ignore")
         # per chunk silently drops the leading part and eats the character.
@@ -145,7 +156,7 @@ class StreamProcessor:
 
         def _one(line: str) -> Optional[str]:
             return StreamProcessor._transform_line(
-                line, rewrite_model, adapter, stream_state, drop_usage_chunk
+                line, rewrite_model, adapter, stream_state, drop_usage_chunk, observe
             )
 
         def _framed(text: str, flush: bool = False) -> str:
@@ -156,7 +167,8 @@ class StreamProcessor:
                 out, pending = pending, ""
                 if not out:
                     return ""
-                return _one(out) or ""
+                done = _one(out)
+                return done + "\n" if translating and done else done or ""
             lines = pending.split("\n")
             pending = lines.pop()
             if not lines:
@@ -164,28 +176,26 @@ class StreamProcessor:
             # A dropped line takes its newline with it, or the stream fills
             # with blank frames.
             return "".join(
-                done + "\n" for done in (_one(ln) for ln in lines)
-                if done is not None
+                done + "\n" for done in (_one(ln) for ln in lines) if done is not None
             )
 
         try:
             async for chunk in stream_generator:
-                # Parse usage and detect the first actual content token.
-                has_content, buffer = StreamProcessor._parse_usage(
-                    chunk, usage_tracker, buffer
-                )
-                if has_content and usage_tracker.get("ttft_ms") is None:
-                    usage_tracker["ttft_ms"] = int((time.time() - start_time) * 1000)
+                # Native provider streams are counted after translation.
+                if not translating:
+                    has_content, buffer = StreamProcessor._parse_usage(
+                        chunk, usage_tracker, buffer
+                    )
+                    if has_content and usage_tracker.get("ttft_ms") is None:
+                        usage_tracker["ttft_ms"] = int(
+                            (time.time() - start_time) * 1000
+                        )
 
                 if rewrite_model is None and adapter is None:
                     yield chunk
                     continue
 
-                text = (
-                    decoder.decode(chunk)
-                    if isinstance(chunk, bytes)
-                    else str(chunk)
-                )
+                text = decoder.decode(chunk) if isinstance(chunk, bytes) else str(chunk)
                 out = _framed(text)
                 if out:
                     yield out.encode("utf-8")
@@ -203,10 +213,10 @@ class StreamProcessor:
                 if out:
                     yield out.encode("utf-8")
 
-            if adapter is not None and not getattr(
-                adapter, "stream_is_openai_format", True
-            ):
+            if translating:
                 for event in adapter.finalize_stream(stream_state):
+                    if isinstance(event, dict):
+                        observe(event)
                     yield StreamProcessor._sse(event)
         except Exception as e:
             logger.error(f"Stream processing error: {e}")
@@ -254,30 +264,37 @@ class StreamProcessor:
                 except json.JSONDecodeError:
                     continue
 
-                # Case 1: Provider-reported usage in stream chunks (preferred).
-                usage = event.get("usage")
-                if isinstance(usage, dict):
-                    usage_tracker["prompt_tokens"] = usage.get(
-                        "prompt_tokens", usage_tracker.get("prompt_tokens", 0)
-                    )
-                    usage_tracker["completion_tokens"] = usage.get(
-                        "completion_tokens", usage_tracker.get("completion_tokens", 0)
-                    )
-                    usage_tracker["_provider_usage_seen"] = True
-
-                # Case 2: Fallback token estimate from streamed content when usage is absent.
-                content = StreamProcessor._extract_content(event)
-                if content:
+                if isinstance(event, dict) and StreamProcessor._record_usage(
+                    event, usage_tracker
+                ):
                     has_content = True
-                    if not usage_tracker.get("_provider_usage_seen"):
-                        # Approximation only; replaced if provider usage arrives later.
-                        usage_tracker["completion_tokens"] = usage_tracker.get(
-                            "completion_tokens", 0
-                        ) + StreamProcessor._estimate_tokens(content, usage_tracker)
 
             return has_content, remaining
         except Exception:
             return has_content, buffer
+
+    @staticmethod
+    def _record_usage(event: dict, usage_tracker: dict) -> bool:
+        # Case 1: Provider-reported usage in stream chunks (preferred).
+        usage = event.get("usage")
+        if isinstance(usage, dict):
+            usage_tracker["prompt_tokens"] = usage.get(
+                "prompt_tokens", usage_tracker.get("prompt_tokens", 0)
+            )
+            usage_tracker["completion_tokens"] = usage.get(
+                "completion_tokens", usage_tracker.get("completion_tokens", 0)
+            )
+            usage_tracker["_provider_usage_seen"] = True
+
+        # Case 2: Fallback token estimate from streamed content when usage is absent.
+        content = StreamProcessor._extract_content(event)
+        if content:
+            if not usage_tracker.get("_provider_usage_seen"):
+                # Approximation only; replaced if provider usage arrives later.
+                usage_tracker["completion_tokens"] = usage_tracker.get(
+                    "completion_tokens", 0
+                ) + StreamProcessor._estimate_tokens(content, usage_tracker)
+        return bool(content)
 
     @staticmethod
     def _extract_content(event: Dict[str, Any]) -> str:

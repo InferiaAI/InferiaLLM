@@ -310,7 +310,7 @@ async def get_node_log_stream(
 
     The dashboard node ``Logs`` tab is node-scoped. Worker/cloud-worker nodes
     stream over the worker control channel (the existing
-    ``/v1/admin/workers/{id}/logs`` path). DePIN nodes (Nosana/Akash) have NO
+    ``/v1/admin/workers/{id}/logs`` path). DePIN nodes (Nosana) have NO
     worker channel — hitting that path returns ``worker offline`` and the tab
     shows nothing. For those we reuse the provider's log-streaming info (the
     exact live path the deployment ``Terminal Logs`` tab already uses), so the
@@ -513,7 +513,7 @@ async def delete_node(
             node_id,
         )
 
-    # Direct-provision (DePIN: nosana/akash/k8s) fall-through. These nodes have
+    # Direct-provision (DePIN: nosana/k8s) fall-through. These nodes have
     # no reconciler job, so they reach this soft-delete branch. They record a
     # provider_instance_id (e.g. the Nosana job address) that keeps an EXTERNAL
     # PAID job running until the adapter stops it — soft_delete_node alone leaks
@@ -749,7 +749,7 @@ async def get_depin_details(
     _granted: bool = Depends(_need_perm("deployment:list")),
     _owned: None = Depends(_require_own_node),
 ):
-    """Per-node instance details for a DePIN (Nosana/Akash) node — the Instance
+    """Per-node instance details for a DePIN (Nosana) node — the Instance
     Details tab. Reads the node's stored metadata (which ``NodeView`` drops)
     plus a one-shot live job poll for node/deployment addresses, service URL,
     price and current job state. The live poll degrades to ``None`` on error."""
@@ -901,7 +901,7 @@ async def get_provisioning(
 
     # Phases summary via the legacy node_provisioning_events log. Repo
     # may be None for nodes that predate the event log entirely
-    # (worker / nosana / akash), in which case the phases list is empty.
+    # (worker / nosana), in which case the phases list is empty.
     # Scope the phase summary to THIS node — a pool accumulates many nodes and a
     # pool-wide DISTINCT ON (phase) mixes their events (e.g. a prior node's
     # bootstrapping/failed showing on a fresh node before it has provisioned).
@@ -926,7 +926,7 @@ async def get_provisioning(
 
     # current_phase / terminal: prefer the job row when present (the
     # state-machine path), fall back to the legacy current_phase repo
-    # call for nodes that don't have a job row (worker / nosana / akash).
+    # call for nodes that don't have a job row (worker / nosana).
     if job is not None:
         current_phase = job.phase.value
         terminal = job.phase.is_terminal

@@ -12,12 +12,12 @@ interface NodeMetricsProps {
   currentPhase?: string | null;
 }
 
-const GPU_COLORS = ["#2563eb", "#db2777", "#16a34a", "#9333ea", "#ea580c", "#0891b2"];
+const GPU_COLORS = ["hsl(var(--foreground))", "#848484", "#505050", "#c0c0c0", "#686868", "#a0a0a0"];
 
 function Panel({ title, children }: { title: string; children: React.ReactElement }) {
   return (
-    <div className="rounded-xl border bg-card text-card-foreground shadow-sm p-4">
-      <h3 className="font-mono text-sm font-semibold mb-3">{title}</h3>
+    <div className="rounded-md border border-border bg-card text-card-foreground p-4">
+      <h3 className="text-sm font-medium mb-3">{title}</h3>
       <ResponsiveContainer width="100%" height={220}>
         {children}
       </ResponsiveContainer>
@@ -48,7 +48,7 @@ function NodeMetricsLive({ nodeId }: { nodeId: string }) {
     return <div className="p-6 text-sm text-muted-foreground">Loading metrics…</div>;
   }
   if (isError) {
-    return <div className="p-6 text-sm text-red-500">Couldn’t load metrics for this node.</div>;
+    return <div className="p-6 text-sm text-destructive">Couldn’t load metrics for this node.</div>;
   }
 
   const samples = data?.samples ?? [];
@@ -71,7 +71,7 @@ function NodeMetricsLive({ nodeId }: { nodeId: string }) {
           <XAxis dataKey="label" tick={{ fontSize: 11 }} minTickGap={24} />
           <YAxis tick={{ fontSize: 11 }} domain={[0, 100]} />
           <Tooltip />
-          <Line type="monotone" dataKey="cpu_pct" stroke="#2563eb" strokeWidth={2} dot={false} name="CPU %" />
+          <Line type="monotone" dataKey="cpu_pct" stroke="hsl(var(--foreground))" strokeWidth={2} dot={false} name="CPU %" />
         </LineChart>
       </Panel>
 
@@ -81,7 +81,7 @@ function NodeMetricsLive({ nodeId }: { nodeId: string }) {
           <XAxis dataKey="label" tick={{ fontSize: 11 }} minTickGap={24} />
           <YAxis tick={{ fontSize: 11 }} />
           <Tooltip />
-          <Area type="monotone" dataKey="mem_used_gib" stroke="#16a34a" fill="#16a34a" fillOpacity={0.35} name="Used GiB" />
+          <Area type="monotone" dataKey="mem_used_gib" stroke="hsl(var(--foreground))" fill="hsl(var(--foreground))" fillOpacity={0.35} name="Used GiB" />
         </AreaChart>
       </Panel>
 
@@ -122,8 +122,8 @@ function NodeMetricsLive({ nodeId }: { nodeId: string }) {
           <YAxis tick={{ fontSize: 11 }} tickFormatter={formatBpsTick} width={80} />
           <Tooltip formatter={formatBpsTick} />
           <Legend />
-          <Line type="monotone" dataKey="net_rx_bps" stroke="#0891b2" strokeWidth={2} dot={false} name="RX" />
-          <Line type="monotone" dataKey="net_tx_bps" stroke="#ea580c" strokeWidth={2} dot={false} name="TX" />
+          <Line type="monotone" dataKey="net_rx_bps" stroke="hsl(var(--foreground))" strokeWidth={2} dot={false} name="RX" />
+          <Line type="monotone" dataKey="net_tx_bps" stroke="#888888" strokeWidth={2} dot={false} name="TX" />
         </LineChart>
       </Panel>
 
@@ -134,8 +134,8 @@ function NodeMetricsLive({ nodeId }: { nodeId: string }) {
           <YAxis tick={{ fontSize: 11 }} tickFormatter={formatBpsTick} width={80} />
           <Tooltip formatter={formatBpsTick} />
           <Legend />
-          <Line type="monotone" dataKey="disk_read_bps" stroke="#9333ea" strokeWidth={2} dot={false} name="Read" />
-          <Line type="monotone" dataKey="disk_write_bps" stroke="#db2777" strokeWidth={2} dot={false} name="Write" />
+          <Line type="monotone" dataKey="disk_read_bps" stroke="hsl(var(--foreground))" strokeWidth={2} dot={false} name="Read" />
+          <Line type="monotone" dataKey="disk_write_bps" stroke="#888888" strokeWidth={2} dot={false} name="Write" />
         </LineChart>
       </Panel>
     </div>

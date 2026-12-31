@@ -1,0 +1,18 @@
+# Optional Gateway API Inference Extension example. Use the workload and EPP
+# Service names from your installation. The selector must match one model only.
+apiVersion: inference.networking.k8s.io/v1
+kind: InferencePool
+metadata:
+  name: inferia-vllm
+spec:
+  selector:
+    matchLabels:
+      inferia-instance: REPLACE_WITH_WORKLOAD
+      inferia-engine: vllm
+  targetPorts:
+    - number: 8000
+  endpointPickerRef:
+    name: inferia-vllm-epp
+    port:
+      number: 9002
+    failureMode: FailClose

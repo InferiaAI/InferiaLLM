@@ -168,7 +168,7 @@ export function useSandboxChat(deploymentId: string | null, opts?: UseSandboxCha
       isLoadingRef.current = false;
       setIsLoading(false);
     }
-  }, [opts?.modelName, opts?.isImageModel]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [opts?.modelName, opts?.isImageModel]);
 
   return { messages, setMessages, clear, hydrated: loadedFor === deploymentId, isLoading, send };
 }

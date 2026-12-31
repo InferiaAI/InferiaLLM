@@ -156,7 +156,7 @@ export interface AuthResponse {
 }
 
 export const authService = {
-    login: async (credentials: any) => {
+    login: async (credentials: { username: string; password: string; totp_code?: string }) => {
         const { data } = await api.post<AuthResponse>("/auth/login", credentials);
         return data;
     },

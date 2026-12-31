@@ -273,8 +273,8 @@ async def test_count_live_inventory_counts_every_state(pool):
 async def test_finalize_pool_delete_cascades_stray_deployment(pool):
     """A terminal model_deployments row still referencing the pool when the
     finalizer runs cascades away cleanly via the compute_pools ON DELETE
-    CASCADE FK (deployment → inference_logs CASCADE, policies/api_keys SET
-    NULL). Proves the hard-delete never trips a FK violation and leaves ZERO
+    CASCADE FK (inference logs and scoped policies removed, scoped keys
+    revoked). Proves the hard-delete never trips a FK violation and leaves ZERO
     deployment residue."""
     repo = ComputePoolRepository(pool)
     org_id = await _seed_org(pool)
@@ -300,7 +300,7 @@ async def test_finalize_pool_delete_cascades_stray_deployment(pool):
         )
         await c.execute(
             "INSERT INTO api_keys(id, name, key_hash, prefix, org_id, "
-            "deployment_id) VALUES($1,'k',$2,$3,$4,$5)",
+            "deployment_id, is_active) VALUES($1,'k',$2,$3,$4,$5,true)",
             f"ak-{deploy_id}", f"hash-{deploy_id}", f"pre{str(deploy_id)[:6]}",
             str(org_id), deploy_id,
         )
@@ -316,19 +316,20 @@ async def test_finalize_pool_delete_cascades_stray_deployment(pool):
                 "SELECT count(*) FROM model_deployments WHERE deployment_id=$1",
                 deploy_id,
             ) == 0
-            # inference_logs cascaded; policies/api_keys detached (SET NULL).
+            # Cascades bypass the HTTP handlers but must also retire access.
             assert await c.fetchval(
                 "SELECT count(*) FROM inference_logs WHERE deployment_id=$1",
                 deploy_id,
             ) == 0
             assert await c.fetchval(
-                "SELECT deployment_id FROM policies WHERE id=$1",
+                "SELECT count(*) FROM policies WHERE id=$1",
                 f"pol-{deploy_id}",
-            ) is None
-            assert await c.fetchval(
-                "SELECT deployment_id FROM api_keys WHERE id=$1",
+            ) == 0
+            key = await c.fetchrow(
+                "SELECT deployment_id, is_active, retired_deployment_id FROM api_keys WHERE id=$1",
                 f"ak-{deploy_id}",
-            ) is None
+            )
+            assert key and tuple(key) == (None, False, deploy_id)
     finally:
         async with pool.acquire() as c:
             await c.execute("DELETE FROM policies WHERE id=$1", f"pol-{deploy_id}")

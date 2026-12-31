@@ -10,9 +10,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from time import monotonic
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 
+from orchestration.repositories.inventory_repo import DuplicateNodeError
+from orchestration.workers.worker_controller.gpu_inventory import reported_cards
 from orchestration.workers.worker_controller.auth import (
     InvalidBootstrapToken,
     InvalidTokenError,
@@ -164,7 +167,7 @@ async def register_worker(
     if not token:
         raise HTTPException(401, "invalid_bootstrap_token")
     try:
-        db_claim = await _consume_bootstrap_token(None, token=token)
+        db_claim = await _consume_bootstrap_token(getattr(request.app.state, "pool", None), token=token)
     except InvalidBootstrapToken:
         raise HTTPException(401, "invalid_bootstrap_token")
     if str(db_claim.pool_id) != str(body.pool_id):
@@ -212,11 +215,6 @@ async def register_worker(
     return RegisterResponse(node_id=node_id_str, worker_jwt=worker_jwt)
 
 
-class DuplicateNodeError(Exception):
-    """Raised by inventory.upsert_worker when (pool_id, node_name) is taken
-    by a non-worker-kind row (cannot be upgraded in place)."""
-
-
 # ---------------------------------------------------------------------------
 # WS /v1/workers/channel
 # ---------------------------------------------------------------------------
@@ -241,11 +239,13 @@ async def worker_channel(
         await ws.close(code=1008, reason="invalid token")
         return
 
-    # Refuse the connection if the node has been revoked (state=terminated).
-    # The worker's JWT remains technically valid until expiry, but this gate
-    # prevents a revoked worker from re-attaching on reconnect.
+    # A signed token can outlive both its inventory row and its pool.
     node = await inventory.get_node_by_id(claims.sub)
-    if node and node.get("state") == "terminated":
+    if (
+        not node
+        or str(node.get("pool_id")) != str(claims.pool_id)
+        or node.get("state") == "terminated"
+    ):
         await ws.close(code=1008, reason="node revoked")
         return
 
@@ -284,11 +284,18 @@ async def worker_channel(
             body = data.get("body") or {}
             if env_type == "Heartbeat":
                 hb = HeartbeatBody.model_validate(body)
+                # Registration contains names and host RAM, but per-card VRAM
+                # first becomes available on the structured heartbeat.
+                cards = reported_cards(
+                    hb.metrics.gpus if hb.metrics else [], node.get("gpu_total") or 0,
+                )
+                conn.extras["gpu_inventory"] = (monotonic(), cards)
                 await inventory.update_heartbeat_with_telemetry(
                     node_id=claims.sub,
                     used=hb.used,
                     loaded_models=hb.loaded_models,
                     deploy_metrics=[m.model_dump() for m in hb.deploy_metrics],
+                    gpu_inventory=[card.model_dump() for card in cards],
                 )
                 # Buffer the structured telemetry sample for the dashboard
                 # Metrics tab. Optional field — older workers omit it.

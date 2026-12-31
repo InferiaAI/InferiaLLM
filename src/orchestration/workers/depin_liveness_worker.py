@@ -1,6 +1,6 @@
 """DePIN deployment liveness + resume reconciler.
 
-DePIN providers (Nosana/Akash) run the inference engine as a single externally
+DePIN providers (Nosana) run the inference engine as a single externally
 managed container, driven by a fire-and-forget background coroutine
 (``provision_direct_node``): PENDING_NODE → DEPLOYING (model loading) → RUNNING
 (endpoint serving). That coroutine is the only thing advancing a DePIN deploy,

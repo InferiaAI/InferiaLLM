@@ -6,6 +6,18 @@ from orchestration.models.model_deployment.deployment_server import (
 RESOURCE_MAP = {"A100-80GB": 80, "RTX 4090": 24}
 
 
+def test_unknown_or_incomplete_worker_card_reports_stay_unknown():
+    from orchestration.workers.worker_controller.gpu_inventory import reported_cards
+
+    card = {"index": 0, "name": "A10G", "mem_total_mib": 24576}
+    assert reported_cards([card], 2) == []
+    assert reported_cards([card, card], 2) == []
+    assert reported_cards([dict(card, name="NVIDIA")], 1) == []
+    assert reported_cards([dict(card, mem_total_mib=0)], 1) == []
+    assert reported_cards([dict(card, mem_total_mib="unknown")], 1) == []
+    assert reported_cards("malformed", 1) == []
+
+
 class TestProviderResources:
 
     def test_a_named_gpu_comes_from_the_map(self):

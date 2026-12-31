@@ -8,23 +8,9 @@ from uuid import UUID
 
 import pytest
 from fastapi import FastAPI
+from starlette.websockets import WebSocketDisconnect
 
-# Repo-wide version skew: starlette 0.35.1's TestClient still passes
-# ``app=`` to ``httpx.Client``, which httpx 0.28+ removed. Drop the kwarg
-# silently for the duration of this module so the existing sync
-# TestClient-based tests in this file keep working. The proper fix is a
-# starlette / httpx upgrade — tracked separately.
-import httpx as _httpx
-_orig_client_init = _httpx.Client.__init__
-
-
-def _patched_client_init(self, *args, **kwargs):
-    kwargs.pop("app", None)
-    return _orig_client_init(self, *args, **kwargs)
-
-
-_httpx.Client.__init__ = _patched_client_init  # type: ignore[assignment]
-from fastapi.testclient import TestClient  # noqa: E402
+from fastapi.testclient import TestClient
 
 from orchestration.api import workers
 from orchestration.workers.worker_controller.auth import (
@@ -85,16 +71,18 @@ class FakeInventory:
         self.marked_ready.append(node_id)
 
     async def get_node_by_id(self, node_id):
-        # No revoked-node check in these tests; return a non-terminated row
-        # for any id that's already been "registered" (i.e. attempts to
-        # mark_ready_worker). Otherwise return None to mirror real behaviour.
-        return {"id": node_id, "state": "ready"}
+        return {"id": node_id, "state": "ready", "pool_id": POOL_ID, "gpu_total": 1}
 
     async def update_heartbeat(self, *, node_id, used, loaded_models):
         self.heartbeats.append({"node_id": node_id, "used": used, "loaded_models": loaded_models})
 
-    async def update_heartbeat_with_telemetry(self, *, node_id, used, loaded_models, deploy_metrics=None):
-        self.heartbeats.append({"node_id": node_id, "used": used, "loaded_models": loaded_models})
+    async def update_heartbeat_with_telemetry(
+        self, *, node_id, used, loaded_models, deploy_metrics=None, gpu_inventory=None,
+    ):
+        self.heartbeats.append({
+            "node_id": node_id, "used": used, "loaded_models": loaded_models,
+            "gpu_inventory": gpu_inventory,
+        })
 
 
 class _TokenStore:
@@ -261,7 +249,7 @@ def test_a_bootstrap_token_registers_only_once(app_and_deps, tokens, second_name
 
 def test_a_stateless_bootstrap_jwt_is_not_accepted(app_and_deps):
     """Tokens minted before single-use tokens were JWTs; they no longer register."""
-    from jose import jwt as _jwt
+    import jwt as _jwt
     import time as _time
 
     app, _auth, _reg, inventory = app_and_deps
@@ -462,6 +450,24 @@ def test_register_oversized_fields_rejected(app_and_deps):
 # ---------------------------------------------------------------------------
 # WebSocket channel
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("record", [
+    None,
+    {"state": "terminated", "pool_id": POOL_ID},
+    {"state": "ready", "pool_id": "another-pool"},
+])
+def test_channel_requires_current_membership(app_and_deps, record):
+    app, auth, _reg, inventory = app_and_deps
+    token = auth.mint_worker_token(node_id="node-old", pool_id=POOL_ID)
+    with patch.object(inventory, "get_node_by_id", return_value=record):
+        with pytest.raises(WebSocketDisconnect) as closed:
+            with TestClient(app).websocket_connect(
+                "/v1/workers/channel", headers={"Authorization": f"Bearer {token}"}
+            ):
+                pytest.fail("Worker without a matching live inventory row was admitted")
+    assert closed.value.code == 1008
+    assert not inventory.marked_ready
 
 
 def test_channel_invalid_token_closes(app_and_deps):
@@ -746,7 +752,8 @@ def test_channel_heartbeat_with_metrics_recorded_into_registry(app_and_deps):
     NOTE: registry.detach() is called on WS disconnect and clears the node's
     buffer, so we must assert INSIDE the websocket_connect context (while the
     node is still attached)."""
-    app, auth, registry, _inv = app_and_deps
+    app, auth, registry, inventory = app_and_deps
+    gpu = {"index": 0, "name": "A100", "mem_total_mib": 81920}
     token = auth.mint_worker_token(node_id="node-metrics", pool_id=POOL_ID)
     client = TestClient(app)
     with client.websocket_connect(
@@ -760,7 +767,10 @@ def test_channel_heartbeat_with_metrics_recorded_into_registry(app_and_deps):
             "body": {
                 "used": {},
                 "loaded_models": [],
-                "metrics": {"ts": "2026-01-01T00:00:00Z", "cpu_pct": 42.0, "gpus": []},
+                "metrics": {
+                    "ts": "2026-01-01T00:00:00Z", "cpu_pct": 42.0,
+                    "gpus": [{**gpu, "mem_used_mib": 9216, "util_pct": 34}],
+                },
             },
         })
         import time as _t
@@ -770,6 +780,9 @@ def test_channel_heartbeat_with_metrics_recorded_into_registry(app_and_deps):
         assert len(samples) == 1
         assert samples[0]["ts"] == "2026-01-01T00:00:00Z"
         assert samples[0]["cpu_pct"] == 42.0
+        assert inventory.heartbeats[-1]["gpu_inventory"] == [gpu]
+        from orchestration.workers.worker_controller.gpu_inventory import live_specs
+        assert live_specs([registry.get("node-metrics")]) == [{"gpu_type": "A100", "vram": 80}]
 
 
 def test_channel_heartbeat_without_metrics_no_op_for_registry(app_and_deps):

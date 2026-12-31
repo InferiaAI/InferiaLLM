@@ -38,12 +38,27 @@ const baseDeployment = {
 // the entire module with different values per describe block.
 
 describe("DeploymentOverview — endpoint display with default INFERENCE_URL", () => {
+  it("links speech models to Multi-model and shows the audio gateway routes", async () => {
+    const { default: DeploymentOverview } = await import("./DeploymentOverview");
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <DeploymentOverview deployment={{ ...baseDeployment, model_type: "audio_generation", engine: "speaches" }} />
+      </QueryClientProvider>,
+      { wrapper: MemoryRouter }
+    );
+    expect(screen.getByRole("link", { name: "Open Multi-model" })).toHaveAttribute("href", "/dashboard/multi-model");
+    expect(screen.getByText(location.origin + "/inf/v1/audio/transcriptions")).toBeInTheDocument();
+    expect(screen.getByText(location.origin + "/inf/v1/audio/speech")).toBeInTheDocument();
+    expect(screen.queryByText(/chat\/completions/)).not.toBeInTheDocument();
+  });
+
   it("shows the chat completions endpoint", async () => {
     const { default: DeploymentOverview } = await import("./DeploymentOverview");
     render(
       <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
         <DeploymentOverview deployment={baseDeployment} />
-      </QueryClientProvider>
+      </QueryClientProvider>,
+      { wrapper: MemoryRouter }
     );
     // The /v1/chat/completions path should be visible somewhere
     expect(screen.getAllByText(/\/v1\/chat\/completions/i).length).toBeGreaterThan(0);
@@ -67,7 +82,8 @@ describe("DeploymentOverview — absolute endpoint URL with relative INFERENCE_U
     render(
       <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
         <DeploymentOverview deployment={baseDeployment} />
-      </QueryClientProvider>
+      </QueryClientProvider>,
+      { wrapper: MemoryRouter }
     );
 
     // Find the text containing /v1/chat/completions
@@ -88,7 +104,8 @@ describe("DeploymentOverview — absolute endpoint URL with relative INFERENCE_U
     render(
       <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
         <DeploymentOverview deployment={baseDeployment} />
-      </QueryClientProvider>
+      </QueryClientProvider>,
+      { wrapper: MemoryRouter }
     );
 
     const endpointEl = screen.getByText(/\/v1\/chat\/completions/i);
@@ -118,7 +135,8 @@ describe("DeploymentOverview — absolute endpoint URL with absolute INFERENCE_U
     render(
       <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
         <DeploymentOverview deployment={baseDeployment} />
-      </QueryClientProvider>
+      </QueryClientProvider>,
+      { wrapper: MemoryRouter }
     );
 
     const endpointEl = screen.getByText(/\/v1\/chat\/completions/i);
@@ -151,7 +169,8 @@ describe("DeploymentOverview — embedding endpoint display with relative INFERE
     render(
       <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
         <DeploymentOverview deployment={embeddingDeployment} />
-      </QueryClientProvider>
+      </QueryClientProvider>,
+      { wrapper: MemoryRouter }
     );
 
     // The embedding completions URL should be absolute

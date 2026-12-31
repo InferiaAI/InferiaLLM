@@ -6,12 +6,19 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
+from orchestration.messaging.uri_validation import validate_hf_revision
 from orchestration.models.model_cache import deps as cache_deps
 
 logger = logging.getLogger(__name__)
 
 HF_API_BASE = "https://huggingface.co/api/models"
 HF_RESOLVE_BASE = "https://huggingface.co"
+
+
+def _hf_model_url(model_id: str, revision: str | None) -> str:
+    base = f"{HF_API_BASE}/{model_id}"
+    return base if revision is None else f"{base}/revision/{validate_hf_revision(revision)}"
+
 
 # Field names HF model configs use for the native context window. Multimodal
 # configs (e.g. Gemma 3) nest the language model under "text_config".
@@ -45,7 +52,7 @@ def _native_context_from_config(config: Optional[Dict[str, Any]]) -> Optional[in
 
 
 async def fetch_native_max_len(
-    model_id: str, hf_token: Optional[str] = None
+    model_id: str, hf_token: Optional[str] = None, *, revision: str | None = None,
 ) -> Optional[int]:
     """Best-effort fetch of a model's native context window from its config.json.
 
@@ -56,7 +63,8 @@ async def fetch_native_max_len(
     """
     if not cache_deps.egress_allowed():
         return None
-    url = f"{HF_RESOLVE_BASE}/{model_id}/resolve/main/config.json"
+    ref = "main" if revision is None else validate_hf_revision(revision)
+    url = f"{HF_RESOLVE_BASE}/{model_id}/resolve/{ref}/config.json"
     headers = {}
     if hf_token:
         headers["Authorization"] = f"Bearer {hf_token}"
@@ -134,6 +142,7 @@ class FormatCheckResult:
 async def check_model_accessibility(
     model_id: str,
     hf_token: Optional[str] = None,
+    *, revision: str | None = None,
 ) -> PreflightResult:
     """
     Check if a HuggingFace model is accessible.
@@ -141,7 +150,7 @@ async def check_model_accessibility(
     """
     if not cache_deps.egress_allowed():
         return PreflightResult(accessible=True, skipped=True)
-    url = f"{HF_API_BASE}/{model_id}"
+    url = _hf_model_url(model_id, revision)
     headers = {}
     if hf_token:
         headers["Authorization"] = f"Bearer {hf_token}"
@@ -186,6 +195,7 @@ async def check_model_format(
     model_id: str,
     engine: str,
     hf_token: Optional[str] = None,
+    *, revision: str | None = None,
 ) -> FormatCheckResult:
     """
     Check if a HuggingFace model's format is compatible with the target engine.
@@ -200,7 +210,7 @@ async def check_model_format(
     if not cache_deps.egress_allowed():
         return FormatCheckResult(compatible=True, skipped=True)
 
-    url = f"{HF_API_BASE}/{model_id}"
+    url = _hf_model_url(model_id, revision)
     headers = {}
     if hf_token:
         headers["Authorization"] = f"Bearer {hf_token}"
@@ -311,12 +321,12 @@ async def check_ollama_model_exists(model_id: str) -> OllamaCheckResult:
 
 
 async def fetch_hf_model_info(
-    model_id: str, hf_token: Optional[str] = None
+    model_id: str, hf_token: Optional[str] = None, *, revision: str | None = None,
 ) -> Optional[Dict[str, Any]]:
     """Fetch full model metadata from HF API. Returns None on failure."""
     if not cache_deps.egress_allowed():
         return None
-    url = f"{HF_API_BASE}/{model_id}"
+    url = _hf_model_url(model_id, revision)
     headers = {}
     if hf_token:
         headers["Authorization"] = f"Bearer {hf_token}"
@@ -524,7 +534,7 @@ class ImageCheckResult:
 
 async def check_docker_image_exists(image: Optional[str]) -> ImageCheckResult:
     """Check if a Docker image tag exists on the registry via HEAD to manifest."""
-    if not image:
+    if not image or not cache_deps.egress_allowed():
         return ImageCheckResult(exists=True, skipped=True)
 
     # Parse image: registry/repo:tag
@@ -534,8 +544,11 @@ async def check_docker_image_exists(image: Optional[str]) -> ImageCheckResult:
         return ImageCheckResult(exists=True, skipped=True)
 
     # Split tag
-    repo_and_tag = image
-    if ":" in parts[-1]:
+    if "@" in image:
+        repo_path, tag = image.split("@", 1)
+        if ":" in repo_path.rsplit("/", 1)[-1]:
+            repo_path = repo_path.rsplit(":", 1)[0]
+    elif ":" in parts[-1]:
         tag = parts[-1].split(":")[-1]
         repo_path = image.rsplit(":", 1)[0]
     else:

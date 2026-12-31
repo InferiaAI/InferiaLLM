@@ -1,0 +1,22 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: inferia-web
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: inferia-web
+  ports:
+    - {name: web, port: 8000, targetPort: web}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: inferia-orchestration
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: inferia-orchestration
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+    - {name: grpc, port: 50051, targetPort: grpc}

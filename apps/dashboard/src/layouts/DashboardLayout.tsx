@@ -1,466 +1,181 @@
-import { Outlet, NavLink, useNavigate, useLocation, Navigate, Link } from "react-router-dom";
-import { useAuth } from "@/context/AuthContext";
-import { logout as authServiceLogout } from "@/services/authService";
+import { Suspense, useEffect, useState } from "react";
+import { Link, Navigate, NavLink, Outlet } from "react-router-dom";
 import {
-  LayoutDashboard,
-  Rocket,
-  Key,
-  LogOut,
-  Database,
-  Users,
-  Shield,
-  Menu,
-  Search,
-  Building2,
-  Clock,
-  Box,
-  Boxes,
-  Sun,
-  Moon,
-  PanelLeftClose,
-  PanelLeftOpen,
-  ChevronRight,
-  Activity,
-  BarChart3,
-  Plus,
-  FlaskConical,
-  Workflow,
-  Puzzle,
-  Wallet,
-  ShieldCheck,
-  type LucideIcon,
+  Activity, BarChart3, BookOpen, Boxes, Building2, CircleUserRound,
+  Clock, Cpu, FlaskConical, KeyRound, Layers3, LayoutGrid, LogOut, Menu, Moon,
+  PanelLeft, Plug, Plus, Puzzle, Search, Shield, ShieldCheck, Sun, Users, Wallet,
+  Calculator, Combine, X, type LucideIcon,
 } from "lucide-react";
-import { cn } from "@/lib/utils";
-import { useMemo, useState } from "react";
-import { useTheme } from "@/components/theme-provider";
-import { SpotlightSearch, useSpotlight } from "@/components/SpotlightSearch";
-import { isExternalAuthMode } from "@/lib/authMode";
+import { SpotlightSearch, type PageLink } from "@/components/SpotlightSearch";
+import { useTheme } from "@/hooks/useTheme";
+import { useAuth } from "@/context/AuthContext";
 import { extensionPagePath, useExtensionPages, type ExtensionSection } from "@/hooks/useExtensionPages";
+import { isExternalAuthMode } from "@/lib/authMode";
+import { cn } from "@/lib/utils";
+import { logout as endSession } from "@/services/authService";
 
-const navItems: (NavItem & { permission?: string })[] = [
-  { href: "/dashboard", label: "Overview", icon: LayoutDashboard, exact: true, permission: "organization:view" },
-  { href: "/dashboard/insights", label: "Insights", icon: BarChart3, permission: "deployment:list" },
-  { href: "/dashboard/deployments", label: "Deployments", icon: Rocket, permission: "deployment:list" },
-  { href: "/dashboard/sandbox", label: "Sandbox", icon: FlaskConical, permission: "deployment:list" },
-  { href: "/dashboard/workflows", label: "Workflows", icon: Workflow, permission: "deployment:list" },
-  { href: "/dashboard/compute/pools", label: "Compute Pools", icon: Box, permission: "deployment:list" },
-  { href: "/dashboard/models", label: "Models", icon: Boxes, permission: "model:list" },
-  { href: "/dashboard/api-keys", label: "API Keys", icon: Key, permission: "api_key:list" },
+type Item = PageLink & { permission?: string; localOnly?: boolean; superadminOnly?: boolean };
+type Group = { title: string; label: string; section: ExtensionSection; links: Item[] };
+
+const groups: Group[] = [
+  { title: "Workspace", label: "Primary navigation", section: "monitor", links: [
+    { href: "/dashboard", label: "Overview", icon: LayoutGrid, permission: "organization:view" },
+    { href: "/dashboard/deployments", label: "Deployments", icon: Layers3, permission: "deployment:list" },
+    { href: "/dashboard/compute/pools", label: "Compute pools", icon: Cpu, permission: "deployment:list", keywords: "gpu hosts servers" },
+    { href: "/dashboard/insights", label: "Usage", icon: BarChart3, permission: "deployment:list", keywords: "insights latency requests tokens" },
+  ] },
+  { title: "Tools", label: "Build navigation", section: "build", links: [
+    { href: "/dashboard/capacity", label: "Capacity planner", icon: Calculator, permission: "deployment:list", keywords: "gpu servers size forecast users" },
+    { href: "/dashboard/sandbox", label: "Sandbox", icon: FlaskConical, permission: "deployment:list", keywords: "playground test chat" },
+    { href: "/dashboard/multi-model", label: "Multi-model", icon: Combine, permission: "deployment:list", keywords: "voice agent speech compare review workflows" },
+    { href: "/dashboard/api-keys", label: "API keys", icon: KeyRound, permission: "api_key:list" },
+  ] },
+  { title: "Administration", label: "Settings navigation", section: "admin", links: [
+    { href: "/dashboard/distribution", label: "Distribution", icon: Wallet, superadminOnly: true, localOnly: true, keywords: "customer portal partner router invitations revenue credits" },
+    { href: "/dashboard/settings/organization", label: "Organization", icon: Building2, permission: "organization:view", localOnly: true },
+    { href: "/dashboard/settings/users", label: "Users", icon: Users, permission: "member:list", localOnly: true, keywords: "invite members team" },
+    { href: "/dashboard/settings/roles", label: "Roles", icon: Shield, permission: "role:list", localOnly: true, keywords: "permissions access" },
+    { href: "/dashboard/settings/providers", label: "Integrations", icon: Plug, permission: "organization:update", keywords: "providers configure cloud" },
+    { href: "/dashboard/models", label: "Model cache", icon: Boxes, permission: "model:list", superadminOnly: true, keywords: "models storage downloads" },
+    { href: "/dashboard/settings/audit-logs", label: "Audit log", icon: Clock, permission: "audit_log:list" },
+    { href: "/dashboard/status", label: "System status", icon: Activity, permission: "organization:view" },
+  ] },
 ];
 
-const settingsItems: (NavItem & { permission?: string })[] = [
-  { href: "/dashboard/settings/organization", label: "Organization", icon: Building2, permission: "organization:view" },
-  { href: "/dashboard/settings/users", label: "Users", icon: Users, permission: "member:list" },
-  { href: "/dashboard/settings/roles", label: "Roles", icon: Shield, permission: "role:list" },
-  { href: "/dashboard/settings/audit-logs", label: "Audit Logs", icon: Clock, permission: "audit_log:list" },
-  { href: "/dashboard/settings/providers", label: "Providers", icon: Database, permission: "organization:update" },
-  { href: "/dashboard/settings/security", label: "Security", icon: Shield },
-  { href: "/dashboard/status", label: "System Status", icon: Activity, permission: "organization:view" },
-];
-
-// Icons an extension page may name. A small map rather than lucide's full set,
-// which would put every icon in the bundle; unknown names get the puzzle piece.
 const extensionIcons: Record<string, LucideIcon> = {
-  puzzle: Puzzle,
-  chart: BarChart3,
-  activity: Activity,
-  wallet: Wallet,
-  shield: ShieldCheck, // not Shield, which Roles and Security already use
+  puzzle: Puzzle, chart: BarChart3, activity: Activity, wallet: Wallet, shield: ShieldCheck,
 };
-
-const breadcrumbLabels: Record<string, string> = {
-  dashboard: "Overview",
-  insights: "Insights",
-  deployments: "Deployments",
-  sandbox: "Sandbox",
-  workflows: "Workflows",
-  compute: "Compute",
-  nodes: "Nodes",
-  pools: "Pools",
-  models: "Models",
-  "api-keys": "API Keys",
-  settings: "Settings",
-  organization: "Organization",
-  users: "Users",
-  roles: "Roles",
-  "audit-logs": "Audit Logs",
-  providers: "Providers",
-  security: "Security",
-  status: "System Status",
-};
-
-function SidebarItem({
-  item,
-  isCollapsed,
-  closeMobile,
-}: {
-  item: NavItem;
-  isCollapsed: boolean;
-  closeMobile: () => void;
-}) {
-  const Icon = item.icon;
-
-  return (
-    <NavLink
-      to={item.href}
-      end={item.exact}
-      onClick={closeMobile}
-      title={isCollapsed ? item.label : undefined}
-      aria-label={item.label}
-      className={({ isActive }) =>
-        cn(
-          "group relative flex items-center gap-2.5 rounded-xl px-3 py-2 text-sm transition-colors duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40",
-          isActive
-            ? "bg-ember-500/12 text-ember-700 dark:bg-primary/15 dark:text-primary"
-            : "text-fg-secondary hover:bg-foreground/[0.04] hover:text-foreground dark:text-muted-foreground dark:hover:bg-white/5 dark:hover:text-foreground",
-          isCollapsed && "justify-center px-2.5"
-        )
-      }
-    >
-      {({ isActive }) => (
-        <>
-          <span
-            className={cn(
-              "absolute left-0 top-1/2 h-6 w-1 -translate-y-1/2 rounded-r-md bg-ember-600 transition-opacity dark:bg-primary",
-              isActive ? "opacity-100" : "opacity-0"
-            )}
-            aria-hidden="true"
-          />
-          <Icon
-            className={cn(
-              "h-4 w-4 shrink-0 transition-colors",
-              isActive
-                ? "text-ember-700 dark:text-primary"
-                : "text-fg-muted group-hover:text-foreground dark:text-muted-foreground dark:group-hover:text-foreground"
-            )}
-          />
-          <span className={cn("truncate", isCollapsed && "sr-only")}>{item.label}</span>
-        </>
-      )}
-    </NavLink>
-  );
-}
-
-function NavSection({
-  title,
-  items,
-  isCollapsed,
-  closeMobile,
-  label,
-}: {
-  title: string;
-  items: NavItem[];
-  isCollapsed: boolean;
-  closeMobile: () => void;
-  label: string;
-}) {
-  if (items.length === 0) {
-    return null;
-  }
-
-  return (
-    <div>
-      {!isCollapsed && (
-        <div className="mb-2 px-3 text-[10px] font-bold uppercase tracking-[0.18em] text-muted-foreground">{title}</div>
-      )}
-      <nav className="space-y-0.5" aria-label={label}>
-        {items.map((item) => (
-          <SidebarItem key={item.href} item={item} isCollapsed={isCollapsed} closeMobile={closeMobile} />
-        ))}
-      </nav>
-    </div>
-  );
-}
+const guide = { href: "/dashboard/guide", label: "Setup guide", icon: BookOpen };
+const account = { href: "/dashboard/settings/security", label: "Security", icon: CircleUserRound, keywords: "password 2fa account" };
 
 export default function DashboardLayout() {
-  const { logout, user, isLoading, hasPermission } = useAuth();
-  const navigate = useNavigate();
-  const location = useLocation();
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const { theme, setTheme } = useTheme();
-  const spotlight = useSpotlight();
-  const [isCollapsed, setIsCollapsed] = useState(() => {
-    const stored = localStorage.getItem("sidebarCollapsed");
-    return stored === "true";
-  });
+  const { logout, user, organizations, isLoading, hasPermission, isSuperadmin } = useAuth();
+  const { setTheme } = useTheme();
+  const { pages } = useExtensionPages();
+  const [menu, setMenu] = useState(false);
+  const [search, setSearch] = useState(false);
+  const [collapsed, setCollapsed] = useState(() => localStorage.getItem("sidebarCollapsed") === "true");
+  const external = isExternalAuthMode();
 
-  const externalAuth = isExternalAuthMode();
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key === "k") {
+        event.preventDefault();
+        setSearch(open => !open);
+        setMenu(false);
+      } else if (event.key === "Escape") setMenu(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
-  // S5: In external mode roles are opaque UUIDs — derive label from permissions.
-  const primaryRole = externalAuth
-    ? (user?.permissions?.includes("organization:update") ? "Admin" : "Member")
-    : (user?.roles?.[0] || "member")
-        .replace(/[_-]/g, " ")
-        .replace(/\b\w/g, (c) => c.toUpperCase());
-
-  const filteredNavItems = useMemo(
-    () => navItems.filter((item) => !item.permission || hasPermission(item.permission)),
-    [hasPermission]
-  );
-
-  const { pages: extensionPages } = useExtensionPages();
-  const extensionItems = (section: ExtensionSection) =>
-    extensionPages
-      .filter((p) => p.section === section)
-      .map((p) => ({ href: extensionPagePath(p), label: p.title, icon: extensionIcons[p.icon] ?? Puzzle }));
-
-  const filteredSettingsItems = useMemo(
-    () =>
-      settingsItems.filter((item) => {
-        if (externalAuth && [
-          "/dashboard/settings/organization",
-          "/dashboard/settings/users",
-          "/dashboard/settings/roles",
-        ].includes(item.href)) {
-          return false;
-        }
-        return !item.permission || hasPermission(item.permission);
-      }),
-    [hasPermission, externalAuth]
-  );
-
-  const breadcrumbItems = useMemo(() => {
-    const segments = location.pathname.split("/").filter(Boolean);
-    const relevant = segments[0] === "dashboard" ? segments.slice(1) : segments;
-    const basePath = "/dashboard";
-
-    // An extension page reads as its own title, not "ext / <plugin> / <page>".
-    if (relevant[0] === "ext") {
-      const page = extensionPages.find((p) => p.plugin === relevant[1] && p.id === relevant[2]);
-      return [{ path: location.pathname, label: page?.title ?? "Extension", isLast: true }];
-    }
-
-    if (relevant.length === 0) {
-      return [{ path: basePath, label: "Overview", isLast: true }];
-    }
-
-    return relevant.map((segment, index) => ({
-      path: `${basePath}/${relevant.slice(0, index + 1).join("/")}`,
-      label: breadcrumbLabels[segment] || segment.replace(/-/g, " "),
-      isLast: index === relevant.length - 1,
-    }));
-  }, [location.pathname, extensionPages]);
-
-  // S3: Skip TOTP wall in external mode — the IdP owns MFA.
-  if (!isLoading && user && !user.totp_enabled && !externalAuth) {
+  if (!isLoading && user && !user.totp_enabled && !external) {
     return <Navigate to="/auth/setup-2fa" replace />;
   }
 
-  const toggleCollapse = () => {
-    const nextState = !isCollapsed;
-    setIsCollapsed(nextState);
-    localStorage.setItem("sidebarCollapsed", String(nextState));
-  };
+  const org = organizations?.find(o => o.id === user?.org_id);
+  const role = external
+    ? (hasPermission("organization:update") ? "Administrator" : "Member")
+    : (org?.role ?? user?.roles?.[0] ?? "member").replace(/^admin$/, "Administrator").replace(/[_-]/g, " ");
+  const sections = groups.map(group => ({
+    ...group,
+    links: [
+      ...group.links.filter(link =>
+        (!link.localOnly || !external) &&
+        (!link.superadminOnly || isSuperadmin) &&
+        (!link.permission || hasPermission(link.permission))),
+      ...pages.filter(p => p.section === group.section)
+        .map(p => ({ href: extensionPagePath(p), label: p.title, icon: extensionIcons[p.icon] ?? Puzzle })),
+    ],
+  }));
+  const searchItems = [...sections.flatMap(section => section.links), guide, account];
+  if (hasPermission("deployment:create")) {
+    searchItems.push(
+      { href: "/dashboard/deployments/new", label: "New deployment", icon: Plus },
+      { href: "/dashboard/compute/pools/new", label: "New compute pool", icon: Plus },
+    );
+  }
 
-  const closeMobile = () => setMobileMenuOpen(false);
-
-  // S1: Clear local auth state then delegate to authService.logout() which
-  // handles both local (/login) and external (IdP SSO-logout) redirect paths.
-  const handleLogout = () => {
-    logout(); // clears in-memory token and React state
-    void authServiceLogout(); // redirects the browser (window.location.assign)
+  const compact = collapsed && !menu;
+  const toggle = () => {
+    localStorage.setItem("sidebarCollapsed", String(!collapsed));
+    setCollapsed(!collapsed);
   };
+  const closeMenu = () => setMenu(false);
 
   return (
-    <div className="min-h-screen bg-background text-foreground">
-      {mobileMenuOpen && (
-        <button
-          type="button"
-          aria-label="Close navigation menu"
-          className="fixed inset-0 z-40 bg-black/70 backdrop-blur-sm lg:hidden"
-          onClick={closeMobile}
-        />
-      )}
-
-      <aside
-        className={cn(
-          "fixed inset-y-3 left-3 z-50 flex w-72 flex-col overflow-hidden rounded-2xl border border-border/70 bg-card shadow-lg shadow-black/5 transition-all duration-300",
-          mobileMenuOpen ? "translate-x-0" : "-translate-x-[110%] lg:translate-x-0",
-          isCollapsed ? "lg:w-[84px]" : "lg:w-72"
-        )}
-      >
-        <div
-          className={cn(
-            "flex h-16 items-center border-b border-border/70 transition-all duration-300",
-            isCollapsed ? "justify-center px-2" : "justify-between px-4"
-          )}
-        >
-          <img src="/logo.svg" alt="InferiaLLM" className="h-10 w-auto shrink-0 object-contain" />
+    <div className="min-h-dvh bg-background text-foreground">
+      {menu && <button className="fixed inset-0 z-40 bg-black/30 lg:hidden" onClick={closeMenu} aria-label="Close navigation menu" />}
+      <aside aria-label="Console" className={cn(
+        "fixed inset-y-0 left-0 z-50 flex w-60 flex-col border-r bg-sidebar lg:translate-x-0",
+        !menu && "invisible -translate-x-full lg:visible", compact && "lg:w-16",
+      )}>
+        <div className={cn("flex h-14 shrink-0 items-center justify-between px-5", compact && "px-4")}>
+          <Link to="/dashboard" onClick={closeMenu} aria-label="InferiaLLM" className="flex items-center gap-2.5">
+            <svg width="27" height="27" viewBox="0 0 28 28" fill="none" stroke="currentColor" strokeWidth="3.3" strokeLinecap="butt" aria-hidden="true">
+              <path d="M3 12v5M8.5 7v14M14 3v22M19.5 7v14M25 12v5"/>
+            </svg>
+            {!compact && <span className="text-xl font-semibold tracking-[-.055em]">Inferia<span className="font-normal">LLM</span></span>}
+          </Link>
+          <button className="console-icon lg:hidden" aria-label="Close sidebar" onClick={closeMenu}><X size={18}/></button>
         </div>
-
-        <div className="flex-1 space-y-7 overflow-y-auto overflow-x-hidden px-3 py-4 scrollbar-thin scrollbar-thumb-slate-300/70 dark:scrollbar-thumb-muted-foreground/25">
-          {hasPermission("deployment:create") && (
-            <button
-              type="button"
-              onClick={() => {
-                navigate("/dashboard/deployments/new");
-                closeMobile();
-              }}
-              className={cn(
-                "inline-flex h-10 w-full items-center justify-center gap-2 rounded-xl bg-primary text-sm font-semibold text-primary-foreground shadow-lg shadow-primary/25 transition hover:brightness-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40",
-                isCollapsed && "px-0"
-              )}
-              aria-label="Create new deployment"
-            >
-              <Plus className="h-4 w-4" />
-              {!isCollapsed && <span>New Deployment</span>}
-            </button>
-          )}
-
-          <NavSection
-            title="Monitor"
-            label="Primary navigation"
-            items={[...filteredNavItems.slice(0, 3), ...extensionItems("monitor")]}
-            isCollapsed={isCollapsed}
-            closeMobile={closeMobile}
-          />
-
-          <NavSection
-            title="Build"
-            label="Build navigation"
-            items={[...filteredNavItems.slice(3), ...extensionItems("build")]}
-            isCollapsed={isCollapsed}
-            closeMobile={closeMobile}
-          />
-
-          <NavSection
-            title="Admin"
-            label="Settings navigation"
-            items={[...filteredSettingsItems, ...extensionItems("admin")]}
-            isCollapsed={isCollapsed}
-            closeMobile={closeMobile}
-          />
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-2 [@media(min-height:820px)]:space-y-6 [@media(min-height:820px)]:py-4">
+          {sections.map(section => section.links.length > 0 && (
+            <nav key={section.section} aria-label={section.label} className="space-y-0.5">
+              {!compact && <p className="mb-1 px-3 text-xs font-medium text-muted-foreground">{section.title}</p>}
+              {section.links.map(({ href, label, icon: Icon }) => (
+                <NavLink key={href} to={href} end={href === "/dashboard"} onClick={closeMenu}
+                  title={compact ? label : undefined} aria-label={label}
+                  className={({ isActive }) => cn(
+                    "flex h-8 [@media(min-height:820px)]:h-[36px] items-center gap-3 px-3 text-[14px] tracking-[-.01em] transition-colors",
+                    isActive ? "bg-primary font-medium text-primary-foreground" : "text-secondary-foreground hover:bg-accent/60",
+                    compact && "justify-center px-0",
+                  )}>
+                  <Icon size={16} strokeWidth={1.7} className="shrink-0"/>
+                  {!compact && <span className="truncate">{label}</span>}
+                </NavLink>
+              ))}
+            </nav>
+          ))}
         </div>
-
-        <div className="border-t border-border/70 bg-background/50 p-3">
-          <div
-            className={cn(
-              "flex items-center gap-3 rounded-xl border border-border/70 bg-card/70 px-2 py-2",
-              isCollapsed && "justify-center"
-            )}
-          >
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-primary text-xs font-bold text-primary-foreground">
+        <div className={cn("flex items-center gap-2 border-t px-4 py-3", compact && "flex-col px-2")}>
+          <Link to={account.href} aria-label="Account security" title="Account security" onClick={closeMenu}
+            className="flex min-w-0 flex-1 items-center gap-2.5 hover:text-muted-foreground">
+            <span className="grid size-8 shrink-0 place-items-center border bg-background text-xs font-semibold">
               {user?.email?.charAt(0).toUpperCase()}
-            </div>
-            {!isCollapsed && (
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-xs font-semibold text-foreground">{user?.email?.split("@")[0]}</p>
-                <p className="truncate text-[10px] uppercase tracking-[0.14em] text-muted-foreground">{primaryRole}</p>
-              </div>
-            )}
-            {!isCollapsed && (
-              <button
-                type="button"
-                onClick={handleLogout}
-                className="rounded-md p-1.5 text-muted-foreground transition hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-destructive/30"
-                title="Sign out"
-                aria-label="Sign out"
-              >
-                <LogOut className="h-4 w-4" />
-              </button>
-            )}
-          </div>
-          {isCollapsed && (
-            <button
-              type="button"
-              onClick={handleLogout}
-              className="mt-2 flex w-full items-center justify-center rounded-md p-2 text-muted-foreground transition hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-destructive/30"
-              title="Sign out"
-              aria-label="Sign out"
-            >
-              <LogOut className="h-4 w-4" />
-            </button>
-          )}
+            </span>
+            {!compact && <div className="min-w-0 text-[13px]">
+              <p className="truncate font-medium">{user?.email}</p>
+              <p className="truncate text-xs capitalize text-muted-foreground">{role}</p>
+            </div>}
+          </Link>
+          <button aria-label="Sign out" title="Sign out" className="console-icon" onClick={() => { logout(); void endSession(); }}><LogOut size={16}/></button>
         </div>
       </aside>
 
-      <div
-        className={cn(
-          "flex min-h-screen flex-1 flex-col transition-all duration-300",
-          isCollapsed ? "lg:ml-[108px]" : "lg:ml-[312px]"
-        )}
-      >
-        <header className="sticky top-3 z-30 mx-3 mt-3 flex h-14 items-center justify-between rounded-2xl border border-border/70 bg-card px-4 shadow-sm sm:px-6">
-          <div className="flex items-center gap-2 sm:gap-4">
-            <button
-              type="button"
-              aria-label="Open navigation menu"
-              className="rounded-lg p-2 text-muted-foreground transition hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 lg:hidden"
-              onClick={() => setMobileMenuOpen(true)}
-            >
-              <Menu className="h-5 w-5" />
-            </button>
-
-            <button
-              type="button"
-              className="hidden rounded-lg p-2 text-muted-foreground transition hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 lg:flex"
-              onClick={toggleCollapse}
-              title={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-              aria-label={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-            >
-              {isCollapsed ? <PanelLeftOpen className="h-5 w-5" /> : <PanelLeftClose className="h-5 w-5" />}
-            </button>
-
-            <div className="hidden h-6 w-px bg-border sm:block" />
-
-            <nav className="hidden items-center text-sm font-medium sm:flex" aria-label="Breadcrumb">
-              <Link
-                to="/dashboard"
-                className="text-muted-foreground transition hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
-              >
-                Dashboard
-              </Link>
-              {breadcrumbItems.map((item) => (
-                <div key={item.path} className="flex items-center">
-                  <ChevronRight className="mx-1 h-4 w-4 text-muted-foreground/60" />
-                  <Link
-                    to={item.path}
-                    className={cn(
-                      "capitalize transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40",
-                      item.isLast
-                        ? "pointer-events-none font-semibold text-foreground"
-                        : "cursor-pointer text-muted-foreground hover:text-foreground"
-                    )}
-                  >
-                    {item.label}
-                  </Link>
-                </div>
-              ))}
-            </nav>
-          </div>
-
-          <div className="flex items-center gap-2 sm:gap-3">
-            <button
-              type="button"
-              onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-              className="relative rounded-lg border border-border/70 bg-background/60 p-2 text-muted-foreground transition hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
-              aria-label="Toggle theme"
-            >
-              <Sun className="h-5 w-5 rotate-0 scale-100 transition-all dark:-rotate-90 dark:scale-0" />
-              <Moon className="absolute left-1/2 top-1/2 h-5 w-5 -translate-x-1/2 -translate-y-1/2 rotate-90 scale-0 transition-all dark:rotate-0 dark:scale-100" />
-            </button>
-
-            <button
-              type="button"
-              onClick={spotlight.open}
-              aria-label="Open search"
-              className="hidden items-center gap-2 rounded-lg border border-border/70 bg-background/60 px-3 py-1.5 transition hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 md:flex"
-            >
-              <Search className="h-3.5 w-3.5 text-muted-foreground" />
-              <span className="w-28 text-left text-sm text-muted-foreground">Search...</span>
-              <kbd className="rounded border border-border bg-card px-1 text-[10px] font-mono text-muted-foreground">⌘K</kbd>
-            </button>
-          </div>
+      <div className={cn("min-w-0", compact ? "lg:ml-16" : "lg:ml-60")}>
+        <header className="sticky top-0 z-30 flex h-14 items-center gap-3 border-b bg-background px-3 sm:px-6">
+          <button className="console-icon lg:hidden" aria-label="Open navigation menu" onClick={() => setMenu(true)}><Menu size={18}/></button>
+          <button className="console-icon hidden lg:inline-flex" aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"} onClick={toggle}><PanelLeft size={17}/></button>
+          <span className="hidden h-4 border-l sm:block" />
+          <span className="min-w-0 flex-1 truncate text-sm font-medium">{org?.name || "Workspace"}</span>
+          <button className="console-button h-8 w-8 border-transparent px-0 text-muted-foreground sm:w-48 sm:justify-start sm:border-border sm:px-2.5"
+            onClick={() => setSearch(true)} aria-label="Open search">
+            <Search size={15}/><span className="hidden sm:inline">Search</span>
+            <kbd className="ml-auto hidden text-xs sm:inline">{/Mac/.test(navigator.platform) ? "⌘" : "Ctrl+"}K</kbd>
+          </button>
+          <Link className="flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground" to={guide.href} aria-label={guide.label}>
+            <BookOpen size={16}/><span className="hidden md:block">Guide</span>
+          </Link>
+          <button aria-label="Toggle theme" className="console-icon" onClick={() => setTheme(document.documentElement.classList.contains("dark") ? "light" : "dark")}>
+            <Sun size={17} className="hidden dark:block"/><Moon size={17} className="dark:hidden"/>
+          </button>
         </header>
-
-        <main className="flex-1 px-3 pb-6 pt-4 sm:px-4 lg:px-6">
-          <div className="mx-auto w-full max-w-[1600px]">
-            <Outlet />
-          </div>
+        <main className="mx-auto w-full max-w-[1500px] px-4 py-6 sm:px-7 lg:px-9 lg:py-8">
+          <Suspense fallback={<p role="status" className="text-sm text-muted-foreground">Loading…</p>}><Outlet /></Suspense>
         </main>
-
-        <SpotlightSearch isOpen={spotlight.isOpen} onClose={spotlight.close} />
       </div>
+      {search && <SpotlightSearch items={searchItems} onClose={() => setSearch(false)} />}
     </div>
   );
 }

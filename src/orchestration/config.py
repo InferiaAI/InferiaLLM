@@ -4,9 +4,10 @@ Orchestration Service Configuration
 
 import os
 from typing import Any, ClassVar, Optional
-from pydantic import Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from common.service_ports import depin_sidecar_url
+from common.worker_compose import DEFAULT_WORKER_IMAGE, DEFAULT_WORKER_TAG
 
 
 class ProviderSettings(BaseSettings):
@@ -23,18 +24,6 @@ class ProviderSettings(BaseSettings):
     )
     nosana_internal_api_key: str = Field(
         default="", validation_alias="NOSANA_INTERNAL_API_KEY"
-    )
-
-    # Akash Configuration
-    akash_sidecar_url: str = Field(
-        default_factory=lambda: depin_sidecar_url("/akash", env_var="AKASH_SIDECAR_URL"),
-        validation_alias="AKASH_SIDECAR_URL",
-    )
-    akash_rpc_url: str = Field(
-        default="https://rpc.akash.forbole.com:443", validation_alias="AKASH_NODE"
-    )
-    akash_api_url: str = Field(
-        default="https://api.akashnet.net", validation_alias="AKASH_API_URL"
     )
 
     # Kubernetes Configuration
@@ -82,6 +71,15 @@ class Settings(BaseSettings):
     grpc_port: int = Field(default=50051, validation_alias="GRPC_PORT")
 
     # Database
+    db_pool_min: int = Field(default=2, ge=1, validation_alias="ORCHESTRATION_DB_POOL_MIN")
+    db_pool_max: int = Field(default=20, ge=1, validation_alias="ORCHESTRATION_DB_POOL_MAX")
+
+    @model_validator(mode="after")
+    def validate_pool_bounds(self):
+        if self.db_pool_min > self.db_pool_max:
+            raise ValueError("ORCHESTRATION_DB_POOL_MIN must not exceed ORCHESTRATION_DB_POOL_MAX")
+        return self
+
     postgres_dsn: str = Field(
         default="postgresql://inferia:inferia@localhost:5432/inferia",
         validation_alias="DATABASE_URL",
@@ -144,20 +142,13 @@ class Settings(BaseSettings):
         default=20, validation_alias="DEFAULT_POLLING_INTERVAL"
     )
 
-    # Worker provisioning. Default points at the GHCR image published by the
-    # InferiaAI/inferia-worker repo's docker-publish workflow on v* tags.
-    # The org segment "inferiaai" is the GHCR-lowercased form of "InferiaAI".
+    # Dedicated hosts build apps/worker locally. Cloud hosts need a registry.
     worker_image: str = Field(
-        default="ghcr.io/inferiaai/inferia-worker",
+        default=DEFAULT_WORKER_IMAGE,
         validation_alias="INFERIA_WORKER_IMAGE",
     )
     worker_image_tag: str = Field(
-        # docker/metadata-action's semver pattern strips the leading "v"
-        # from git tags, so the GHCR tag for git tag v0.2.9 is 0.2.9.
-        # 0.2.11 adds the per-recipe readiness timeout (diffusion model-load-before-health); 0.2.10 fixed the inferia-diffusion image name (no-hyphen) + serve-CLI model load;
-        # 0.2.9 dropped the broken VLLM_USE_FASTOKENS default; 0.2.8 added container-name idempotency fix
-        # (remove-before-create) that unsticks DEPLOYING deploys.
-        default="0.2.11",
+        default=DEFAULT_WORKER_TAG,
         validation_alias="INFERIA_WORKER_IMAGE_TAG",
     )
     bootstrap_token_ttl_seconds: int = Field(
@@ -165,8 +156,8 @@ class Settings(BaseSettings):
         validation_alias="INFERIA_BOOTSTRAP_TOKEN_TTL_SECONDS",
     )
     control_plane_external_url: str = Field(
-        default="http://api-gateway:8000",
-        validation_alias="INFERIA_CONTROL_PLANE_EXTERNAL_URL",
+        default="",
+        validation_alias=AliasChoices("INFERIA_CONTROL_PLANE_EXTERNAL_URL", "CONTROL_PLANE_EXTERNAL_URL"),
         description="Public URL workers use to reach /v1/workers/register",
     )
     pulumi_state_dir: str = Field(
@@ -212,53 +203,6 @@ class Settings(BaseSettings):
     @property
     def is_development(self) -> bool:
         return self.environment == "development"
-
-    def get_provider_config(self, provider: str) -> dict:
-        """
-        Get configuration for a specific provider.
-
-        Args:
-            provider: Provider name (e.g., 'nosana', 'akash', 'k8s')
-
-        Returns:
-            Dictionary of provider-specific configuration
-        """
-        provider_configs = {
-            "nosana": {
-                "sidecar_url": self.nosana_sidecar_url,
-                "discovery_url": getattr(
-                    self,
-                    "nosana_discovery_url",
-                    "https://dashboard.k8s.prd.nos.ci/api/markets",
-                ),
-                "internal_api_key": getattr(
-                    self, "nosana_internal_api_key", self.internal_api_key
-                ),
-            },
-            "akash": {
-                "sidecar_url": getattr(
-                    self, "akash_sidecar_url",
-                    depin_sidecar_url("/akash", env_var="AKASH_SIDECAR_URL"),
-                ),
-                "rpc_url": getattr(
-                    self, "akash_rpc_url", "https://rpc.akash.forbole.com:443"
-                ),
-                "api_url": getattr(self, "akash_api_url", "https://api.akashnet.net"),
-            },
-            "k8s": {
-                "namespace": getattr(self, "k8s_namespace", "default"),
-                "config_path": getattr(self, "k8s_config_path", None),
-            },
-            "aws": {
-                "region": getattr(self, "aws_region", "us-east-1"),
-            },
-            "gcp": {
-                "project_id": getattr(self, "gcp_project_id", ""),
-                "region": getattr(self, "gcp_region", "us-central1"),
-                "service_account_json": getattr(self, "gcp_service_account_json", ""),
-            },
-        }
-        return provider_configs.get(provider, {})
 
     @property
     def is_production(self) -> bool:

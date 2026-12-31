@@ -118,7 +118,7 @@ async def ensure_external_org(
                 await fetch_idp_org_name(org_id, bearer_token)
                 or _fallback_name(org_id)
             )
-            db.add(Organization(id=org_id, name=name, log_payloads=True))
+            db.add(Organization(id=org_id, name=name, log_payloads=False))
             try:
                 await db.commit()
                 logger.info(
@@ -138,7 +138,7 @@ async def ensure_external_org(
                         Organization(
                             id=org_id,
                             name=f"{name} ({org_id[:8]})",
-                            log_payloads=True,
+                            log_payloads=False,
                         )
                     )
                     await db.commit()

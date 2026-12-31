@@ -115,7 +115,7 @@ if [ -z "$PUBLIC_HOST" ]; then
 fi
 echo "[inferia-bootstrap] WORKER_ADVERTISE_URL host = $PUBLIC_HOST"
 
-docker run -d --name inferia-worker --restart=always $GPU_FLAG \
+docker run -d --name inferia-worker --restart=always --stop-timeout=120 $GPU_FLAG \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v /var/lib/inferia-worker:/var/lib/inferia-worker \
   --network host \

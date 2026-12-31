@@ -6,7 +6,7 @@ JWT minting + verification for the worker control plane.
   operator pastes it into a fresh worker's env; ``/v1/workers/register``
   consumes it.
 
-* **Worker token** — a JWT signed with the shared ``JWT_SECRET_KEY``,
+* **Worker token** — a JWT signed with ``INFERIA_WORKER_JWT_SECRET``,
   kind=``worker``, default TTL 30d. Returned by ``/register`` and presented on
   every subsequent request (WS upgrade, etc.). Distinguished from user tokens
   by the ``kind`` claim so the existing user-auth middleware never accepts it,
@@ -18,7 +18,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 
-from jose import JWTError, jwt
+import jwt
 
 
 # Algorithms we accept. "none" and other unsigned algorithms are forbidden.
@@ -105,8 +105,9 @@ class WorkerAuth:
                 token,
                 self.secret_key,
                 algorithms=[self.algorithm],
+                options={"require": ["exp", "sub", "kind", "pool_id"]},
             )
-        except JWTError as e:
+        except jwt.PyJWTError as e:
             raise InvalidTokenError(str(e))
 
 

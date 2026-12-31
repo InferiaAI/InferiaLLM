@@ -66,8 +66,9 @@ function groupLiveTypes(types: AwsInstanceType[]): InstanceCatalog {
   return out;
 }
 
-export function useInstanceCatalog(region?: string) {
+export function useInstanceCatalog(region?: string, enabled = true) {
   return useQuery<InstanceCatalog>({
+    enabled,
     queryKey: ["aws-instance-catalog", region ?? "curated"],
     queryFn: async () => {
       if (region) {

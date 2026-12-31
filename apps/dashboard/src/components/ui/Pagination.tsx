@@ -1,3 +1,4 @@
+import { Select } from "@/components/ui/select";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -22,27 +23,26 @@ export function Pagination({
     const endItem = Math.min(currentPage * pageSize, totalItems);
 
     return (
-        <div className="flex items-center justify-between px-4 py-3 bg-muted dark:bg-card/50 border-t dark:border-border">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-muted dark:bg-card/50 border-t dark:border-border">
             <div className="text-xs text-muted-foreground font-mono">
                 Showing {startItem}-{endItem} of {totalItems} items
             </div>
-            <div className="flex items-center gap-4">
+            <div className="flex flex-wrap items-center gap-4">
                 <div className="flex items-center gap-2">
-                    <span className="text-xs text-muted-foreground">Rows per page:</span>
-                    <select
+                    <span className="text-xs text-muted-foreground">Rows per page</span>
+                    <Select aria-label="Rows per page"
                         value={pageSize}
-                        onChange={(e) => onPageSizeChange(Number(e.target.value))}
-                        className="bg-card border dark:border-border rounded px-2 py-0.5 text-xs outline-none focus:ring-1 focus:ring-ember-500"
+                        onChange={(e) => onPageSizeChange(Number(e.target.value))} className="w-24"
                     >
                         <option value={10}>10</option>
                         <option value={20}>20</option>
                         <option value={50}>50</option>
                         <option value={100}>100</option>
-                    </select>
+                    </Select>
                 </div>
                 <div className="flex items-center gap-1">
                     <button
-                        onClick={() => onPageChange(currentPage - 1)}
+                        aria-label="Previous page" onClick={() => onPageChange(currentPage - 1)}
                         disabled={currentPage <= 1}
                         className={cn(
                             "p-1 rounded hover:bg-muted dark:hover:bg-card transition-colors",
@@ -55,7 +55,7 @@ export function Pagination({
                         Page {currentPage} of {totalPages || 1}
                     </span>
                     <button
-                        onClick={() => onPageChange(currentPage + 1)}
+                        aria-label="Next page" onClick={() => onPageChange(currentPage + 1)}
                         disabled={currentPage >= totalPages}
                         className={cn(
                             "p-1 rounded hover:bg-muted dark:hover:bg-card transition-colors",

@@ -470,6 +470,10 @@ def run_pulumi_destroy_sync(
 
 
 class PulumiAWSAdapter(PulumiProvisioningBase, ProviderAdapter):
+    DISPLAY_NAME = "Amazon Web Services"
+    DESCRIPTION = "Provision EC2 workers using Pulumi."
+    POOL_MODE = "aws"
+    CREDENTIAL_MODE = "managed"
     ADAPTER_TYPE = AdapterType.CLOUD
     CAPABILITIES = ProviderCapabilities(
         supports_multi_gpu=True,
@@ -478,7 +482,10 @@ class PulumiAWSAdapter(PulumiProvisioningBase, ProviderAdapter):
         # from origin (huggingface.co), bypassing the CP HF mirror.
         prefers_origin_model_fetch=True,
         pricing_model=PricingModel.ON_DEMAND,
-        features={"cloud": "aws", "bootstrap": "cloud-init", "iac": "pulumi"},
+        features={
+            "cloud": "aws", "bootstrap": "cloud-init", "iac": "pulumi",
+            "pinned_weights": True, "recipe_engines": ["vllm", "vllm-omni", "ollama", "inferia-diffusion"],
+        },
     )
 
     def __init__(

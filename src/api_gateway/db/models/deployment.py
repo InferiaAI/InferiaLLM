@@ -50,6 +50,7 @@ class Deployment(Base):
     state = Column(String, default="pending")
     owner_id = Column(String, nullable=True)
     auto_replica_enabled = Column("auto_replica_enabled", Boolean, default=False)
+    auto_replica_parent_id = Column(UUID(as_uuid=True), nullable=True)
     tokens_per_second_threshold = Column("tokens_per_second_threshold", Float, nullable=True)
     auto_replica_last_scale_at = Column("auto_replica_last_scale_at", DateTime, nullable=True)
 

@@ -1,100 +1,55 @@
-# InferiaLLM Admin Dashboard
+# InferiaLLM dashboard
 
-The **Admin Dashboard** is the centralized control plane for InferiaLLM. It allows administrators to orchestrate compute, manage model deployments, configure guardrails, view execution logs, and manage organizational security.
+Use the dashboard to attach GPU hosts, select compute providers, launch models, and manage API keys and access. The packaged application serves it at the root of the [unified server](../../README.md).
 
-## Tech Stack
+## Run locally
 
-- **Framework**: React 19 + Vite
-- **Language**: TypeScript
-- **Styling**: TailwindCSS, Shadcn/UI
-- **State Management**: TanStack Query (React Query)
-- **Routing**: React Router v7
-- **Charts**: Recharts
-- **Icons**: Lucide React
-- **Notifications**: Sonner
+Start the InferiaLLM backend on port 8000. Use Node.js 22.18 or later in the 22.x series, or a newer supported release. From the repository root, run
 
-## Key Features
-
-### 1. Deployment Management
-Full lifecycle management of LLM deployments (Inference & Training).
-- **Status Monitoring**: Real-time status of replicas, health checks, and endpoints.
-- **Logs**:
-    - **Inference Logs**: View chat completion requests, responses, and latency.
-    - **Terminal Logs**: Live stream of container stdout/stderr for debugging.
-- **Configuration**:
-    - **Guardrails**: Attach and configure safety scanners (Llama Guard, Toxicity, PII).
-    - **RAG**: Connect deployments to Knowledge Base collections.
-    - **Prompt Templates**: Version and manage system prompts.
-    - **Rate Limits**: Configure TPM/RPM limits per deployment.
-- **Training**: Specialized view for training workloads including TensorBoard integration and training metrics.
-
-### 2. Compute Orchestration
-Manage the underlying compute infrastructure.
-- **Compute Pools**: Provision and manage pools of compute resources across heterogeneous providers.
-- **Instance Details**: View detailed status, resource usage, and connectivity of compute instances.
-- **Multi-Provider Support**: Seamlessly integrate with vLLM, DePIN networks (Nosana, Akash), and standard cloud providers.
-
-### 3. Security & Access Control
-Configure the policy and security layer.
-- **Access Control (RBAC)**: granular management of Roles and Users.
-- **API Keys**: Generate and manage API keys for programmatic access.
-- **Security Settings**: Configure organization-wide security policies, including 2FA enforcement.
-- **Audit Logs**: Comprehensive, immutable audit trail of all actions and inference requests.
-
-### 4. Knowledge Base (RAG)
-Manage data sources for Retrieval Augmented Generation (RAG) pipelines. Upload documents, manage collections, and link them to deployments.
-
-### 5. Settings
-- **Organization**: Manage organization profile and general settings.
-- **Providers**: Configure and manage connections to external Model Providers (OpenAI, Anthropic) and Compute Providers.
-
-## Getting Started
-
-### Prerequisites
-- Node.js 18+
-- Running instance of InferiaLLM Backend (Orchestration & API Gateways)
-
-### Installation
-
-```bash
+```sh
 cd apps/dashboard
-npm install
-```
-
-### Environment Setup
-
-Create a `.env` file in the `apps/dashboard` directory:
-
-```env
-VITE_API_BASE_URL=http://localhost:8000
-VITE_ORCHESTRATOR_URL=http://localhost:8080
-```
-
-- `VITE_API_BASE_URL`: URL of the API Gateway (Management API).
-- `VITE_ORCHESTRATOR_URL`: URL of the Orchestration Gateway.
-
-### Development
-
-Start the development server:
-
-```bash
+npm ci
 npm run dev
 ```
 
-The dashboard will be available at `http://localhost:3001` (default).
+Open the URL Vite prints, normally `http://localhost:5173`. Vite proxies `/api`, including worker WebSockets, and `/inf` to the local backend. The browser never needs direct access to the orchestration service.
 
-### Building for Production
+For a different API base or sign-in method, copy [`.env.sample`](.env.sample) to `.env.local` and restart Vite. During deployment, runtime settings in `/config.js` take precedence over build-time settings. Keep secrets out of both files. Everything sent to a browser is visible to the user.
 
-```bash
+| Setting at build time | Setting used by the packaged server | Default |
+| --- | --- | --- |
+| `VITE_API_GATEWAY_URL` | `DASHBOARD_API_GATEWAY_URL` | `/api` |
+| `VITE_INFERENCE_URL` | `DASHBOARD_INFERENCE_URL` | `/inf` |
+| `VITE_AUTH_PROVIDER` | `AUTH_PROVIDER` | `local` |
+| `VITE_EXTERNAL_AUTH_URL` | `EXTERNAL_AUTH_URL` | Unset |
+
+## Interface
+
+**Overview** shows actual requests, response times, token counts and recent deployments. **Setup guide** links to the next steps available to the signed-in operator. The [customer portal](../../docs/operations/distribution.md) has separate accounts and lives in the optional hosted plugin.
+
+Use the [shadcn configuration](components.json) and the local [button](src/components/ui/button.tsx) and [input](src/components/ui/input.tsx) for new controls. Keep surfaces neutral, corners square and statuses labeled in words. Check both themes and narrow screens. Keep provider secrets outside browser configuration.
+
+## Connect compute
+
+1. The operator installs adapters and sets `INFERIA_COMPUTE_PROVIDERS` on the server. The default is `worker`. Restart the backend after a change.
+2. Open **Administration → Integrations → Compute providers** to check enabled adapters. For dashboard-managed credentials, only the superadmin can update the account. Operator-managed plugins keep their credentials outside the dashboard.
+3. Choose **New pool** on the provider. For a self-hosted pool, open **Workers** and issue one registration token per host. For **Managed endpoints**, enter the **Resource ID** from the operator’s catalog and give the pool a name. Other plugins can discover resources or ask for their own identifiers.
+4. Open **Deployments → New Deployment**. Select a pool and an [approved recipe](../../docs/operations/recipes.md), review its settings, name it and deploy. Use **Connect endpoint** for an existing model service.
+
+The dashboard reads the provider catalog from `GET /api/v1/inventory/providers`. The [catalog hook](src/hooks/useComputeProviders.ts) selects the form from `pool_mode` and `credential_mode`. A direct, operator-managed adapter can use this contract without shipping frontend code. The [pool request builder](src/pages/Compute/poolRequest.ts) maps those selections to the control-plane API. If discovery fails, the dashboard offers a retry and keeps the provider list closed.
+
+## Verify and package
+
+```sh
+npm test
 npm run build
 ```
 
-The output will be generated in the `dist` directory.
+The build runs TypeScript checks before writing the production assets to `dist/`. Publish the complete directory, including route chunks in `assets/`. Keep the previous chunks available while older browser sessions drain. For a standalone type check, run `npm run typecheck`.
 
-## Architecture & Integration
 
-The dashboard acts as a frontend for the InferiaLLM Control Plane.
+## Add an existing GPU host
 
-- **API Gateway Connection**: Used for authentication, RBAC, user management, and high-level policy configuration.
-- **Orchestration Gateway Connection**: Used for "Day 2" operations—deploying models, managing compute pools, and viewing live deployment status. Use `VITE_ORCHESTRATOR_URL` to configure this connection.
-- **Inference Gateway Interaction**: The dashboard does **not** directly handle inference traffic. It visualizes logs and metrics that are asynchronously reported by the Inference Gateway to the control plane.
+Create a worker pool, then open **Workers → Add worker**. Set the optional region and maximum number of nodes when creating the pool. Save the generated `.env` and `compose.yaml` on a dedicated, trusted host with Docker Compose and the GPU container runtime installed. The worker needs access to the Docker socket. Protect `.env` as a secret, check both network addresses, and [build the local worker](../worker/README.md#connect-a-gpu-host) from the root of this repository. Run `docker compose up -d` in the directory containing the setup files. A configured registry can supply a matching release image instead.
+
+Only superadmins with the relevant permissions can inspect or remove copies from **Model cache**. Deletion affects all organizations. The deployment screen never searches a public model catalog.

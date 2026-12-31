@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, Integer, DateTime, func, Date, UniqueConstraint
+from sqlalchemy import Column, String, BigInteger, DateTime, func, Date, UniqueConstraint
 from ..database import Base
 import uuid
 
@@ -12,10 +12,10 @@ class Usage(Base):
     date = Column(Date, nullable=False, default=func.current_date())
     model = Column(String, nullable=False, index=True)
     
-    prompt_tokens = Column(Integer, default=0)
-    completion_tokens = Column(Integer, default=0)
-    total_tokens = Column(Integer, default=0)
-    request_count = Column(Integer, default=0)
+    prompt_tokens = Column(BigInteger, default=0)
+    completion_tokens = Column(BigInteger, default=0)
+    total_tokens = Column(BigInteger, default=0)
+    request_count = Column(BigInteger, default=0)
     
     created_at = Column(DateTime, default=func.now())
     updated_at = Column(DateTime, default=func.now(), onupdate=func.now())

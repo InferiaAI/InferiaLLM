@@ -195,6 +195,10 @@ def test_build_env_dsn_is_bare_and_consistent():
     assert env["SUPERADMIN_PASSWORD"] == "password123"
     assert env["APP_PORT"] == "8000"
     assert env["JWT_SECRET_KEY"] == "j"
+    assert len(env["INFERIA_WORKER_JWT_SECRET"]) == 64
+    assert env["INFERIA_WORKER_JWT_SECRET"] != env["JWT_SECRET_KEY"]
+    assert env["INFERIA_WORKER_IMAGE"] == "inferia-worker"
+    assert env["INFERIA_WORKER_IMAGE_TAG"] == "local"
     assert env["SECRET_ENCRYPTION_KEY"] == "s"
 
 
@@ -228,6 +232,22 @@ def test_build_env_bad_auth_mode():
         mod.build_env(origin="https://h.io", app_port=8000, auth_mode="nope",
                       email="a@b.co", password="password123", pg_password="pg123456",
                       secrets_map=_SECRETS)
+
+
+def test_worker_registry_preserved_unless_explicitly_replaced(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("INFERIA_WORKER_IMAGE", raising=False)
+    monkeypatch.delenv("INFERIA_WORKER_IMAGE_TAG", raising=False)
+    p = tmp_path / ".env"
+    p.write_text("INFERIA_WORKER_IMAGE=registry.internal:5050/team/worker\nINFERIA_WORKER_IMAGE_TAG=123\n")
+    argv = ["generate-env", "--public-url", "https://h.io", "--email", "a@h.io", "--merge", str(p)]
+    assert mod.main(argv) == 0
+    env = mod.parse_env_text(capsys.readouterr().out)
+    assert env["INFERIA_WORKER_IMAGE"] == "registry.internal:5050/team/worker"
+    assert env["INFERIA_WORKER_IMAGE_TAG"] == "123"
+    assert mod.main([*argv, "--worker-image", "inferia-worker", "--worker-image-tag", "local"]) == 0
+    env = mod.parse_env_text(capsys.readouterr().out)
+    assert env["INFERIA_WORKER_IMAGE"] == "inferia-worker"
+    assert env["INFERIA_WORKER_IMAGE_TAG"] == "local"
 
 
 def test_build_env_worker_tag_and_hf():
@@ -281,6 +301,14 @@ def test_render_env_is_complete_against_example():
                         secrets_map=_SECRETS)
     missing = example_keys - set(env.keys())
     assert not missing, f"build_env missing keys present in .env.example: {missing}"
+
+
+def test_regenerating_user_keys_preserves_worker_identity():
+    fresh = {"JWT_SECRET_KEY": "new-user", "INFERIA_WORKER_JWT_SECRET": "new-worker"}
+    legacy = mod.merge_preserve({"JWT_SECRET_KEY": "legacy"}, fresh)
+    assert legacy == {"JWT_SECRET_KEY": "new-user", "INFERIA_WORKER_JWT_SECRET": "legacy"}
+    current = mod.merge_preserve({"INFERIA_WORKER_JWT_SECRET": "worker"}, fresh)
+    assert current["INFERIA_WORKER_JWT_SECRET"] == "worker"
 
 
 def test_merge_preserve_keeps_secrets_and_pg():

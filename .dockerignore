@@ -26,6 +26,7 @@ build
 docker-compose.yml
 
 # Environment & Secrets
+deploy/recipes/
 .env
 .env.*
 !*.example
@@ -36,3 +37,28 @@ docker-compose.yml
 debug.log
 .DS_Store
 chroma_db/
+
+# Keep credentials and generated artifacts out of every build stage, including
+# files nested under dashboard, provider and plugin directories.
+**/.env
+**/.env.*
+**/.ssh
+**/.kube
+**/.pulumi
+**/.aws
+**/.npmrc
+**/*.pem
+**/*.key
+**/*.egg-info
+**/build
+**/.pytest_cache
+**/.ruff_cache
+**/*.tsbuildinfo
+**/*.log
+src/dashboard
+src/tests
+plugins/*/tests
+
+# The application image uses only runtime sources and build metadata.
+docs/
+.github/

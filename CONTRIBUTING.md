@@ -1,39 +1,28 @@
-# Contributing to Inferia
+# Working on InferiaLLM
 
-Thank you for your interest in contributing to Inferia! We welcome contributions from the community to help make this project better.
+Use uv 0.13.8, Python 3.12, Node.js 22.18 or later in the 22 series, the Go version in [go.mod](apps/worker/go.mod) and a disposable PostgreSQL instance. Run from the repository root.
 
-## code of Conduct
+```sh
+uv sync --locked --extra dev
+. .venv/bin/activate
+(cd apps/dashboard && npm ci && npm test && npm run build)
+(cd apps/worker && go vet ./... && go test -race ./...)
+```
 
-Please note that this project is released with a [Code of Conduct](CODE_OF_CONDUCT.md). By participating in this project you agree to abide by its terms. (Note: Please ensure you create a CODE_OF_CONDUCT.md if you haven't already).
+Development dependencies include all provider SDKs for the adapter matrix. Use `uv sync --locked --no-default-groups` for just the core. Follow [the security policy](SECURITY.md) for updates and reviews. For a local dashboard after building it, set `INFERIA_DASHBOARD_DIR` to the absolute path of `apps/dashboard/dist`.
 
-## How to Contribute
+## Run database tests
 
-### Reporting Bugs
+Use **only a disposable test database**. The test account needs permission to create temporary databases for upgrade tests. Set `TEST_DATABASE_URL`, `POSTGRES_DSN`, `INFERIA_TEST_DATABASE_URL` and `DATABASE_URL` to that database. Also match the `POSTGRES_*` variables shown in [CI](.github/workflows/test.yml). Provision a second disposable database named `inferia_hosted_test` for the optional sales tests and set `INFERIA_HOSTED_TEST_DSN` to its URL.
 
-If you find a bug, please create an issue on GitHub describing the problem, including:
+```sh
+python scripts/load_test_schema.py
+python -m pytest src/tests -q
+uv sync --locked --extra dev --all-packages
+python -m pytest plugins/managed-endpoints/tests plugins/hosted/tests -q
+git diff --check
+```
 
-- Steps to reproduce
-- Expected behavior
-- Actual behavior
-- Your environment (OS, versions, etc.)
+Run the [simulator lab](docs/operations/simulation.md) for request-path changes. For a new integration, include its install and removal steps, authorization and failure tests, and an example without secrets. A change to the worker protocol needs both Python and Go coverage. Keep runtime dependencies optional when only one provider needs them.
 
-### Suggesting Enhancements
-
-If you have an idea for a new feature or improvement, please open a discussion or issue to discuss it before starting work.
-
-### Pull Requests
-
-1. **Fork the repository** and create your branch from `main`.
-2. **Install dependencies** and set up your development environment (see [README.md](README.md)).
-3. **Make your changes**, ensuring you follow the project's coding standards.
-4. **Run tests** to make sure your changes don't break existing functionality.
-5. **Commit your changes** with clear, descriptive commit messages.
-6. **Push to your fork** and submit a Pull Request.
-
-## Development Setup
-
-Please refer to the "Quick Start" section in the [README.md](README.md) for instructions on how to set up the project locally.
-
-## License
-
-By contributing, you agree that your contributions will be licensed under the Apache License, Version 2.0.
+Report reproducible failures with versions, steps, observed results and redacted logs. Never attach keys, prompts or production environment files. Contributions use the [Apache 2.0 license](LICENSE).

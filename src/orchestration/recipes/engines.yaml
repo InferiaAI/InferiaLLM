@@ -32,14 +32,13 @@ default:
 engines:
   ollama:
     port: 11434
-    image: ollama/ollama:latest
+    image: docker.io/ollama/ollama:0.40.26@sha256:668c3d617fb5909328accbb74eb435e2fde5573a6b8227636c6d90fa0abf52b5
     # Where the volume mounts. Without it every replaced pod re-downloads.
     model_dir: /root/.ollama
     # Readiness checks this, so it must answer while the engine is generating.
     # A model check here is what removed busy replicas from the Service.
     health_path: /api/version
-    # Explicit: a `latest` tag otherwise means Always, which fails the
-    # container when the registry is unreachable even if the image is local.
+    # A preloaded image can be used without reaching the registry.
     image_pull_policy: IfNotPresent
     profiles:
       cpu:

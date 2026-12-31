@@ -228,7 +228,7 @@ class Autoscaler:
             logger.warning("auto_replica: pool %s not found", pool_id)
             return
         pool_row, pool_meta = pool_info
-        provider = (pool_row.get("provider") or "aws").lower()
+        provider = (pool_row.get("provider") or "").lower()
 
         # 2. Classify provisioning route
         route = _provisioning_route(provider, pool_meta)
@@ -244,7 +244,7 @@ class Autoscaler:
         if not isinstance(cfg, dict):
             cfg = {}
         cfg = dict(cfg)
-        cfg["auto_replica_parent_id"] = str(dep_id)
+        cfg.pop("auto_replica_parent_id", None)
 
         parent_name = dep.get("model_name") or "replica"
         replica_name = f"{parent_name}-ar-{str(replica_id)[:8]}"
@@ -266,6 +266,7 @@ class Autoscaler:
             model_type=dep.get("model_type", "inference"),
             target_pool_id=pool_id_uuid,
             auto_replica_enabled=False,
+            auto_replica_parent_id=dep_id,
         )
 
         # 4. Create placeholder node (pre-allocated for this replica's GPU count)
@@ -471,7 +472,7 @@ async def _build_pool_spec(db_pool, pool_id: UUID) -> dict | None:
     else:
         meta = {}
 
-    provider = (pool_row.get("provider") or "aws").lower()
+    provider = (pool_row.get("provider") or "").lower()
     allowed = list(pool_row.get("allowed_gpu_types") or [])
     instance_type = (allowed[0] if allowed else None) or meta.get("instance_type")
     region = None
@@ -570,12 +571,12 @@ async def _find_oldest_replica(db_pool, parent_id: UUID) -> dict | None:
             SELECT deployment_id, state, target_node_id,
                    gpu_per_replica, org_id, pool_id
               FROM model_deployments
-             WHERE configuration->>'auto_replica_parent_id' = $1
-               AND state NOT IN ('STOPPED', 'TERMINATED', 'FAILED')
+             WHERE auto_replica_parent_id = $1
+               AND state NOT IN ('STOPPED', 'TERMINATING', 'TERMINATED', 'FAILED')
              ORDER BY created_at ASC
              LIMIT 1
             """,
-            str(parent_id),
+            parent_id,
         )
     if not rows:
         return None

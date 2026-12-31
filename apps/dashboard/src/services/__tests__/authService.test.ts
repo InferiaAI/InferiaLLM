@@ -51,10 +51,10 @@ describe("startExternalLogin", () => {
   });
 
   it("redirects the browser to the gateway-mounted /auth/start (default base)", () => {
-    // With no runtime config, API_GATEWAY_URL defaults to "http://localhost:8000".
+    // Without runtime config, use the mounted gateway on the same origin.
     startExternalLogin();
     expect(assignMock).toHaveBeenCalledTimes(1);
-    expect(assignMock).toHaveBeenCalledWith("http://localhost:8000/auth/start");
+    expect(assignMock).toHaveBeenCalledWith("/api/auth/start");
   });
 
   it("redirects to same-origin /api/auth/start when runtime config sets API_GATEWAY_URL=/api", () => {
@@ -177,8 +177,7 @@ describe("logout", () => {
     tokenStore.setToken("access-tok");
     await logout();
     expect(clearSpy).toHaveBeenCalledTimes(1);
-    // Must hit the gateway under its mount prefix (default base http://localhost:8000),
-    // NOT a bare /auth/logout which falls through to the SPA catch-all → 405.
+    // The gateway expects the mount prefix on this origin.
     const [calledUrl, calledOpts] = fetchMock.mock.calls[0];
     expect(calledUrl).toMatch(/\/auth\/logout$/);
     expect(calledUrl).not.toBe("/auth/logout");

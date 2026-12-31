@@ -1,16 +1,15 @@
 import "@testing-library/jest-dom/vitest";
 
-// Node 26 ships its own (gated) localStorage that shadows JSDOM's via vitest's
-// populateGlobal. Re-bind the real JSDOM storage onto the global window so
-// `window.localStorage` works the same way it would in a real browser.
+// Node's built-in Web Storage may shadow JSDOM with an empty placeholder.
+// Keep the tests on the per-window storage implementation in every Node release.
 const jsdomWindow = (globalThis as unknown as { jsdom?: { window: Window } })
   .jsdom?.window;
 if (jsdomWindow) {
   for (const name of ["localStorage", "sessionStorage"] as const) {
-    if (typeof window[name] === "undefined" && typeof jsdomWindow[name] !== "undefined") {
+    if (typeof jsdomWindow[name]?.clear === "function" && window !== jsdomWindow) {
       Object.defineProperty(window, name, {
         configurable: true,
-        get: () => jsdomWindow[name],
+        value: jsdomWindow[name],
       });
     }
   }
@@ -18,6 +17,6 @@ if (jsdomWindow) {
 
 // jsdom does not implement scrollIntoView — stub it so chat auto-scroll is a
 // no-op in tests rather than throwing.
-if (!("scrollIntoView" in Element.prototype)) {
+if (typeof Element.prototype.scrollIntoView !== "function") {
   Element.prototype.scrollIntoView = function scrollIntoView() {};
 }

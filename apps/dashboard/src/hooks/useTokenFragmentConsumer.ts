@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useLayoutEffect } from "react";
 
 import { consumeAccessTokenFragment } from "@/services/authService";
 import { setAccessToken } from "@/lib/tokenStore";
@@ -9,18 +9,12 @@ import { setAccessToken } from "@/lib/tokenStore";
  * doesn't leak into history, the `Referer` header, or any analytics that
  * read `location.href`.
  *
- * Runs synchronously during render (via a `useRef` initializer) so the token
- * is in place BEFORE `AuthProvider`'s init effect calls `getToken()`. React
- * fires children's effects before parents', so a parent `useEffect` would
- * run too late to seed the token.
+ * Layout effects finish before AuthProvider's passive initialization effect.
+ * A second mount sees a scrubbed URL, including in development Strict Mode.
  */
 export function useTokenFragmentConsumer(): void {
-  const consumed = useRef(false);
-  if (!consumed.current) {
-    consumed.current = true;
+  useLayoutEffect(() => {
     const token = consumeAccessTokenFragment();
-    if (token) {
-      setAccessToken(token);
-    }
-  }
+    if (token) setAccessToken(token);
+  }, []);
 }

@@ -181,3 +181,17 @@ async def test_the_summary_statement_compiles_to_the_intended_sql():
     # The bug: either column standing in for the other.
     assert "coalesce(inference_logs.ttft_ms, inference_logs.latency_ms)" not in select
     assert "coalesce(inference_logs.latency_ms, inference_logs.ttft_ms)" not in select
+
+
+@pytest.mark.asyncio
+async def test_site_reporting_targets(monkeypatch):
+    from api_gateway.config import settings
+
+    monkeypatch.setattr(settings, "target_first_token_ms", 3200)
+    monkeypatch.setattr(settings, "target_first_token_pct", 97.5)
+    monkeypatch.setattr(settings, "target_success_pct", 99.95)
+    result = await TestTheResponseCarriesBoth._summary(120, None)
+    assert result.targets.model_dump() == {
+        "first_token_ms": 3200, "first_token_pct": 97.5,
+        "success_pct": 99.95, "on_time_streams": 0,
+    }

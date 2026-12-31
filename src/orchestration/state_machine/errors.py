@@ -3,9 +3,7 @@
 Phase handlers raise these (or unknown exceptions). The retry/classifier
 module is the single source of truth for retry-vs-fail decisions.
 
-Convention: each concrete subclass declares a class-level `code` (kept
-in sync with the docs/specs/2026-05-27-aws-ec2-node-allocation-design.md
-error-rendering table). The runtime constructor allows overriding the
+Convention: each concrete subclass declares a class-level `code`. The runtime constructor allows overriding the
 code for cases where the classifier wants to be more specific.
 """
 from __future__ import annotations

@@ -1,0 +1,46 @@
+# One new Job per release. Use the same image digest as the runtime.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: inferia-migrate-
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 900
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: inferia-migrate
+        app.kubernetes.io/part-of: inferia
+    spec:
+      restartPolicy: Never
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: migrate
+          image: inferiallm
+          command: [inferiallm, migrate]
+          workingDir: /tmp
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: inferia-migrate, key: DATABASE_URL}
+            - {name: INFERIA_EXTENSIONS, value: ""}
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: scratch, mountPath: /tmp}
+      volumes:
+        - name: scratch
+          emptyDir: {sizeLimit: 128Mi}

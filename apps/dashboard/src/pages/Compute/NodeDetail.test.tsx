@@ -3,6 +3,10 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import NodeDetail from "./NodeDetail";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { computeApi } from "@/lib/api";
+
+vi.mock("@/lib/api", () => ({ computeApi: { get: vi.fn() } }));
 
 // ---------------------------------------------------------------------------
 // Module mocks — these must be hoisted above imports via vi.mock factory fns
@@ -134,7 +138,9 @@ const MOCK_SUMMARY_WITH_ERROR = {
 function renderNodeDetail(
   initialPath = "/dashboard/compute/pools/p1/nodes/n1/provisioning",
 ) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   return render(
+    <QueryClientProvider client={client}>
     <MemoryRouter initialEntries={[initialPath]}>
       <Routes>
         {/* mirrors App.tsx: compute/pools/:id/* → PoolDetail, but here we
@@ -144,7 +150,8 @@ function renderNodeDetail(
           element={<NodeDetail />}
         />
       </Routes>
-    </MemoryRouter>,
+    </MemoryRouter>
+    </QueryClientProvider>,
   );
 }
 
@@ -155,6 +162,11 @@ function renderNodeDetail(
 describe("NodeDetail", () => {
   beforeEach(async () => {
     vi.clearAllMocks();
+    vi.mocked(computeApi.get).mockResolvedValue({ data: { providers: {
+      aws: { display_name: "AWS", description: "", pool_mode: "aws", credential_mode: "managed", adapter_type: "cloud", capabilities: {} },
+      site: { display_name: "Remote endpoint", description: "", pool_mode: "direct", credential_mode: "operator", adapter_type: "cloud", capabilities: { supports_log_streaming: false } },
+      worker: { display_name: "Local worker", description: "", pool_mode: "worker", credential_mode: "none", adapter_type: "on_prem", capabilities: {} },
+    } } });
 
     // Re-establish default mock implementations after clearAllMocks wipes them
     const authCtx = await import("@/context/AuthContext");
@@ -191,7 +203,7 @@ describe("NodeDetail", () => {
 
     // Provisioning phases rendered (from ProvisioningStatus)
     await waitFor(() => {
-      expect(screen.getByText("Provision EC2 instance")).toBeInTheDocument();
+      expect(screen.getByText("Provision compute")).toBeInTheDocument();
     });
   });
 
@@ -208,7 +220,7 @@ describe("NodeDetail", () => {
       expect(screen.getByText("n1")).toBeInTheDocument();
     });
     expect(screen.getByText("provisioning")).toBeInTheDocument();
-    expect(screen.getByText("aws")).toBeInTheDocument();
+    expect(screen.getByText("AWS")).toBeInTheDocument();
   });
 
   // ── Tab switch: EC2 Details ────────────────────────────────────────────────
@@ -230,12 +242,43 @@ describe("NodeDetail", () => {
     });
   });
 
+  it("shows only reported resource details and no worker tools for a direct endpoint", async () => {
+    const nodeService = await import("@/services/nodeService");
+    vi.mocked(nodeService.getNode).mockResolvedValue({
+      ...MOCK_NODE, provider: "site", agent_kind: "worker", provider_instance_id: "external-17", gpu_total: 0,
+    });
+    renderNodeDetail("/dashboard/compute/pools/p1/nodes/n1/instance-details");
+    expect(await screen.findByText("Remote endpoint")).toBeInTheDocument();
+    expect(screen.getByText("external-17")).toBeInTheDocument();
+    expect(screen.getByText("0")).toBeInTheDocument();
+    for (const name of ["EC2 Details", "Shell", "Metrics", "Logs"]) {
+      expect(screen.queryByRole("link", { name })).toBeNull();
+    }
+    expect(screen.queryByText(/price/i)).toBeNull();
+  });
+
+  it("blocks direct shell links for a disabled provider", async () => {
+    vi.mocked(computeApi.get).mockResolvedValue({ data: { providers: {} } });
+    renderNodeDetail("/dashboard/compute/pools/p1/nodes/n1/shell");
+    expect(await screen.findByText("Provision compute")).toBeInTheDocument();
+    expect(screen.queryByTestId("node-shell-stub")).toBeNull();
+    expect(screen.queryByText("EC2 Details")).toBeNull();
+  });
+
+  it("maps existing on-premises nodes to the registered worker", async () => {
+    const nodeService = await import("@/services/nodeService");
+    vi.mocked(nodeService.getNode).mockResolvedValue({ ...MOCK_NODE, provider: "on_prem" });
+    renderNodeDetail("/dashboard/compute/pools/p1/nodes/n1/shell");
+    expect(await screen.findByText("Local worker")).toBeInTheDocument();
+    expect(screen.getByTestId("node-shell-stub")).toBeInTheDocument();
+  });
+
   // ── EC2 tab hidden for non-aws nodes ───────────────────────────────────────
   it("does not show EC2 Details tab for non-aws nodes", async () => {
     const nodeService = await import("@/services/nodeService");
     (nodeService.getNode as ReturnType<typeof vi.fn>).mockResolvedValue({
       ...MOCK_NODE,
-      provider: "nosana",
+      provider: "site",
     });
 
     renderNodeDetail();
@@ -347,7 +390,7 @@ describe("NodeDetail", () => {
 
     // Let the async load settle by waiting for the phase list content
     await waitFor(() => {
-      expect(screen.getByText("Provision EC2 instance")).toBeInTheDocument();
+      expect(screen.getByText("Provision compute")).toBeInTheDocument();
     });
     expect(
       screen.queryByTestId("retry-provisioning-btn"),
@@ -375,7 +418,7 @@ describe("NodeDetail", () => {
 
     // Wait for phase content — confirms the failed phases are rendered
     await waitFor(() => {
-      expect(screen.getByText("Provision EC2 instance")).toBeInTheDocument();
+      expect(screen.getByText("Provision compute")).toBeInTheDocument();
     });
     expect(
       screen.queryByTestId("retry-provisioning-btn"),
@@ -526,7 +569,7 @@ describe("NodeDetail", () => {
       expect(delSpy).toHaveBeenCalledWith("n1");
     });
     expect(toast.success).toHaveBeenCalledWith(
-      "Termination started — destroying the EC2 instance…",
+      "Node termination started",
     );
     await waitFor(() => {
       expect(navigateSpy).toHaveBeenCalledWith("/dashboard/compute/pools/p1");

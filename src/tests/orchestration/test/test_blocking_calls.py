@@ -1,15 +1,12 @@
 """Tests for blocking API call wrapping (#73/#74)."""
 
 import asyncio
+import importlib.util
 import functools
 import pytest
 from unittest.mock import patch, MagicMock, AsyncMock
 
-try:
-    import boto3
-    HAS_BOTO3 = True
-except ImportError:
-    HAS_BOTO3 = False
+HAS_BOTO3 = importlib.util.find_spec("boto3") is not None
 
 
 async def _run_sync(func, *args, **kwargs):
@@ -107,91 +104,6 @@ class TestAWSAdapterAsync:
                 result = await adapter.get_node_metadata("i-bad")
 
             assert result == {}
-
-
-class TestSkyPilotAsync:
-    @pytest.mark.asyncio
-    async def test_provision_uses_to_thread(self):
-        """sky.launch must be called via asyncio.to_thread."""
-        mock_request = MagicMock()
-        mock_request.cloud = "aws"
-        mock_request.region = "us-east-1"
-        mock_request.gpu = 1
-        mock_request.gpu_type = "A100"
-        mock_request.cpu = 8
-
-        with patch.dict("os.environ", {"INFERIA_ENV": "container"}), \
-             patch(
-                 "orchestration.provisioning.skypilot.asyncio.to_thread",
-                 new_callable=AsyncMock,
-             ) as mock_to_thread, \
-             patch(
-                 "orchestration.provisioning.skypilot.sky",
-                 create=True,
-             ) as mock_sky:
-            mock_sky.Resources.return_value = MagicMock()
-            mock_sky.Task.return_value = MagicMock()
-            mock_to_thread.return_value = None
-
-            from orchestration.provisioning.skypilot import (
-                SkyPilotProvisioner,
-            )
-
-            provisioner = SkyPilotProvisioner()
-            cluster = await provisioner.provision(mock_request)
-
-        mock_to_thread.assert_awaited_once()
-        assert cluster.startswith("inferia-")
-
-    @pytest.mark.asyncio
-    async def test_terminate_uses_to_thread(self):
-        """sky.down must be called via asyncio.to_thread."""
-        with patch(
-            "orchestration.provisioning.skypilot.asyncio.to_thread",
-            new_callable=AsyncMock,
-        ) as mock_to_thread, patch(
-            "orchestration.provisioning.skypilot.sky",
-            create=True,
-        ):
-            from orchestration.provisioning.skypilot import (
-                SkyPilotProvisioner,
-            )
-
-            provisioner = SkyPilotProvisioner()
-            await provisioner.terminate("inferia-abc123")
-
-        mock_to_thread.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_terminate_handles_error(self):
-        """terminate should not raise on failure (best-effort)."""
-        with patch(
-            "orchestration.provisioning.skypilot.asyncio.to_thread",
-            new_callable=AsyncMock,
-            side_effect=Exception("cluster not found"),
-        ), patch(
-            "orchestration.provisioning.skypilot.sky",
-            create=True,
-        ):
-            from orchestration.provisioning.skypilot import (
-                SkyPilotProvisioner,
-            )
-
-            provisioner = SkyPilotProvisioner()
-            # Should NOT raise
-            await provisioner.terminate("inferia-gone")
-
-    @pytest.mark.asyncio
-    async def test_provision_requires_container_env(self):
-        """provision should raise if INFERIA_ENV != container."""
-        with patch.dict("os.environ", {"INFERIA_ENV": "local"}):
-            from orchestration.provisioning.skypilot import (
-                SkyPilotProvisioner,
-            )
-
-            provisioner = SkyPilotProvisioner()
-            with pytest.raises(RuntimeError, match="container"):
-                await provisioner.provision(MagicMock())
 
 
 class TestRunSyncHelper:

@@ -1,0 +1,178 @@
+# Serve vLLM on Kubernetes
+
+Use this path when a cluster already manages the GPU fleet. The adapter uses the Kubernetes API in one operator-selected context and namespace. The same configuration works with a private data center or a managed cluster. The provider's API keys and SDK stay outside the application.
+
+The built-in [engine recipe](../../src/orchestration/recipes/engines.yaml) supplies the image, port, cache path and default resources. The optional [cluster profile](../../deploy/k8s/vllm-profile.yaml) controls placement, scaling bounds and CPU cache offload for vLLM. Omit the profile to keep the existing gateway-only autoscaler and engine defaults.
+
+## 1. Prepare a serving namespace
+
+Use a dedicated namespace with GPU device plugins, a dynamic storage provisioner and a NetworkPolicy that limits engine ingress to the gateway, monitoring and any commissioned scheduler. Keep engine Services internal. Give only trusted administrators permission to deploy containers. Set namespace quotas for GPUs, storage and memory across all deployments.
+
+Install the Kubernetes extra in the same environment as orchestration. From the repository root in a virtual environment, run
+
+```bash
+python -m pip install -e '.[k8s]'
+python -m providers.k8s.profile deploy/k8s/vllm-profile.yaml
+```
+
+The second command validates the YAML locally without loading kubeconfig. Copy the file into an operator-managed directory, then configure the orchestration process. Mount the files read-only if using containers.
+
+```bash
+export INFERIA_COMPUTE_PROVIDERS=worker,k8s
+export K8S_NAMESPACE=inferia-models
+export K8S_SERVICE_TYPE=ClusterIP
+export K8S_MODEL_LOAD_TIMEOUT_SECONDS=1800
+export INFERIA_K8S_PROFILE_FILE=/etc/inferia/vllm-profile.yaml
+export INFERIA_DEPLOYMENT_RECIPES_FILE=/etc/inferia/recipes/approved.json
+export KEDA_PROMETHEUS_ADDRESS=http://prometheus.monitoring.svc.cluster.local:9090
+```
+
+Start with the [empty catalog](../../deploy/recipes/approved.json) at the configured path. Keep it read-only for the controller. The [managed control plane example](control-plane.md) has no Kubernetes credentials or serving API access. For direct provisioning, use a controller with a dedicated service account, API access and the namespace Role below.
+
+Use the pod service account in-cluster. For an external control plane, supply a trusted kubeconfig with `K8S_CONFIG_PATH` and select its context with `K8S_CONTEXT`. Standard `KUBECONFIG` also works. Invalid explicit selections fail closed. Keep the context and namespace stable until all deployments using them have been removed. The gateway must resolve and reach the generated Service names. For local kind clusters see [the setup guide](containers.md#keep-local-kind-access-across-rebuilds).
+
+To bind the [namespace Role](../../deploy/k8s/orchestration-role.yaml) to an existing orchestration service account, adapt these commands to your own namespace and account after verifying the kubectl context.
+
+```bash
+kubectl -n "$K8S_NAMESPACE" apply -f deploy/k8s/orchestration-role.yaml
+kubectl -n "$K8S_NAMESPACE" create rolebinding inferia-orchestration \
+  --role=inferia-orchestration --serviceaccount=inferia-system:orchestration
+```
+
+Dashboard node discovery additionally requires cluster-level `list` on `nodes`. The namespace Role grants no cluster-wide permissions. Restrict access to pod specs, events and logs, which can contain sensitive runtime information.
+
+**Upgrade the Role before provisioning.** Orchestration needs Secret `create` and `delete` in the serving namespace. Each new workload with environment variables gets an immutable Secret. The container receives individual key references, including `HF_TOKEN` when supplied. Deprovisioning removes the Secret and its owning Service. Enable encryption at rest for Secrets. Use the exact recipe or profile image when sending private environment values. For an override, list its exact tagged image or digest in `K8S_ALLOWED_IMAGES`. Prefer digests. Registry and repository allowances alone cannot receive these values.
+
+The gateway sends the deployment's own bearer credential, which vLLM reads from `VLLM_API_KEY`. Recreate legacy deployments without a credential and roll out new pods for existing models. Test that a direct unauthenticated request to a protected vLLM endpoint is denied. [vLLM authentication](https://docs.vllm.ai/en/v0.22.1/usage/security/) covers only some paths, and [local Ollama](https://docs.ollama.com/api/authentication) accepts unauthenticated calls. Keep both behind the gateway.
+
+Adapt the [engine ingress policy](../../deploy/k8s/engine-network.yaml) before applying it. Verify your CNI enforces NetworkPolicy. Allow only trusted gateway and monitoring pods. These peers can reach all HTTP paths on the engine port. Add any trusted scheduler explicitly, check gateway egress separately and review other policies for overlapping grants.
+
+```bash
+kubectl -n "$K8S_NAMESPACE" apply -f deploy/k8s/engine-network.yaml
+```
+
+Ollama starts its server, pulls the model and runs an empty prompt to load it. Startup requires a successful load and an accessible model. A later eviction can still cause a cold request.
+
+`K8S_MODEL_LOAD_TIMEOUT_SECONDS` controls the model startup probe and the controller's readiness budget together. Set a multiple of 10 between 60 and 21600 seconds. The default is 1800. Image pulls and volume preparation have a separate 2700-second allowance. Measure a cold start with the target weights and storage before choosing a shorter budget. Changing the setting does not update probes on existing pods.
+
+### External control planes
+
+Prefer ClusterIP. If the gateway cannot reach cluster DNS, set `K8S_SERVICE_TYPE=NodePort` and `K8S_NODEPORT_HOST=gpu-nodes.site.internal` on the controller. Use a stable private DNS name for a TCP load balancer or a managed set of healthy nodes. Omit the scheme and port. The adapter appends the [allocated NodePort](https://kubernetes.io/docs/concepts/services-networking/service/#type-nodeport). It rejects IP literals and never selects a node at random.
+
+Allow only the gateway to reach the assigned ports over a protected network. The engine connection uses HTTP. Keep the DNS record or load balancer current as nodes change. Test a replacement node before draining the old one. Existing stored endpoints keep their original address until you reprovision. Remove obsolete node IPs from `UPSTREAM_ALLOWED_INTERNAL_HOSTS` after migration.
+
+### Pre-stage images and weights
+
+* **Images.** [Pre-pull](https://kubernetes.io/docs/concepts/containers/images/#pre-pulled-images) the exact recipe image on every eligible node, including replacements, or mirror it in a private registry. Verify `IfNotPresent` on the workload. [The GPU kind installer](../../deploy/gpu-kind.sh) already supports a pre-pull on its single node. The adapter does not distribute images across the fleet.
+* **Offline vLLM weights.** Set `INFERIA_MODEL_EGRESS=false` and `INFERIA_MODEL_MIRROR_BASE` to the control plane's private origin reachable from the pods. Stage the matching Hugging Face snapshot under `$INFERIA_MODEL_CACHE_DIR/import/<name>`, preserving `.cache/huggingface/download`. Use authenticated `POST /api/v1/models/import` with `format=hf`, `from=<name>`, `model_id` and the same 40-character `revision` as the deployment. Verify the cache reports `cached` and the correct commit. Replicas still copy weights to their individual volumes on first use. Direct Kubernetes Ollama deployments do not use this mirror.
+
+## 2. Set placement and capacity
+
+**Cap total GPU usage before deploying.** KEDA controls replicas per StatefulSet. The Kubernetes controllers can create additional pods without a new Inferia allocation. Apply the [GPU ResourceQuota](../../deploy/k8s/gpu-quota.yaml) as a cluster operator. Set `requests.<gpu_resource>` to the namespace budget for each accelerator type in use. Kubernetes [charges extended resources against requests](https://kubernetes.io/docs/concepts/policy/resource-quotas/#quota-for-extended-resources). The orchestration Role cannot raise this limit.
+
+```bash
+kubectl -n "$K8S_NAMESPACE" apply -f deploy/k8s/gpu-quota.yaml
+kubectl -n "$K8S_NAMESPACE" describe resourcequota inferia-gpu-budget
+```
+
+For example, two one-GPU deployments scaling to three replicas each could request six GPUs. The example quota allows four in total. It applies across every pool in the namespace. For an independent pool budget, dedicate one serving namespace and one separately scoped orchestration installation to that pool. The adapter uses one operator-selected namespace per installation. Keep the combined replica floors inside the quota and allow room for upgrades. Test concurrent scale-out in staging and check StatefulSet events for `FailedCreate` if the quota blocks a new pod. Lowering a quota leaves existing pods running.
+
+| Profile key | Effect |
+| --- | --- |
+| `gpu_resource`, `node_selector` | Select an advertised extended resource and eligible nodes. Use a selector when accelerator types differ. Discovery reports allocatable capacity before usage by other pods. Kubernetes chooses the node. |
+| `image` | Optional digest-pinned image, for example an internally built vLLM image mirrored into the data center. A conflicting deployment image is rejected. Check the runtime, drivers, model and architecture together. |
+| `storage_class` | Defaults to the cluster's default class. Each replica has a ReadWriteOnce claim. The approved launch path uses the adapter default of 50Gi. Confirm the weights and temporary files fit that claim before approval. Claims survive scale-in and are removed on deprovision. |
+| `min_replicas`, `max_replicas` | Bounds per autoscaled StatefulSet. The example uses 1–3. Set a floor of at least two with capacity on separate nodes for redundancy. Host spreading is a scheduling preference. A fixed deployment starts one pod. |
+| `scale_down_seconds` | Stabilization interval for scale-in. The example uses 300 seconds. Choose a window that covers cold model loads and traffic variation. |
+| `lmcache_cpu_gb` | Defaults to zero. A positive value enables per-GPU CPU offload with a digest-pinned LMCache image. |
+
+For a single-node, multi-GPU replica the profile defaults tensor parallel size to the allocation. The product of `tensor_parallel_size` and `pipeline_parallel_size` must equal `gpu_per_replica`. Confirm the model supports this sharding. The profile supplies a bounded shared-memory mount, checks `/health`, disables service account token mounting and disallows a deployment-specific entrypoint. Use a separate deployment for each tenant trust boundary when the engine reuses KV caches.
+
+## 3. Turn on queue-aware autoscaling
+
+For autoscaling, install [KEDA](https://keda.sh/docs/2.19/scalers/prometheus/) and expose a Prometheus query API reachable from KEDA. With [Prometheus Operator](https://prometheus-operator.dev/docs/developer/getting-started/), install the [engine monitor and alerts](../../deploy/k8s/monitoring.yaml) in the serving namespace. The second command installs the [gateway monitor and alerts](../../deploy/k8s/gateway-monitoring.yaml) for the [Kubernetes control plane](control-plane.md) in its default namespace.
+
+```bash
+kubectl -n "$K8S_NAMESPACE" apply -f deploy/k8s/monitoring.yaml
+kubectl -n inferia-system apply -f deploy/k8s/gateway-monitoring.yaml
+```
+
+Ensure Prometheus selects both PodMonitors, both PrometheusRules and their namespaces. The control plane's default NetworkPolicy blocks monitoring. Permit ingress from the trusted Prometheus namespace **and** pod selector in the same peer to port `web`. Check Prometheus egress too. This port also serves management APIs. Restrict access to trusted scrapers and block public access to both metrics paths.
+
+Scrape each process once. A load-balanced Service can switch between counters and duplicate scrapes inflate gateway demand. For standalone Prometheus, preserve `namespace` and `pod` and use the following targets. The bundled kind setup covers only the gateway.
+
+| Target | Metric labels |
+| --- | --- |
+| Each web pod on `web` at `/inf/metrics` | Add `inferia_gateway="web"`. Preserve the application's `deployment` UUID. |
+| Each vLLM pod on `http` at `/metrics` | Map `__meta_kubernetes_pod_label_inferia_instance` to `inferia_instance`. Preserve `engine` when present. |
+
+Create a Kubernetes pool under **Compute pools**. Give its UUID to the infrastructure administrator. The administrator adds a tested vLLM entry to the [approved recipe catalog](recipes.md). Replace the placeholders with the actual pool UUID, model repository and immutable 40-character lowercase commit ID. The following example enables autoscaling. Omit `autoscaling` for a fixed single replica.
+
+```json
+{
+  "version": 1,
+  "recipes": [{
+    "id": "support-chat",
+    "name": "Support chat",
+    "pool_id": "<pool_uuid>",
+    "provider": "k8s",
+    "source": "weights",
+    "engine": "vllm",
+    "model": "<organization/model>",
+    "revision": "<model_commit>",
+    "gpu_per_replica": 1,
+    "autoscaling": {
+      "max_replicas": 3, "in_flight_per_replica": 3,
+      "p95_seconds": 10, "min_samples": 2
+    }
+  }]
+}
+```
+
+Under **Deployments → New deployment → Deploy a recipe**, select the pool, review the approved revision and scaling targets, name the deployment and select **Deploy**. Automation uses the [operator API](../../src/orchestration/API.md#deploy-and-verify) to retrieve the reviewed ID and digest before submitting `POST /api/v1/deployment/deploy-recipe`. Keep the recipe's replica cap inside the cluster profile bounds.
+
+The profile requires KEDA to accept the ScaledObject on creation. A failed create or Service lookup triggers workload cleanup. A successful create alone does not verify that metrics are arriving. The HPA uses the higher recommendation from two triggers.
+
+- The engine trigger counts [running and waiting requests](https://docs.vllm.ai/en/v0.22.1/usage/metrics/) across pods of this StatefulSet. Two running and five queued with a target of three requests per replica call for three replicas before HPA stabilization, tolerance and capacity limits. Empty telemetry reports a KEDA error.
+- The gateway trigger uses in-flight requests when p95 completion time and sample count exceed their thresholds in the last two minutes. With the example settings this requires p95 over 10 seconds and more than two estimated completions. These guards apply only to this trigger.
+
+Targets are applied when provisioning a workload. Editing the profile or catalog leaves existing ScaledObjects unchanged. Approve a revised recipe and perform a controlled redeployment to change targets. Kubernetes may leave pods Pending if no GPU or suitable volume is available. Node autoscaling is configured independently by the cluster operator.
+
+## 4. Verify before admitting traffic
+
+```bash
+kubectl -n "$K8S_NAMESPACE" get statefulset,pods,svc,pvc,scaledobject,hpa
+kubectl -n "$K8S_NAMESPACE" describe scaledobject "$WORKLOAD"
+```
+
+Set `WORKLOAD` to the generated StatefulSet name before the second command. Confirm the intended number of ready replicas and a Ready scaler. Check Prometheus targets against the pod inventory. Scrape failure alerts only cover discovered targets. Compare both ScaledObject queries in Prometheus against `vllm:num_requests_running` and `vllm:num_requests_waiting` during a controlled test. Check access through `POST /inf/v1/chat/completions` using a scoped API key and the deployment name.
+
+In staging, increase concurrency on one replica with representative prompt lengths, output lengths and cache hit rates. Measure p50, p95 and p99 first-token, inter-token and completion latency, tokens per second, errors and queue recovery. Choose `in_flight_per_replica` below the concurrency where a target first fails. Use [capacity planning](capacity.md) to check the floor, ceiling and failure reserve. Test a ten-minute steady run, a one-minute burst at twice the target rate, pod loss, missing metrics, failed startup and scale-in with active streams. Extend the test beyond cold-start and stabilization times. Confirm Alertmanager delivers and clears a test alert.
+
+### Verify stream draining
+
+New pods using the standard `vllm/vllm-openai:v0.22.1` entrypoint get a 120-second [termination grace period](https://kubernetes.io/docs/concepts/workloads/pods/pod-termination/) with or without a cluster profile. The `preStop` hook waits five seconds for endpoint removal to propagate. After SIGTERM, [vLLM's `--shutdown-timeout 90`](https://docs.vllm.ai/en/v0.22.1/cli/serve/) gives active requests up to 90 seconds to finish. The remaining time covers teardown. Custom entrypoints, private or digest-only images and other versions keep their own launch settings. Check their drain support separately.
+
+In staging, run two ready replicas and keep an active stream on the replica selected for scale-in. Verify that new requests reach the surviving replica and that the original stream receives its final `[DONE]` within the drain window. Check both the client and engine logs. A forced deletion, node loss or a stream that outlasts the timeout can interrupt generation. For longer requests, route new traffic away and wait for active requests to finish before planned maintenance.
+
+To roll back, route traffic to the previous tested deployment, drain in-flight requests and remove the new deployment through Inferia. Verify its ScaledObject, StatefulSet, Service and cache claims are gone. Restore the previous profile before reprovisioning. Check the storage class reclaim policy for retained volumes.
+
+## 5. Tune service objectives
+
+The example latency and error alerts evaluate five-minute windows and require a sustained breach for five minutes. Adapt the windows, thresholds and sample floors to measured traffic. Low-volume deployments need synthetic probes. Use `deployment` to find the gateway series and the corresponding StatefulSet name (`inferia_instance`) to find the engine series.
+
+| Signal | Operator action |
+| --- | --- |
+| Gateway queue or edge 429s while vLLM is idle | Check per-process `UPSTREAM_PER_DEPLOYMENT_MAX_IN_FLIGHT` and `UPSTREAM_GLOBAL_MAX_IN_FLIGHT` across web replicas. An early admission cap can hide demand from both triggers. |
+| vLLM waiting for five minutes | Check `vllm:num_requests_waiting_by_reason`. For `capacity`, compare HPA desired and ready replicas, quota, PVCs and available GPUs. For `deferred`, investigate KV transfers or adapter limits. Increase the warm floor if model loading exceeds the burst duration. |
+| Fewer than 95% of observed streams reach first token within 2s, with at least 20 observations | Compare gateway and engine latency. Check queueing and long prompts if both are slow. Check gateway overhead and upstream buffering if only the gateway is slow. |
+| vLLM p95 inter-token time over 50ms, with at least 100 observations | Check batch size and cache pressure. Retest with lower per-replica concurrency. |
+| Logged 5xx share above 1% among at least 100 logged 2xx and 5xx responses | Compare edge and gateway errors. Check upstream readiness and recent rollouts. |
+
+Define the SLA at the client boundary. For example, a 99.9% success objective over 30 days permits 1,000 failures per million eligible requests. Agree on the request limits, deadlines, exclusions and handling of cancellations. Count in-budget overload rejections, timeouts and broken streams, including streams that started with HTTP 200. Gateway metrics can miss early failures and streams without a first token. Retain independent edge and client measurements beyond the reporting window before committing to a service level.
+
+## Optional cache and routing integrations
+
+**LMCache.** Build and test an image containing compatible vLLM and [LMCache](https://docs.lmcache.ai/getting_started/quickstart/offload_kv_cache.html) versions. Set the profile's `image` to its full digest and `lmcache_cpu_gb` to a positive integer. The adapter configures `LMCacheConnectorV1` with `kv_both` and adds the offload budget per GPU to the pod memory request and limit. Check the runtime's locked-memory limit and compare cold and repeated prompt latency and cache hit rates. This option keeps CPU cache local to the pod. It does not set up shared remote storage.
+
+**llm-d.** The normal Service uses Kubernetes connection balancing. To route each request by cache locality, install an [llm-d router](https://github.com/llm-d/llm-d-router) and a compatible Gateway API implementation. The [InferencePool example](../../deploy/k8s/inference-pool.yaml) selects a single workload using the [GAIE v1 API](https://gateway-api-inference-extension.sigs.k8s.io/api-types/inferencepool/). Set its selector to the generated StatefulSet name and check the model port, endpoint picker Service and port. If the router chart owns the pool, configure these values there. Attach a dedicated HTTPRoute to the pool and register the authenticated gateway URL as an external OpenAI-compatible endpoint in Inferia, with the engine's served model ID. Private external endpoints require the exact host in `UPSTREAM_ALLOWED_INTERNAL_HOSTS`. Send traffic to this deployment to use llm-d. Reconcile the selector when replacing a workload. Keep one owner for replica scaling and protect the direct engine path from public access.

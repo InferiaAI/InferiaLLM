@@ -34,7 +34,6 @@ def _sent(upstream):
 @pytest.mark.parametrize("path", [
     "/v1/workers/%2e%2e/%2e%2e/deployment/deletepool/p1",
     "/v1/workers/%2e/register",
-    "/v1/llmfit/%2e%2e/admin",
 ])
 async def test_unauthenticated_routes_reject_dot_segments(client, upstream, path):
     r = await client.post(path) if "workers" in path else await client.get(path)
@@ -98,6 +97,19 @@ async def test_worker_passthrough_keeps_only_the_worker_token(client, upstream):
     assert headers["authorization"] == "Bearer bootstrap-jwt"
     assert "x-organization-id" not in headers
     assert "x-user-id" not in headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefix", ["/v1", "/v1/deployment"])
+async def test_provider_discovery_uses_the_deployment_router(prefix, client, upstream, admin_token):
+    result = await client.get(
+        prefix + "/provider/resources?provider=managed",
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+    assert result.status_code == 200
+    url, _ = _sent(upstream)
+    assert httpx.URL(url).path == "/deployment/provider/resources"
+    assert upstream.request.call_args.kwargs["params"]["provider"] == "managed"
 
 
 @pytest.mark.asyncio

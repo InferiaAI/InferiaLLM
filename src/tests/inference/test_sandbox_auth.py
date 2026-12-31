@@ -171,14 +171,14 @@ def test_external_garbage_token(external_mode):
 
 def test_local_happy(local_mode):
     token = pyjwt.encode(
-        {"type": "access", "org_id": "o1", "sub": "u1"}, "x" * 40, algorithm="HS256"
+        {"type": "access", "org_id": "o1", "sub": "u1", "exp": int(time.time()) + 300}, "x" * 40, algorithm="HS256"
     )
     assert extract_api_key(f"Bearer {token}", sandbox=True) == "sandbox:o1:u1"
 
 
 def test_local_wrong_secret(local_mode):
     token = pyjwt.encode(
-        {"type": "access", "org_id": "o1", "sub": "u1"}, "wrong" * 8, algorithm="HS256"
+        {"type": "access", "org_id": "o1", "sub": "u1", "exp": int(time.time()) + 300}, "wrong" * 8, algorithm="HS256"
     )
     with pytest.raises(HTTPException) as e:
         extract_api_key(f"Bearer {token}", sandbox=True)
@@ -188,7 +188,7 @@ def test_local_wrong_secret(local_mode):
 
 def test_local_wrong_type(local_mode):
     token = pyjwt.encode(
-        {"type": "refresh", "org_id": "o1", "sub": "u1"}, "x" * 40, algorithm="HS256"
+        {"type": "refresh", "org_id": "o1", "sub": "u1", "exp": int(time.time()) + 300}, "x" * 40, algorithm="HS256"
     )
     with pytest.raises(HTTPException) as e:
         extract_api_key(f"Bearer {token}", sandbox=True)
@@ -208,3 +208,12 @@ def test_missing_or_malformed_bearer(hdr):
         extract_api_key(hdr, sandbox=True)
     assert e.value.status_code == 401
     assert e.value.detail == "Invalid API Key format"
+
+
+def test_local_token_without_expiration_is_refused(local_mode):
+    token = pyjwt.encode(
+        {"type": "access", "org_id": "o1", "sub": "u1"}, "x" * 40, algorithm="HS256"
+    )
+    with pytest.raises(HTTPException) as exc:
+        extract_api_key(f"Bearer {token}", sandbox=True)
+    assert exc.value.status_code == 401

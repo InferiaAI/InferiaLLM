@@ -1,0 +1,295 @@
+"""Offline checks against actual SDK objects and the shipping manifests."""
+import json
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
+import yaml
+from kubernetes import client
+
+from providers.k8s.profile import VllmProfile, load_profile
+from .test_k8s_adapter import (
+    _adapter, _container_of, _env_of, _scaled_object_of, _service, _vllm_metadata, _workload_of,
+)
+
+
+DEPLOY = Path(__file__).resolve().parents[4] / "deploy" / "k8s"
+IMAGE = "local.example/vllm-lmcache@sha256:" + "a" * 64
+
+
+@pytest.fixture
+def adapter(monkeypatch):
+    monkeypatch.setenv("INFERIA_K8S_PROFILE_FILE", str(DEPLOY / "vllm-profile.yaml"))
+    monkeypatch.delenv("K8S_SERVICE_TYPE", raising=False)
+    monkeypatch.delenv("K8S_NAMESPACE", raising=False)
+    monkeypatch.setattr(
+        "orchestration.models.model_deployment.preflight.fetch_native_max_len",
+        AsyncMock(return_value=None),
+    )
+    instance = _adapter()
+    instance.core.read_namespaced_service.return_value = _service(port=8000)
+    return instance
+
+
+def configure(tmp_path, monkeypatch, **overrides):
+    path = tmp_path / "profile.yaml"
+    path.write_text(yaml.safe_dump({"version": 1, **overrides}), encoding="utf-8")
+    monkeypatch.setenv("INFERIA_K8S_PROFILE_FILE", str(path))
+
+
+async def deploy(adapter, **overrides):
+    return await adapter.provision_node(
+        provider_resource_id="node-1", pool_id="pool-a",
+        metadata=_vllm_metadata(**{"autoscale": True, "deployment_id": "dep-1", **overrides}),
+    )
+
+
+@pytest.mark.parametrize("value", [
+    {"version": 2}, {"version": True}, {"version": 1, "auto_scale": 2},
+    {"version": 1, "min_replicas": 5, "max_replicas": 3},
+    {"version": 1, "min_replicas": 0}, {"version": 1, "max_replicas": "5"},
+    {"version": 1, "lmcache_cpu_gb": 4}, {"version": 1, "image": "image:latest"},
+    {"version": 1, "gpu_resource": "memory"},
+])
+def test_invalid_cluster_policy(value):
+    with pytest.raises(ValueError):
+        VllmProfile.model_validate(value)
+
+
+def test_unreadable_profile_is_not_ignored(tmp_path, monkeypatch):
+    monkeypatch.setenv("INFERIA_K8S_PROFILE_FILE", str(tmp_path / "missing.yaml"))
+    with pytest.raises(ValueError, match="Cannot read"):
+        load_profile()
+
+
+@pytest.mark.asyncio
+async def test_engine_demand_scope_matches_podmonitor_and_inference_pool(adapter, monkeypatch):
+    monkeypatch.setenv("K8S_NAMESPACE", "models")
+    monkeypatch.setenv("KEDA_PROMETHEUS_ADDRESS", "https://metrics.svc")
+    result = await deploy(adapter, namespace="models", autoscale_in_flight_per_replica=7)
+    pod = _workload_of(adapter).spec.template.spec
+    assert pod.termination_grace_period_seconds == 120
+    engine = pod.containers[0]
+    assert engine.lifecycle.pre_stop._exec.command == ["/bin/sleep", "5"]
+    assert engine.args[engine.args.index("--shutdown-timeout") + 1] == "90"
+    name = result["provider_instance_id"]
+    labels = _workload_of(adapter).spec.template.metadata.labels
+    monitor, rules = yaml.safe_load_all((DEPLOY / "monitoring.yaml").read_text())
+    assert monitor["spec"]["selector"]["matchLabels"].items() <= labels.items()
+    endpoint = monitor["spec"]["podMetricsEndpoints"][0]
+    assert endpoint["relabelings"][0]["targetLabel"] == "inferia_instance"
+    assert endpoint["port"] == _container_of(adapter).ports[0].name
+    assert rules["kind"] == "PrometheusRule"
+    pool = yaml.safe_load((DEPLOY / "inference-pool.yaml").read_text().replace(
+        "REPLACE_WITH_WORKLOAD", name,
+    ))
+    assert pool["spec"]["selector"]["matchLabels"].items() <= labels.items()
+    assert pool["spec"]["targetPorts"][0]["number"] == _container_of(adapter).ports[0].container_port
+    spec = _scaled_object_of(adapter)["spec"]
+    gateway, engine = spec["triggers"]
+    assert 'deployment="dep-1"' in gateway["metadata"]["query"]
+    assert engine["metricType"] == "AverageValue"
+    config = engine["metadata"]
+    assert config["serverAddress"] == "https://metrics.svc"
+    assert config["ignoreNullValues"] == "false"
+    assert config["threshold"] == "7"
+    for state in ("waiting", "running"):
+        assert f'vllm:num_requests_{state}{{namespace="models",inferia_instance="{name}"}}' in config["query"]
+    subscription = await adapter.get_log_streaming_info(provider_instance_id=name)
+    assert subscription["subscription"]["namespace"] == "models"
+
+
+@pytest.mark.asyncio
+async def test_shared_gpu_quota_matches_every_keda_replica(adapter, monkeypatch):
+    monkeypatch.setenv("K8S_NAMESPACE", "models")
+    quota = yaml.safe_load((DEPLOY / "gpu-quota.yaml").read_text())
+    assert quota["kind"] == "ResourceQuota"
+    gpu = load_profile().gpu_resource
+    budget = int(quota["spec"]["hard"][f"requests.{gpu}"])
+    peak = 0
+    for deployment in ("one", "two"):
+        await deploy(adapter, deployment_id=deployment, namespace="models", gpu_allocated=1)
+        assert adapter.apps.create_namespaced_stateful_set.call_args.kwargs["namespace"] == "models"
+        resource = _container_of(adapter).resources
+        assert resource.requests[gpu] == resource.limits[gpu] == "1"
+        peak += int(resource.requests[gpu]) * _scaled_object_of(adapter)["spec"]["maxReplicaCount"]
+    # The shared quota matters even when both workloads individually fit.
+    assert 0 < budget < peak
+    role = yaml.safe_load((DEPLOY / "orchestration-role.yaml").read_text())
+    assert all(not {"*", "resourcequotas"}.intersection(rule["resources"]) for rule in role["rules"])
+
+
+@pytest.mark.asyncio
+async def test_placement_and_parallelism(adapter, monkeypatch, tmp_path):
+    configure(
+        tmp_path, monkeypatch, min_replicas=2, max_replicas=5, scale_down_seconds=240,
+        gpu_resource="example.com/accelerator", node_selector={"team": "ml"},
+        storage_class="fast",
+    )
+    await deploy(adapter, gpu_allocated=2)
+    spec = _scaled_object_of(adapter)["spec"]
+    workload = _workload_of(adapter).spec
+    assert workload.replicas == spec["minReplicaCount"] == 2
+    assert spec["maxReplicaCount"] == 5
+    behavior = spec["advanced"]["horizontalPodAutoscalerConfig"]["behavior"]
+    assert behavior["scaleDown"]["stabilizationWindowSeconds"] == 240
+    assert workload.volume_claim_templates[0].spec.storage_class_name == "fast"
+    pod = workload.template.spec
+    assert pod.node_selector == {"team": "ml"}
+    assert pod.automount_service_account_token is False
+    assert pod.volumes[0].empty_dir.medium == "Memory"
+    assert pod.topology_spread_constraints[0].label_selector == workload.selector
+    container = pod.containers[0]
+    assert container.resources.requests["example.com/accelerator"] == "2"
+    assert container.resources.limits["example.com/accelerator"] == "2"
+    assert container.args[container.args.index("--tensor-parallel-size") + 1] == "2"
+    assert container.readiness_probe.http_get.path == "/health"
+    assert container.security_context.allow_privilege_escalation is False
+    assert "--kv-transfer-config" not in container.args
+    assert {mount.mount_path for mount in container.volume_mounts} == {
+        "/dev/shm", "/root/.cache/huggingface",
+    }
+
+
+@pytest.mark.asyncio
+async def test_lmcache_offload_charges_cpu_memory_per_gpu(adapter, monkeypatch, tmp_path):
+    configure(tmp_path, monkeypatch, image=IMAGE, lmcache_cpu_gb=4)
+    result = await deploy(adapter, gpu_allocated=2, autoscale=False)
+    assert _scaled_object_of(adapter) is None
+    container = _container_of(adapter)
+    assert container.image == IMAGE
+    assert result["ram_gb_total"] == 16
+    assert container.resources.requests["memory"] == container.resources.limits["memory"] == "16Gi"
+    args = container.args
+    assert json.loads(args[args.index("--kv-transfer-config") + 1]) == {
+        "kv_connector": "LMCacheConnectorV1", "kv_role": "kv_both",
+    }
+    env = _env_of(adapter)
+    assert env["LMCACHE_LOCAL_CPU"] == "True"
+    assert env["LMCACHE_MAX_LOCAL_CPU_SIZE"] == "4"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overrides", [
+    {"autoscale_max_replicas": 4}, {"autoscale_in_flight_per_replica": 0},
+    {"autoscale_min_samples": 0.5}, {"prometheus_address": "http://not-configured"},
+    {"config": {"tensor_parallel_size": 2}}, {"gpu_allocated": -1},
+    {"env": {"LMCACHE_CONFIG_FILE": "settings"}}, {"model_id": "--help"},
+    {"command": []}, {"cmd": ["--help"]},
+])
+async def test_rejected_before_any_cluster_writes(adapter, overrides):
+    with pytest.raises(ValueError):
+        await deploy(adapter, **overrides)
+    adapter.core.create_namespaced_service.assert_not_called()
+    adapter.apps.create_namespaced_stateful_set.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["service", "keda"])
+async def test_incomplete_provisioning_rolls_back_workload_and_volume(adapter, failure):
+    if failure == "service":
+        adapter.core.read_namespaced_service.side_effect = RuntimeError("read failed")
+    else:
+        adapter.custom.create_namespaced_custom_object.side_effect = RuntimeError("create failed")
+        adapter.custom.delete_namespaced_custom_object.side_effect = client.ApiException(status=403)
+    with pytest.raises(RuntimeError, match="failed"):
+        await deploy(adapter)
+    name = _workload_of(adapter).metadata.name
+    adapter.apps.delete_namespaced_stateful_set.assert_called_once_with(name=name, namespace="default")
+    adapter.core.delete_namespaced_service.assert_called_once_with(name=name, namespace="default")
+    adapter.core.delete_collection_namespaced_persistent_volume_claim.assert_called_once_with(
+        namespace="default", label_selector=f"inferia-instance={name}",
+    )
+
+
+@pytest.mark.asyncio
+async def test_profile_discovery_uses_allocatable_devices_and_operator_selector(adapter, monkeypatch, tmp_path):
+    configure(tmp_path, monkeypatch, gpu_resource="example.com/accelerator", node_selector={"team": "a"})
+
+    def node(team, cordoned=False):
+        return client.V1Node(
+            metadata=client.V1ObjectMeta(name=f"node-{team}", labels={"team": team}),
+            spec=client.V1NodeSpec(unschedulable=cordoned),
+            status=client.V1NodeStatus(
+                allocatable={"example.com/accelerator": "2", "cpu": "5500m", "memory": "16Gi"},
+                capacity={"example.com/accelerator": "4"},
+            ),
+        )
+
+    adapter.core.list_node.return_value = client.V1NodeList(
+        items=[node("b"), node("a", cordoned=True), node("a")],
+    )
+    resource, = await adapter.discover_resources()
+    assert resource["metadata"]["node"] == "node-a"
+    assert (resource["gpu_count"], resource["vcpu"], resource["ram_gb"]) == (2, 5, 16)
+
+
+def test_explicit_context_does_not_fall_back_to_another_cluster(monkeypatch):
+    from unittest.mock import patch
+    from providers.k8s.k8s_adapter import KubernetesAdapter
+
+    monkeypatch.setenv("K8S_CONFIG_PATH", "/configs/kube.yaml")
+    monkeypatch.setenv("K8S_CONTEXT", "datacenter-2")
+    with patch("providers.k8s.k8s_adapter.config") as config:
+        config.new_client_from_config.side_effect = ValueError("unknown context")
+        with pytest.raises(ValueError, match="unknown context"):
+            KubernetesAdapter()
+        config.new_client_from_config.assert_called_once_with(
+            config_file="/configs/kube.yaml", context="datacenter-2", persist_config=False,
+        )
+        config.load_incluster_config.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_pinned_image_and_exact_allowlist_are_enforced(adapter, tmp_path, monkeypatch):
+    other_digest = IMAGE.replace("a" * 64, "b" * 64)
+    monkeypatch.setenv("K8S_ALLOWED_IMAGES", IMAGE)
+    with pytest.raises(ValueError, match="K8S_ALLOWED_IMAGES"):
+        await deploy(adapter, image=other_digest)
+    configure(tmp_path, monkeypatch, image=IMAGE)
+    with pytest.raises(ValueError, match="deployment image differs"):
+        await deploy(adapter, image="vllm/vllm-openai:latest")
+    adapter.core.create_namespaced_service.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_non_profile_path_still_uses_gateway_metrics_only(adapter, monkeypatch):
+    monkeypatch.delenv("INFERIA_K8S_PROFILE_FILE")
+    await deploy(adapter, deployment_id='a-"quoted"')
+    trigger, = _scaled_object_of(adapter)["spec"]["triggers"]
+    assert 'deployment=' + json.dumps('a-"quoted"') in trigger["metadata"]["query"]
+    assert _container_of(adapter).readiness_probe.tcp_socket is not None
+
+
+@pytest.mark.asyncio
+async def test_wait_for_ready_honors_original_floor_and_checks_other_pods(adapter, monkeypatch, tmp_path):
+    from .test_k8s_adapter import _pod_waiting
+
+    configure(tmp_path, monkeypatch, min_replicas=2)
+    await deploy(adapter)
+    workload = _workload_of(adapter)
+    configure(tmp_path, monkeypatch, min_replicas=1)
+    workload.status = client.V1StatefulSetStatus(replicas=2, ready_replicas=1)
+    adapter.apps.read_namespaced_stateful_set.return_value = workload
+    pods = _pod_waiting("ContainerCreating")
+    pods.items += _pod_waiting("ErrImagePull", "absent").items
+    adapter.core.list_namespaced_pod.return_value = pods
+    with pytest.raises(RuntimeError, match="ErrImagePull"):
+        await adapter.wait_for_ready(provider_instance_id=workload.metadata.name, timeout=0)
+    workload.status.ready_replicas = 2
+    assert await adapter.wait_for_ready(provider_instance_id=workload.metadata.name)
+
+
+@pytest.mark.asyncio
+async def test_engine_network_and_secret_role_match_workload(adapter):
+    await deploy(adapter, gpu_allocated=1)
+    role = yaml.safe_load((DEPLOY / "orchestration-role.yaml").read_text())
+    assert [
+        set(rule["verbs"]) for rule in role["rules"] if "secrets" in rule["resources"]
+    ] == [{"create", "delete"}]
+    policy = yaml.safe_load((DEPLOY / "engine-network.yaml").read_text())["spec"]
+    workload = _workload_of(adapter).spec.template
+    assert policy["podSelector"]["matchLabels"].items() <= workload.metadata.labels.items()
+    ingress, = policy["ingress"]
+    assert ingress["ports"] == [{"port": _container_of(adapter).ports[0].name, "protocol": "TCP"}]
+    assert all(peer["namespaceSelector"] and peer["podSelector"] for peer in ingress["from"])

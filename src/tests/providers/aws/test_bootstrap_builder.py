@@ -31,6 +31,7 @@ def test_renders_bash_script_with_all_pieces():
     assert "command -v docker" in script
     assert "nvidia-ctk" in script
     assert "docker run" in script
+    assert "--stop-timeout=120" in script
     # T12 standardized on the space-separated --gpus all form (matches
     # the form passed to docker run by the new branching template).
     assert "--gpus all" in script

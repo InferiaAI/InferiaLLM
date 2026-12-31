@@ -1,0 +1,6 @@
+version: 1
+endpoints:
+  rack-1:
+    organization: replace-with-organization-id
+    model: lab-model
+    origin: http://127.0.0.1:58180

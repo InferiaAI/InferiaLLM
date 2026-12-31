@@ -5,6 +5,7 @@ import asyncpg
 import logging
 from pathlib import Path
 import subprocess
+import sys
 from dotenv import load_dotenv
 from urllib.parse import urlparse
 
@@ -230,7 +231,7 @@ def _bootstrap_api_gateway(database_url: str):
     clean_env = {k: v for k, v in clean_env.items() if v}
 
     subprocess.run(
-        ["python3", str(API_GATEWAY_BOOTSTRAP_SCRIPT)],
+        [sys.executable, str(API_GATEWAY_BOOTSTRAP_SCRIPT)],
         check=True,
         env=clean_env,
     )

@@ -10,7 +10,7 @@ from fastapi import HTTPException
 
 from orchestration.messaging.uri_validation import sanitize_config
 from orchestration.models.model_deployment import preflight
-from orchestration.models.model_deployment.deployment_linker import DeploymentLinker
+from orchestration.models.model_deployment.deployment_linker import DeploymentLinker, _spec_from_pending
 from orchestration.models.model_deployment.vllm_settings import (
     invalid_settings,
     settings_for_dispatch,
@@ -87,6 +87,13 @@ def test_the_nested_block_is_kept_and_wins():
     ({"dtype": "--trust-remote-code"}, "dtype"),
     ({"quantization": "fp8 --evil"}, "quantization"),
     ({"kv_cache_dtype": 8}, "kv_cache_dtype"),
+    ({"kv_cache_dtype": "int8"}, "kv_cache_dtype"),
+    ({"enable_prefix_caching": 1}, "enable_prefix_caching"),
+    ({"max_num_batched_tokens": -1}, "max_num_batched_tokens"),
+    ({"max_num_batched_tokens": 1.5}, "max_num_batched_tokens"),
+    ({"config": {"enable_prefix_caching": "maybe"}}, "enable_prefix_caching"),
+    ({"config": {"kv_cache_dtype": "int8"}}, "kv_cache_dtype"),
+    ({"config": {"max_num_batched_tokens": True}}, "max_num_batched_tokens"),
     ({"enforce_eager": "maybe"}, "enforce_eager"),
 ])
 def test_a_bad_value_is_reported_and_never_reaches_the_engine(cfg, field):
@@ -215,3 +222,48 @@ async def test_the_linker_sends_nothing_extra_when_nothing_was_set(monkeypatch, 
 def test_a_real_quantization_name_with_a_dash_is_accepted():
     assert invalid_settings({"quantization": "compressed-tensors"}) == []
     assert settings_from({"quantization": "compressed-tensors"}) == {"quantization": "compressed-tensors"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_worker_controls_survive_dispatch(monkeypatch, native, enabled):
+    native.value = 2048
+    config = {
+        "max_num_batched_tokens": "4096",
+        "kv_cache_dtype": "fp8_e4m3",
+        "enable_prefix_caching": not enabled,
+        "config": {"enable_prefix_caching": str(enabled).lower(), "quantization": "auto"},
+    }
+    spec = await _linker_spec(monkeypatch, _pending(configuration=config))
+    assert sanitize_config(spec["config"]) == {
+        "max_num_batched_tokens": 4096, "enable_prefix_caching": enabled,
+        "kv_cache_dtype": "fp8_e4m3", "native_max_model_len": 2048,
+    }
+
+
+@pytest.mark.parametrize("value", ["main", "", "0" * 39, "A" * 40, "a" * 40 + "\n", [], True, None])
+def test_invalid_pin_cannot_be_silently_dropped(value):
+    for cfg in [{"revision": value}, {"config": {"revision": value}}]:
+        assert invalid_settings(cfg)[0].startswith("revision")
+        with pytest.raises(ValueError, match="revision"):
+            settings_from(cfg)
+    with pytest.raises(ValueError, match="revision"):
+        sanitize_config({"revision": value})
+
+
+def test_legacy_settings_cannot_override_the_requested_pin():
+    assert invalid_settings({"revision": "a" * 40, "config": {"revision": "b" * 40}})
+
+
+@pytest.mark.asyncio
+async def test_reload_and_linker_use_the_same_pin_for_context_and_weights(monkeypatch):
+    sha = "ab01" * 10
+    lookup = AsyncMock(return_value=2048)
+    monkeypatch.setattr(preflight, "fetch_native_max_len", lookup)
+    deploy = _pending(configuration={"revision": sha})
+    assert _spec_from_pending(deploy, 1)["config"]["revision"] == sha
+    spec = await _linker_spec(monkeypatch, deploy)
+    lookup.assert_awaited_once_with("org/model", None, revision=sha)
+    assert sanitize_config(spec["config"]) == {"revision": sha, "native_max_model_len": 2048}
+    with pytest.raises(ValueError, match="Hugging Face"):
+        await settings_for_dispatch({"revision": sha}, "s3://bucket/model")

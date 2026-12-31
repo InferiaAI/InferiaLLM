@@ -1,0 +1,117 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inferia-web
+spec:
+  # The HPA owns replicas, including after reapplying this file.
+  minReadySeconds: 10
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  selector:
+    matchLabels: {app.kubernetes.io/name: inferia-web}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: inferia-web
+        app.kubernetes.io/part-of: inferia
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels: {app.kubernetes.io/name: inferia-web}
+      containers:
+        - name: web
+          image: inferiallm
+          command: [uvicorn]
+          args:
+            - unified_web.app:app
+            - --host
+            - 0.0.0.0
+            - --port
+            - $(APP_PORT)
+            - --timeout-graceful-shutdown
+            - "90"
+            - --no-proxy-headers
+            - --no-access-log
+          workingDir: /tmp
+          ports:
+            - {name: web, containerPort: 8000}
+          envFrom:
+            - configMapRef: {name: inferia-runtime}
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: inferia-shared, key: DATABASE_URL}
+            - name: INSIGHTS_DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: inferia-web, key: INSIGHTS_DATABASE_URL, optional: true}
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: inferia-shared, key: REDIS_PASSWORD}
+            - name: INTERNAL_API_KEY
+              valueFrom:
+                secretKeyRef: {name: inferia-shared, key: INTERNAL_API_KEY}
+            - name: SECRET_ENCRYPTION_KEY
+              valueFrom:
+                secretKeyRef: {name: inferia-shared, key: SECRET_ENCRYPTION_KEY}
+            - name: JWT_SECRET_KEY
+              valueFrom:
+                secretKeyRef: {name: inferia-web, key: JWT_SECRET_KEY}
+            - name: LOG_ENCRYPTION_KEY
+              valueFrom:
+                secretKeyRef: {name: inferia-web, key: LOG_ENCRYPTION_KEY}
+            - name: SUPERADMIN_EMAIL
+              valueFrom:
+                secretKeyRef: {name: inferia-web, key: SUPERADMIN_EMAIL}
+            - {name: INFERIA_BOOTSTRAP_MODE, value: verify}
+            - {name: API_GATEWAY_URL, value: 'http://127.0.0.1:$(APP_PORT)/api'}
+            - {name: INFERENCE_URL, value: 'http://127.0.0.1:$(APP_PORT)/inf'}
+            - {name: ORCHESTRATION_URL, value: 'http://inferia-orchestration:$(HTTP_PORT)'}
+            - {name: ORCHESTRATION_GRPC_ADDR, value: 'inferia-orchestration:$(GRPC_PORT)'}
+            - {name: INFERIA_MAINTENANCE_FILE, value: /tmp/inferia-maintenance}
+          resources:
+            requests: {cpu: 500m, memory: 512Mi, ephemeral-storage: 128Mi}
+            limits: {cpu: "2", memory: 2Gi, ephemeral-storage: 1Gi}
+          startupProbe:
+            httpGet: {path: /livez, port: web}
+            periodSeconds: 5
+            failureThreshold: 36
+          livenessProbe:
+            httpGet: {path: /livez, port: web}
+            periodSeconds: 15
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet: {path: /servingz, port: web}
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 2
+          lifecycle:
+            # emptyDir survives an individual container restart in the same pod.
+            # This marker belongs only to the current container's lifetime.
+            postStart:
+              exec: {command: [sh, -ec, 'rm -f -- "$INFERIA_MAINTENANCE_FILE"']}
+            preStop:
+              exec: {command: [sh, -ec, 'touch "$INFERIA_MAINTENANCE_FILE"; sleep 10']}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: scratch, mountPath: /tmp}
+      volumes:
+        - name: scratch
+          emptyDir: {sizeLimit: 768Mi}

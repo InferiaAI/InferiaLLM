@@ -1,11 +1,12 @@
-import { useState, useEffect } from "react"
-import { auditService, AUDIT_CATEGORIES, CATEGORY_COLORS, type AuditLog } from "@/services/auditService"
+import { Select } from "@/components/ui/select";
+import { useState } from "react"
+import { useQuery } from "@tanstack/react-query"
+import { useAuth } from "@/context/AuthContext"
+import { auditService, AUDIT_CATEGORIES, CATEGORY_COLORS } from "@/services/auditService"
 import { Clock, User, Shield, Search, ChevronDown, ChevronUp, AlertCircle, Tag } from "lucide-react"
 
 export default function AuditLogs() {
-    const [logs, setLogs] = useState<AuditLog[]>([])
-    const [loading, setLoading] = useState(true)
-    const [error, setError] = useState<string | null>(null)
+    const { user } = useAuth()
     const [expandedId, setExpandedId] = useState<string | null>(null)
     const [filters, setFilters] = useState({
         action: "",
@@ -13,31 +14,25 @@ export default function AuditLogs() {
         category: "",
     })
 
-    useEffect(() => {
-        fetchLogs()
-    }, [])
-
-    const fetchLogs = async () => {
-        try {
-            setLoading(true)
-            setError(null)
-            const data = await auditService.getLogs(filters)
-            setLogs(data)
-        } catch (err) {
-            console.error("Failed to fetch audit logs:", err)
-            setLogs([])
-            const detail =
-                (err as any)?.response?.data?.detail ??
-                (err instanceof Error ? err.message : "Unknown error")
-            setError(`Failed to load audit logs: ${detail}`)
-        } finally {
-            setLoading(false)
-        }
-    }
+    const [applied, setApplied] = useState(filters)
+    const query = useQuery({
+        queryKey: ["audit-logs", user?.org_id, user?.user_id, applied],
+        queryFn: () => auditService.getLogs(applied),
+        gcTime: 0,
+        retry: false,
+    })
+    const logs = query.data ?? []
+    const loading = query.isFetching
+    const error = query.isError ? "Could not load audit logs. Try filtering again." : null
 
     const handleSearch = (e: React.FormEvent) => {
         e.preventDefault()
-        fetchLogs()
+        setExpandedId(null)
+        if (filters.action === applied.action && filters.category === applied.category && filters.user_id === applied.user_id) {
+            void query.refetch()
+        } else {
+            setApplied(filters)
+        }
     }
 
     const formatDate = (dateStr: string) => {
@@ -68,15 +63,14 @@ export default function AuditLogs() {
                 <div className="grid grid-cols-1 md:grid-cols-4 gap-4 flex-1">
                     <div className="space-y-2">
                         <label className="text-sm font-medium">Category</label>
-                        <select
-                            className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+                        <Select aria-label="Event type"
                             value={filters.category}
                             onChange={(e) => setFilters({ ...filters, category: e.target.value })}
                         >
                             {AUDIT_CATEGORIES.map((cat) => (
                                 <option key={cat.value} value={cat.value}>{cat.label}</option>
                             ))}
-                        </select>
+                        </Select>
                     </div>
                     <div className="space-y-2">
                         <label className="text-sm font-medium">Action</label>
@@ -221,7 +215,7 @@ export default function AuditLogs() {
                                     {log.details && (
                                         <div>
                                             <div className="text-xs text-muted-foreground mb-2 font-medium uppercase tracking-tight">Event Details</div>
-                                            <pre className="p-3 bg-background text-cream/70 rounded-md text-[11px] overflow-x-auto font-mono whitespace-pre-wrap break-all max-h-96 overflow-y-auto">
+                                            <pre className="p-3 bg-background text-foreground rounded-md text-[11px] overflow-x-auto font-mono whitespace-pre-wrap break-all max-h-96 overflow-y-auto">
                                                 {JSON.stringify(log.details, null, 2)}
                                             </pre>
                                         </div>

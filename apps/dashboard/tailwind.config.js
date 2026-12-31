@@ -1,3 +1,11 @@
+import colors from "tailwindcss/colors";
+
+// Keep installed extensions and older utility names on the same neutral scale.
+const scales = Object.fromEntries(
+    "slate gray zinc stone red orange amber yellow lime green emerald teal cyan sky blue indigo violet purple fuchsia pink rose"
+        .split(" ").map(name => [name, colors.neutral]),
+);
+
 /** @type {import('tailwindcss').Config} */
 export default {
     darkMode: ["class"],
@@ -8,6 +16,9 @@ export default {
         "./src/**/*.{ts,tsx}",
     ],
     theme: {
+        borderRadius: Object.fromEntries(
+            ["none", "sm", "DEFAULT", "md", "lg", "xl", "2xl", "3xl", "full"].map(size => [size, "0px"]),
+        ),
         container: {
             center: true,
             padding: "2rem",
@@ -22,28 +33,14 @@ export default {
                 ring: "hsl(var(--ring))",
                 background: "hsl(var(--background))",
                 foreground: "hsl(var(--foreground))",
-                // Editorial palette (matches InferiaAI/new-website)
-                cream: {
-                    DEFAULT: "#FAF7F2",
-                    deep: "#F2EDE4",
-                },
-                ember: {
-                    50:  "#FDF5F0",
-                    100: "#F4E8E0",
-                    200: "#ECC9B2",
-                    300: "#E3AA85",
-                    400: "#D98057",
-                    500: "#C94D2A",
-                    600: "#B84525",
-                    700: "#A33D20",
-                    800: "#82321A",
-                    900: "#5F2616",
-                    950: "#3A1710",
-                },
+                sidebar: "hsl(var(--sidebar))",
+                ...scales,
+                cream: { DEFAULT: "#ffffff", deep: "#f5f5f5" },
+                ember: { ...colors.neutral, 500: "#424242", 600: "#181818", 700: "#000000" },
                 fg: {
-                    DEFAULT: "#0C0C0C",
-                    secondary: "#3D3D3D",
-                    muted: "#8A8A8A",
+                    DEFAULT: "hsl(var(--foreground))",
+                    secondary: "hsl(var(--secondary-foreground))",
+                    muted: "hsl(var(--muted-foreground))",
                 },
                 primary: {
                     DEFAULT: "hsl(var(--primary))",
@@ -74,15 +71,10 @@ export default {
                     foreground: "hsl(var(--card-foreground))",
                 },
             },
-            borderRadius: {
-                lg: "var(--radius)",
-                md: "calc(var(--radius) - 2px)",
-                sm: "calc(var(--radius) - 4px)",
-            },
             fontFamily: {
-                sans: ["Inter", "sans-serif"],
+                sans: ["Helvetica Neue", "Segoe UI", "Liberation Sans", "sans-serif"],
                 serif: ["'DM Serif Display'", "Georgia", "serif"],
-                mono: ["JetBrains Mono", "monospace"],
+                mono: ["SFMono-Regular", "Consolas", "Liberation Mono", "monospace"],
             },
         },
     },

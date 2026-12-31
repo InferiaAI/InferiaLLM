@@ -1,107 +1,91 @@
-"""GET /deployment/deployments must surface `inference_model` (the real model
-slug) distinct from `model_name` (the human deployment name). Without it the
-dashboard's Model column falls back to model_name and shows the deployment name
-twice. Regression guard for that fix.
+"""Test the dashboard list against a disposable PostgreSQL table."""
 
-The route calls gRPC ListDeployments via _auth_channel and then asyncpg for
-created_at enrichment; both are patched.
-"""
-from __future__ import annotations
+from contextlib import asynccontextmanager
+import os
 
-import contextlib
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
-from uuid import uuid4
-
+import asyncpg
+from fastapi import FastAPI
 import httpx
 import pytest
-from fastapi import FastAPI
-from httpx import ASGITransport
+import pytest_asyncio
 
-from orchestration.models.model_deployment import (
-    deployment_server,
-)
-
-pytestmark = pytest.mark.asyncio
+from orchestration.models.model_deployment import deployment_server
 
 
-def _app():
-    app = FastAPI()
-    app.include_router(deployment_server.router)
-    return app
+@pytest_asyncio.fixture
+async def directory():
+    dsn = os.environ.get("TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("requires TEST_DATABASE_URL")
+    db = await asyncpg.connect(dsn)
+    try:
+        # A temporary table permits a realistic large page with no persistent writes.
+        await db.execute("""
+            CREATE TEMP TABLE model_deployments (LIKE public.model_deployments INCLUDING DEFAULTS);
+            INSERT INTO model_deployments
+                (deployment_id, model_name, inference_model, model_type, org_id,
+                gpu_per_replica, replicas, configuration, created_at, pool_id)
+            SELECT gen_random_uuid(), 'Service ' || n, 'repo/model', 'audio_generation',
+                CASE WHEN n < 504 THEN 'a' ELSE 'b' END, 1, 1, '{"private":"config"}', now(),
+                CASE WHEN n % 2 = 0 THEN '11111111-1111-1111-1111-111111111111'::uuid ELSE NULL END
+            FROM generate_series(1, 510) n;
+        """)
+
+        class Pool:
+            @asynccontextmanager
+            async def acquire(self):
+                yield db
+
+        app = FastAPI()
+        app.state.pool = Pool()
+        app.include_router(deployment_server.router)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://local",
+            headers={"X-Organization-ID": "a"},
+        ) as client:
+            yield client
+    finally:
+        await db.close()
 
 
-class _FakeConn:
-    async def fetch(self, *args):
-        return []
+@pytest.mark.asyncio
+async def test_directory_scopes_pages_and_keeps_distinct_names(directory):
+    async def page(offset):
+        response = await directory.get(
+            "/deployment/deployments",
+            params={"org_id": "b", "offset": offset, "limit": 500},
+        )
+        assert response.status_code == 200
+        assert response.json()["total"] == 503
+        return response.json()["deployments"]
 
-    async def close(self):
-        pass
-
-
-def _fake_deployment(**over):
-    base = dict(
-        deployment_id=str(uuid4()),
-        model_name="My Prod Bot",
-        inference_model="hf://gemma3:4b",
-        model_version="1",
-        state="RUNNING",
-        replicas=1,
-        pool_id=str(uuid4()),
-        engine="ollama",
-        endpoint="http://x:11434",
-        org_id="org-1",
-        model_type="inference",
-        error_message="",
-    )
-    base.update(over)
-    return SimpleNamespace(**base)
+    first, last = await page(0), await page(500)
+    assert (len(first), len(last)) == (500, 3)
+    assert len({row["deployment_id"] for row in first + last}) == 503
+    for row in first + last:
+        assert row["org_id"] == "a"
+        assert row["model_name"].startswith("Service ")
+        assert row["inference_model"] == "repo/model"
+        assert row["model_type"] == "audio_generation"
+        assert "configuration" not in row
+    assert await page(510) == []
 
 
-@contextlib.asynccontextmanager
-async def _fake_channel():
-    yield MagicMock()
-
-
-async def _get(path):
-    transport = ASGITransport(app=_app())
-    async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
-        return await c.get(path, headers={"X-Organization-ID": "org-1"})
-
-
-async def _list(*deps):
-    resp = SimpleNamespace(deployments=list(deps))
-    stub = MagicMock()
-    stub.ListDeployments = AsyncMock(return_value=resp)
-
-    with patch.object(deployment_server, "_auth_channel", _fake_channel), \
-         patch.object(
-             deployment_server.model_deployment_pb2_grpc,
-             "ModelDeploymentServiceStub",
-             return_value=stub,
-         ), \
-         patch.object(
-             deployment_server.asyncpg, "connect",
-             AsyncMock(return_value=_FakeConn()),
-         ):
-        return await _get("/deployment/deployments?org_id=org-1")
-
-
-async def test_listing_includes_inference_model_distinct_from_model_name():
-    r = await _list(_fake_deployment())
-
-    assert r.status_code == 200, r.text
-    body = r.json()["deployments"]
-    assert len(body) == 1
-    row = body[0]
-    assert row["inference_model"] == "hf://gemma3:4b"
-    assert row["model_name"] == "My Prod Bot"
-    # The two must be distinct fields so the UI can show the real model.
-    assert row["inference_model"] != row["model_name"]
-
-
-async def test_listing_includes_model_type():
-    r = await _list(_fake_deployment(model_type="audio_generation"))
-
-    assert r.status_code == 200, r.text
-    assert r.json()["deployments"][0]["model_type"] == "audio_generation"
+@pytest.mark.asyncio
+async def test_pool_filter_is_scoped_in_both_page_and_total(directory):
+    pool = "11111111-1111-1111-1111-111111111111"
+    route = "/deployment/deployments"
+    for offset, size in ((0, 25), (250, 1), (275, 0)):
+        response = await directory.get(
+            route,
+            params={"org_id": "b", "pool_id": pool, "limit": 25, "offset": offset},
+        )
+        assert response.status_code == 200
+        page = response.json()
+        assert page["total"] == 251
+        assert len(page["deployments"]) == size
+        for row in page["deployments"]:
+            assert row["pool_id"] == pool and row["org_id"] == "a"
+            assert "configuration" not in row
+    assert (await directory.get(route, params={"pool_id": "wrong"})).status_code == 422

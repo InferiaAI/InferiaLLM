@@ -117,5 +117,16 @@ class TestSanitizeConfig:
     def test_all_allowed_keys_pass(self):
         # Every allowed key with a safe value should round-trip.
         cfg = {key: "value" for key in _ALLOWED_CONFIG_KEYS}
+        cfg.update(max_num_batched_tokens=2048, enable_prefix_caching=False, revision="a" * 40)
         result = sanitize_config(cfg)
         assert set(result.keys()) == _ALLOWED_CONFIG_KEYS
+
+    @pytest.mark.parametrize("value", [True, False])
+    def test_typed_batch_and_cache_controls(self, value):
+        cfg = {"max_num_batched_tokens": 1024, "enable_prefix_caching": value}
+        assert sanitize_config(cfg) == cfg
+
+    @pytest.mark.parametrize("value", [0, -1, 1.5, "123", "false", None, []])
+    def test_untyped_batch_and_cache_controls_dropped(self, value):
+        assert sanitize_config({"max_num_batched_tokens": value, "enable_prefix_caching": value}) == {}
+        assert sanitize_config({"max_num_batched_tokens": True}) == {}

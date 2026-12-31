@@ -632,7 +632,7 @@ async def test_gpu_count_reaches_the_adapter():
 
 
 @pytest.mark.asyncio
-async def test_a_gpu_count_in_configuration_is_kept():
+async def test_configuration_cannot_expand_the_allocated_gpu_count():
     adapter = _make_adapter()
     deps = _make_deps(
         deploy=_deploy(gpu_per_replica=1, configuration={"gpu_allocated": 4})
@@ -641,7 +641,7 @@ async def test_a_gpu_count_in_configuration_is_kept():
     await _run(adapter, deps)
 
     md = adapter.provision_node.await_args.kwargs["metadata"]
-    assert md["gpu_allocated"] == 4
+    assert md["gpu_allocated"] == 1
 
 
 # ---------------------------------------------------------------------------

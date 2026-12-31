@@ -15,14 +15,17 @@ import {
     XAxis,
     YAxis,
 } from "recharts";
+import type { InsightsTimeseriesBucket, InsightsTopIp, InsightsTopModel } from "@/services/insightsService";
 
-const PIE_COLORS = ["#2563eb", "#db2777", "#16a34a", "#9333ea", "#ea580c", "#0891b2"];
+type ChartBucket = InsightsTimeseriesBucket & { label: string };
+
+const PIE_COLORS = ["hsl(var(--foreground))", "#848484", "#505050", "#c0c0c0", "#686868", "#a0a0a0"];
 
 function formatNumber(value: number, maxFractionDigits = 2): string {
     return new Intl.NumberFormat(undefined, { maximumFractionDigits: maxFractionDigits }).format(value);
 }
 
-export function RequestVolumeChart({ data }: { data: any[] }) {
+export function RequestVolumeChart({ data }: { data: ChartBucket[] }) {
     return (
         <ResponsiveContainer width="100%" height={260}>
             <LineChart data={data}>
@@ -33,7 +36,7 @@ export function RequestVolumeChart({ data }: { data: any[] }) {
                 <Line
                     type="monotone"
                     dataKey="requests"
-                    stroke="#2563eb"
+                    stroke="hsl(var(--foreground))"
                     strokeWidth={2}
                     dot={false}
                     name="Requests"
@@ -43,7 +46,7 @@ export function RequestVolumeChart({ data }: { data: any[] }) {
     );
 }
 
-export function TokenUsageChart({ data, isEmbedding }: { data: any[]; isEmbedding: boolean }) {
+export function TokenUsageChart({ data, isEmbedding }: { data: ChartBucket[]; isEmbedding: boolean }) {
     if (isEmbedding) {
         return (
             <ResponsiveContainer width="100%" height={260}>
@@ -55,8 +58,8 @@ export function TokenUsageChart({ data, isEmbedding }: { data: any[]; isEmbeddin
                     <Area
                         type="monotone"
                         dataKey="total_tokens"
-                        stroke="#16a34a"
-                        fill="#16a34a"
+                        stroke="hsl(var(--foreground))"
+                        fill="hsl(var(--foreground))"
                         fillOpacity={0.35}
                         name="Tokens"
                     />
@@ -77,8 +80,8 @@ export function TokenUsageChart({ data, isEmbedding }: { data: any[]; isEmbeddin
                     type="monotone"
                     dataKey="prompt_tokens"
                     stackId="tokens"
-                    stroke="#16a34a"
-                    fill="#16a34a"
+                    stroke="hsl(var(--foreground))"
+                    fill="hsl(var(--foreground))"
                     fillOpacity={0.35}
                     name="Prompt"
                 />
@@ -86,8 +89,8 @@ export function TokenUsageChart({ data, isEmbedding }: { data: any[]; isEmbeddin
                     type="monotone"
                     dataKey="completion_tokens"
                     stackId="tokens"
-                    stroke="#3b82f6"
-                    fill="#3b82f6"
+                    stroke="#888888"
+                    fill="#888888"
                     fillOpacity={0.35}
                     name="Completion"
                 />
@@ -96,7 +99,7 @@ export function TokenUsageChart({ data, isEmbedding }: { data: any[]; isEmbeddin
     );
 }
 
-export function ModelDistributionChart({ data }: { data: any[] }) {
+export function ModelDistributionChart({ data }: { data: InsightsTopModel[] }) {
     return (
         <ResponsiveContainer width="100%" height={260}>
             <PieChart>
@@ -109,7 +112,7 @@ export function ModelDistributionChart({ data }: { data: any[] }) {
                     innerRadius={60}
                     outerRadius={80}
                     paddingAngle={2}
-                    label={({ percent }) => `${(percent * 100).toFixed(0)}%`}
+                    label={({ percent }) => percent == null ? "" : `${(percent * 100).toFixed(0)}%`}
                     labelLine={false}
                 >
                     {data.map((entry, index) => (
@@ -153,7 +156,7 @@ export function ModelDistributionChart({ data }: { data: any[] }) {
     );
 }
 
-export function TrafficByIpChart({ data }: { data: any[] }) {
+export function TrafficByIpChart({ data }: { data: InsightsTopIp[] }) {
     return (
         <ResponsiveContainer width="100%" height={260}>
             <BarChart
@@ -212,8 +215,7 @@ export function TrafficByIpChart({ data }: { data: any[] }) {
                 />
                 <Bar
                     dataKey="requests"
-                    fill="#9333ea"
-                    radius={[0, 4, 4, 0]}
+                    fill="hsl(var(--foreground))"
                     name="Requests"
                     barSize={16}
                     animationDuration={1000}
