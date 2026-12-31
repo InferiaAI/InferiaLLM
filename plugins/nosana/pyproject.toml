@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "inferia-nosana"
-version = "0.2.0b1"
+version = "0.2.0b2"
 license = "Apache-2.0"
 description = "Optional Nosana compute adapter and local service for InferiaLLM"
 requires-python = ">=3.11,<3.16"
-dependencies = ["inferiallm==0.2.0b1", "aiohttp>=3.13.3,<4"]
+dependencies = ["inferiallm==0.2.0b2", "aiohttp>=3.13.3,<4"]
 
 [project.entry-points."inferia.compute"]
 nosana = "inferia_nosana.nosana_adapter:NosanaAdapter"

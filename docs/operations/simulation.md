@@ -26,7 +26,9 @@ uv sync --locked --package inferiallm --package inferia-managed-endpoints --pack
 uv run --no-sync python -u -m scripts.smoke.lab --preview --port 8000
 ```
 
-The lab needs a free loopback port. Omit `--port 8000` to choose one automatically. Wait for the printed dashboard URL. The command runs migrations twice, checks account access and usage, tests a stream during maintenance and restores a backup into a separate database. Use `--check-preview` instead of `--preview` for the full acceptance run. It also takes the controller offline while serving a deployed model, checks a worker pool, rejects a reused token, exercises signup restrictions and runs the [site probe](site.md). Both modes verify the customer and distributor reports against the ledger.
+The lab needs a free loopback port. Omit `--port 8000` to choose one automatically. Wait for the printed dashboard URL. The command runs migrations twice, checks account access and usage, tests a stream during maintenance and restores a backup into a separate database.
+
+For an automated check, run `make smoke-local` in place of the last command. It uses `--check-preview` to test the preview and exit. It also takes the controller offline while serving a deployed model, checks a worker pool, rejects a reused token, exercises signup restrictions and runs the [site probe](site.md). Both modes verify the customer and distributor reports against the ledger.
 
 To exercise the native worker too, build the binary with the repository's Go toolchain and pass its absolute path to the disposable lab.
 

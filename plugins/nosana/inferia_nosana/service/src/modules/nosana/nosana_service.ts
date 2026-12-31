@@ -2,7 +2,7 @@ import { internalRequest } from '../../internal';
 import { createNosanaClient, NosanaClient, NosanaNetwork, getJobExposedServices, JobState } from '@nosana/kit';
 import { address, createKeyPairSignerFromBytes } from '@solana/kit';
 import bs58 from 'bs58';
-import type { JobDefinition } from '@nosana/types';
+import type { components, JobDefinition } from '@nosana/types';
 import { LogStreamer } from './nosana_logs';
 
 // Deployment timing constants (in milliseconds)
@@ -19,6 +19,14 @@ const SIGN_MESSAGE = 'Hello Nosana Node!';
 // Deployment strategy types (from Swagger schema)
 type DeploymentStrategy = 'SIMPLE' | 'SIMPLE-EXTEND' | 'SCHEDULED' | 'INFINITE';
 type DeploymentStatus = 'DRAFT' | 'ERROR' | 'STARTING' | 'RUNNING' | 'STOPPING' | 'STOPPED' | 'INSUFFICIENT_FUNDS' | 'ARCHIVED';
+
+type LegacyStop = components['schemas']['ClientManagerStopJobWithCreditsResponse'];
+
+class NosanaApiError extends Error {
+    constructor(readonly status: number) {
+        super(`Nosana API error (${status})`);
+    }
+}
 
 interface DeploymentEndpoint {
     opId: string;
@@ -176,12 +184,8 @@ export class NosanaService {
             fetchOptions.body = JSON.stringify(body);
         }
 
-        // Retry transient network/DNS failures (EAI_AGAIN / ETIMEDOUT /
-        // ECONNRESET / "fetch failed") and 429/5xx responses with exponential
-        // backoff. The Nosana API is remote and the create → start → poll
-        // sequence must survive an intermittent DNS/connectivity blip rather
-        // than failing the whole deployment on a single hiccup.
-        const MAX_ATTEMPTS = 5;
+        // A failed response does not prove a billing operation failed.
+        const MAX_ATTEMPTS = method === 'GET' ? 5 : 1;
         let lastErr: any;
         for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
             try {
@@ -193,7 +197,7 @@ export class NosanaService {
                         await new Promise(r => setTimeout(r, Math.min(8000, 500 * 2 ** (attempt - 1))));
                         continue;
                     }
-                    throw new Error(`Nosana API Error (${response.status})`);
+                    throw new NosanaApiError(response.status);
                 }
                 return response.json() as Promise<T>;
             } catch (e: any) {
@@ -450,34 +454,6 @@ export class NosanaService {
             console.warn(`[API] Failed to get job details for ${jobAddress}`);
             return null;
         }
-    }
-
-    markDeploymentAsStopping(deploymentId: string): void {
-        const info = this.watchedDeployments.get(deploymentId);
-        if (info) {
-            info.userStopped = true;
-            console.log(`[user-stop] Marked deployment ${deploymentId} as user-stopped`);
-        }
-    }
-
-    /**
-     * @deprecated Use markDeploymentAsStopping instead. Kept for backward compat.
-     */
-    markJobAsStopping(jobOrDeploymentId: string): void {
-        // Try deployment first
-        if (this.watchedDeployments.has(jobOrDeploymentId)) {
-            this.markDeploymentAsStopping(jobOrDeploymentId);
-            return;
-        }
-        // Search by job address
-        for (const [depId, info] of this.watchedDeployments.entries()) {
-            if (info.jobAddresses.includes(jobOrDeploymentId)) {
-                info.userStopped = true;
-                console.log(`[user-stop] Marked deployment ${depId} (via job ${jobOrDeploymentId}) as user-stopped`);
-                return;
-            }
-        }
-        console.warn(`[user-stop] No deployment found for ${jobOrDeploymentId}`);
     }
 
     async init() {
@@ -816,85 +792,73 @@ export class NosanaService {
         }
     }
 
-    /**
-     * Stop a deployment.
-     * Uses POST /api/deployments/{deployment}/stop
-     * Falls back to job-level stop for wallet mode.
-     */
     async stopJob(jobOrDeploymentId: string) {
+        // The provider might act on a request even when its response is lost.
+        // Keep the watchdog from replacing a job the operator asked to stop.
+        const watched = this.findDeploymentByJobAddress(jobOrDeploymentId);
+        if (watched) watched.userStopped = true;
         try {
-            console.log(`Attempting to stop: ${jobOrDeploymentId} (Mode: ${this.authMode})`);
-
             if (this.authMode === 'api') {
-                // Determine if this is a deployment ID or a job address
-                // Try deployment-level stop first
-                let deploymentId = jobOrDeploymentId;
-
-                // Check if this is a job address → find its deployment
-                const depInfo = this.findDeploymentByJobAddress(jobOrDeploymentId);
-                if (depInfo) {
-                    deploymentId = depInfo.deploymentId;
-                }
-
-                console.log(`[API] Stopping deployment ${deploymentId} via POST /api/deployments/${deploymentId}/stop...`);
-
+                const deploymentId = watched?.deploymentId ?? jobOrDeploymentId;
+                let result: { status: DeploymentStatus };
                 try {
-                    const result = await this.apiRequest<{ status: string; updated_at: string }>(
-                        `/deployments/${deploymentId}/stop`,
-                        { method: 'POST' }
-                    );
-                    console.log(`Deployment ${deploymentId} stopping. Status: ${result.status}`);
-
-                    this.sendAuditLog({
-                        action: "DEPLOYMENT_STOPPED",
-                        jobAddress: deploymentId,
-                        details: { status: result.status, manual_stop: true, via: 'deployments-api' }
-                    });
-
-                    return { status: "stopped", deploymentId, deploymentStatus: result.status };
-                } catch (depError: any) {
-                    // Fallback: If deployment-level stop fails, try job-level stop
-                    console.warn(`[API] Deployment-level stop failed, trying job-level stop`);
-                    const result = await this.apiRequest<{ tx: string; job: string; delisted: boolean }>(
-                        `/jobs/${jobOrDeploymentId}/stop`,
-                        { method: 'POST' }
-                    );
-                    console.log(`Job ${jobOrDeploymentId} stopped via legacy API. TX: ${result.tx}`);
-
-                    return { status: "stopped", txSignature: result.tx, delisted: result.delisted };
+                    result = await this.apiRequest(`/deployments/${deploymentId}/stop`, { method: 'POST' });
+                } catch (error) {
+                    if (!(error instanceof NosanaApiError) || error.status !== 404) throw error;
+                    return await this.stopLegacyJob(jobOrDeploymentId);
                 }
-            } else {
-                const addr = address(jobOrDeploymentId);
-                const job = await retry(() => this.client.jobs.get(addr));
-
-                let instruction;
-                if (job.state === JobState.RUNNING) {
-                    instruction = await retry(() => this.client.jobs.end({ job: addr }));
-                } else if (job.state === JobState.QUEUED) {
-                    instruction = await retry(() => this.client.jobs.delist({ job: addr }));
-                } else {
-                    throw new Error(`Cannot stop job in state: ${job.state}`);
+                if (result.status !== 'STOPPING' && result.status !== 'STOPPED') {
+                    throw new Error('Unconfirmed deployment stop');
                 }
-
-                const signature = await retry(() => this.client.solana.buildSignAndSend(instruction));
+                const stopped = result.status === 'STOPPED';
                 this.sendAuditLog({
-                    action: "JOB_STOPPED",
-                    jobAddress: jobOrDeploymentId,
-                    details: { signature, manual_stop: true }
+                    action: stopped ? 'DEPLOYMENT_STOPPED' : 'DEPLOYMENT_STOP_REQUESTED',
+                    jobAddress: deploymentId,
+                    details: { status: result.status, manual_stop: true, via: 'deployments-api' }
                 });
-
-                return { status: "stopped", txSignature: signature };
+                return { status: stopped ? 'stopped' : 'stopping', deploymentId, deploymentStatus: result.status };
             }
-        } catch (error: any) {
-            console.error("Stop Failed");
+
+            const addr = address(jobOrDeploymentId);
+            const job = await retry(() => this.client.jobs.get(addr));
+            if (job.state === JobState.STOPPED || job.state === JobState.COMPLETED) {
+                return { status: 'stopped' };
+            }
+            let instruction;
+            if (job.state === JobState.RUNNING) {
+                instruction = await this.client.jobs.end({ job: addr });
+            } else if (job.state === JobState.QUEUED) {
+                instruction = await this.client.jobs.delist({ job: addr });
+            } else {
+                throw new Error('Unknown job state');
+            }
+            const signature = await this.client.solana.buildSignAndSend(instruction);
+            if (typeof signature !== 'string' || !signature.trim()) throw new Error('Missing confirmation');
+            this.sendAuditLog({ action: 'JOB_STOPPED', jobAddress: jobOrDeploymentId, details: { manual_stop: true } });
+            return { status: 'stopped', txSignature: signature };
+        } catch {
             this.sendAuditLog({
-                action: "STOP_FAILED",
+                action: 'STOP_FAILED',
                 jobAddress: jobOrDeploymentId,
-                status: "error",
-                details: { error: "Provider request failed" }
+                status: 'error',
+                details: { error: 'Provider request failed' }
             });
-            throw new Error("Could not stop job");
+            throw new Error('Could not stop job');
         }
+    }
+
+    private async stopLegacyJob(jobAddress: string) {
+        const result = await this.apiRequest<LegacyStop>(`/jobs/${jobAddress}/stop`, { method: 'POST' });
+        const { job, delisted, tx, outcome } = result;
+        // A completed job needs no new transaction. Earlier releases omitted outcome.
+        const confirmed = outcome === 'already_terminal'
+            ? tx === null
+            : typeof tx === 'string' && tx.trim() && (outcome === undefined || outcome === (delisted ? 'delisted' : 'ended'));
+        if (job !== jobAddress || typeof delisted !== 'boolean' || !confirmed) {
+            throw new Error('Unconfirmed job stop');
+        }
+        this.sendAuditLog({ action: 'JOB_STOPPED', jobAddress, details: { manual_stop: true, via: 'jobs-api' } });
+        return { status: 'stopped', txSignature: tx, delisted };
     }
 
     /**
@@ -1053,7 +1017,7 @@ export class NosanaService {
                         // Map deployment status to a job-like state for backward compat
                         let jobState: any = deployment.status;
                         if (deployment.status === 'RUNNING') jobState = JobState.RUNNING;
-                        else if (deployment.status === 'STOPPED' || deployment.status === 'STOPPING') jobState = JobState.STOPPED;
+                        else if (deployment.status === 'STOPPED') jobState = JobState.STOPPED;
                         else if (deployment.status === 'STARTING') jobState = JobState.QUEUED;
 
                         // Service URL from deployment endpoints
@@ -1081,11 +1045,8 @@ export class NosanaService {
                             serviceUrl: serviceUrl,
                             endpoints: deployment.endpoints,
                         };
-                    } catch (depError: any) {
-                        // Suppress expected 401/404 errors during fallback to avoid console noise
-                        if (!depError.message?.includes('401') && !depError.message?.includes('404')) {
-                            console.warn(`[getJob] Deployment query failed for ${idToQuery}`);
-                        }
+                    } catch (error) {
+                        if (!(error instanceof NosanaApiError) || error.status !== 404) throw error;
                     }
                 }
 

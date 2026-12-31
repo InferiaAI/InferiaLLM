@@ -1,12 +1,34 @@
 name: Build the release pair
 description: Build the console and worker at the same revision before registry login.
-inputs:
-  labels:
-    description: Application image labels from docker/metadata-action
-    required: true
+outputs:
+  tags:
+    description: Validated release tags for the current registry
+    value: ${{ steps.meta.outputs.tags }}
 runs:
   using: composite
   steps:
+    - name: Validate the manual image tag
+      if: github.event_name == 'workflow_dispatch'
+      shell: bash
+      env:
+        MANUAL_TAG: ${{ github.event.inputs.tag }}
+      run: |
+        [[ "$MANUAL_TAG" != latest && "$MANUAL_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]
+
+    - name: Extract metadata (tags, labels)
+      id: meta
+      uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+      with:
+        images: ${{ env.REGISTRY_IMAGE }}
+        flavor: latest=false
+        tags: |
+          type=sha,format=long
+          type=semver,pattern={{version}}
+          type=semver,pattern={{major}}.{{minor}}
+          type=raw,value=latest,enable=${{ github.event_name == 'release' && !github.event.release.prerelease }}
+          type=raw,value=${{ github.event.inputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' }}
+          type=raw,value=latest,enable=${{ github.event_name == 'workflow_dispatch' && github.event.inputs.push_latest == 'true' }}
+
     - uses: ./.github/actions/build-scan
       with:
         context: apps/worker
@@ -18,7 +40,7 @@ runs:
           org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
     - uses: ./.github/actions/build-scan
       with:
-        labels: ${{ inputs.labels }}
+        labels: ${{ steps.meta.outputs.labels }}
     - name: Check both release revisions
       shell: bash
       run: |

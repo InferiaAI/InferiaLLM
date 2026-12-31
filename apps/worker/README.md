@@ -48,7 +48,7 @@ Set the worker variable to the digest of your built image. Approve only models i
 
 ## Publish a worker image
 
-The [GHCR](../../.github/workflows/ghcr-publish.yml) and [Docker Hub](../../.github/workflows/docker-publish.yml) workflows build and scan both images from the same revision on a release or manual run. For GHCR, look for `ghcr.io/inferiaai/inferiallm-worker:sha-<full-commit>` alongside the console image with the same tag. Check both digests in the successful run summary before rollout. A local build does not publish these images.
+The [release workflow](../../.github/workflows/publish.yml) builds and scans both images from the same revision for GHCR and Docker Hub. On a manual run, choose one destination and specify a tag. For GHCR, look for `ghcr.io/inferiaai/inferiallm-worker:sha-<full-commit>` alongside the console image with the same tag. Check both digests in the successful run summary before rollout. A local build does not publish these images.
 
 Automated cloud provisioning requires a published image. Build it from this checkout in your image pipeline, push it to your registry with an immutable release tag, and ensure each new host can authenticate to that registry before bootstrap. Set the repository and tag separately in the **control plane** environment.
 

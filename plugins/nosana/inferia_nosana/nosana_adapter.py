@@ -1,6 +1,7 @@
 import os
 import logging
 import asyncio
+import re
 from typing import List, Dict, Optional
 import aiohttp
 import time
@@ -610,22 +611,56 @@ class NosanaAdapter(ProviderAdapter):
         provider_instance_id: str,
         provider_credential_name: Optional[str] = None,
     ) -> None:
-        try:
-            payload = {"jobAddress": provider_instance_id}
-            if provider_credential_name:
-                payload["credentialName"] = provider_credential_name
+        """Require the service to acknowledge a stop before clearing a paid job."""
+        payload = {"jobAddress": provider_instance_id}
+        if provider_credential_name:
+            payload["credentialName"] = provider_credential_name
 
+        # The registry records this error in inventory. Never persist response
+        # bodies, account details or URLs from a failed request.
+        failure = "Nosana did not confirm the stop request"
+        try:
             async with aiohttp.ClientSession() as session:
-                await session.post(
+                async with session.post(
                     f"{NOSANA_SIDECAR_URL}/nosana/jobs/stop",
                     json=payload,
                     headers=internal_headers,
                     allow_redirects=False,
                     timeout=aiohttp.ClientTimeout(total=30),
-                )
-        except Exception:
-            logger.exception("Nosana deprovision error")
-            raise
+                ) as response:
+                    if response.status != 200:
+                        raise RuntimeError(f"{failure} (HTTP {response.status})")
+                    result = await response.json()
+        except (aiohttp.ClientError, TimeoutError, ValueError):
+            raise RuntimeError(failure) from None
+
+        if not isinstance(result, dict):
+            raise RuntimeError(failure)
+        if result.get("status") == "stopped":
+            return
+        deployment_id = result.get("deploymentId")
+        if (result.get("status") != "stopping" or not isinstance(deployment_id, str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", deployment_id)):
+            raise RuntimeError(failure)
+
+        # A deployment may outlive the individual job that served the model.
+        # Poll the deployment itself. Leave slow stops to the reconciler.
+        try:
+            async with asyncio.timeout(15):
+                for delay in (0, 1, 2, 4):
+                    if delay:
+                        await asyncio.sleep(delay)
+                    state = await self.get_node_status(
+                        provider_instance_id=deployment_id,
+                        provider_credential_name=provider_credential_name,
+                    )
+                    if state == "STOPPED":
+                        return
+                    if state != "STOPPING":
+                        break
+        except TimeoutError:
+            pass
+        raise RuntimeError(failure)
 
     async def get_logs(
         self,

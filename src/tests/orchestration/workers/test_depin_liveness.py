@@ -573,6 +573,31 @@ async def test_failed_deprovision_is_retried_and_cleared_once_stopped(monkeypatc
     inventory.clear_deprovision_failed.assert_awaited_once_with(node_id="n9")
 
 
+async def test_pending_stop_is_polled_until_terminal_without_resubmitting(monkeypatch):
+    import inferia_nosana.nosana_adapter as na
+
+    deploys, inventory, pool_repo = _leak_mocks([_LEAKED])
+    dep = AsyncMock(return_value=(True, None))
+    monkeypatch.setattr(mod, "_deprovision_direct_node", dep)
+    statuses = iter(["stopping", "STOPPING", "STOPPED"])
+    monkeypatch.setattr(
+        na.aiohttp, "ClientSession",
+        lambda: _FakeSession(_FakeResp(200, {"jobState": next(statuses)})),
+    )
+    worker = mod.DepinLivenessWorker(
+        deploys=deploys, inventory=inventory, pool_repo=pool_repo,
+        get_adapter_fn=lambda provider: NosanaAdapter(),
+    )
+    for _ in range(2):
+        await worker.reconcile_once()
+        dep.assert_not_awaited()
+        inventory.clear_deprovision_failed.assert_not_awaited()
+
+    await worker.reconcile_once()
+    dep.assert_not_awaited()
+    inventory.clear_deprovision_failed.assert_awaited_once_with(node_id="n9")
+
+
 async def test_failed_deprovision_with_unknown_status_clears_after_stop(monkeypatch):
     # k8s and Akash report no status, so a successful stop is all there is to go on.
     deploys, inventory, pool_repo = _leak_mocks([{**_LEAKED, "provider": "k8s"}])

@@ -233,11 +233,12 @@ nosanaRouter.post('/jobs/launch', async (req, res) => {
 
 nosanaRouter.post('/jobs/stop', async (req, res) => {
     const { jobAddress } = req.body ?? {};
-    if (!jobAddress) return res.status(400).json({ error: "Missing jobAddress" });
+    if (typeof jobAddress !== "string" || !/^[A-Za-z0-9_-]+$/.test(jobAddress)) {
+        return res.status(400).json({ error: "Invalid jobAddress" });
+    }
 
     try {
         const service = (req as any).nosanaService as NosanaService;
-        service.markJobAsStopping(jobAddress);
         const result = await service.stopJob(jobAddress);
         res.json(result);
     } catch {
