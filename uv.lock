@@ -1687,7 +1687,7 @@ requires-dist = [
     { name = "python-dotenv" },
     { name = "python-multipart" },
     { name = "pyyaml", specifier = ">=6.0,<7.0" },
-    { name = "qrcode", extras = ["png"], specifier = ">=8.2" },
+    { name = "qrcode", extras = ["png"], specifier = ">=8.3.1" },
     { name = "redis", specifier = ">=5.0" },
     { name = "respx", marker = "extra == 'dev'", specifier = ">=0.21" },
     { name = "sqlalchemy", specifier = ">=2.0" },
