@@ -8,6 +8,7 @@ import Sandbox from "../Sandbox";
 
 const get = vi.hoisted(() => vi.fn());
 let isSuperadmin = false;
+let canUpdate = false;
 let identity = { user_id: "operator", org_id: "org" };
 vi.mock("@/lib/api", () => ({
   computeApi: { get }, managementApi: { get }, api: { get }, INFERENCE_URL: "/inf",
@@ -16,7 +17,8 @@ vi.mock("@/context/AuthContext", () => ({
   useAuth: () => ({
     user: { ...identity, email: "operator@example.org", totp_enabled: true },
     isSuperadmin,
-    hasPermission: (permission: string) => ["deployment:list", "model:list"].includes(permission),
+    hasPermission: (permission: string) => ["deployment:list", "model:list"].includes(permission) ||
+      (permission === "deployment:update" && canUpdate),
   }),
 }));
 vi.mock("@/hooks/useExtensionPages", () => ({ useExtensionPages: () => ({ pages: [] }) }));
@@ -50,6 +52,7 @@ afterEach(() => vi.unstubAllGlobals());
 
 beforeEach(() => {
   isSuperadmin = false;
+  canUpdate = false;
   identity = { user_id: "operator", org_id: "org" };
   sessionStorage.clear();
   get.mockReset().mockImplementation(async (path: string) => {
@@ -114,14 +117,34 @@ describe("deployment navigation", () => {
     expect(screen.queryByText("First model")).not.toBeInTheDocument();
   });
 
-  it("does not request a terminal stream for external endpoints, even on a deep link", async () => {
+  it.each(["terminal", "config", "metrics"])("keeps external endpoints out of the worker %s tab even on a deep link", async (tab) => {
     get.mockResolvedValueOnce({ data: {
       ...deployment, pool_provider: null, pool_id: "", engine: "openai", configuration: { workload_type: "external" },
     } });
-    renderRoute("/dashboard/deployments/second?tab=terminal");
-    expect(await screen.findByText("Status Overview")).toBeInTheDocument();
+    renderRoute("/dashboard/deployments/second?tab=" + tab);
+    expect(await screen.findByText("External endpoint")).toBeInTheDocument();
+    expect(screen.getByText("Enabled")).toBeInTheDocument();
+    expect(screen.getByText(/server owner manages GPUs and scaling/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Open in Sandbox" })).toBeInTheDocument();
+    expect(screen.queryByText(/^(Replicas|Engine|READY|Running|Metrics|Configuration|Disable)$/i)).not.toBeInTheDocument();
     expect(screen.queryByText("Terminal Logs")).not.toBeInTheDocument();
     expect(get).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["RUNNING", "Enabled", "Disable", /server keeps running and charges may continue/],
+    ["STOPPED", "Disabled", "Enable", /forward requests to the external server again/],
+  ] as const)("describes endpoint access for %s", async (state, label, action, explanation) => {
+    canUpdate = true;
+    get.mockResolvedValueOnce({ data: {
+      ...deployment, state, pool_provider: null, configuration: { workload_type: "external" },
+    } });
+    renderRoute("/dashboard/deployments/second");
+    expect(await screen.findByText(label)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: action }));
+    expect(screen.getByText(explanation)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByText(explanation)).not.toBeInTheDocument();
   });
 
   it("keeps terminal logs available for worker deployments", async () => {

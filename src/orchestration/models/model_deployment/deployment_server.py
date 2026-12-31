@@ -4059,21 +4059,26 @@ async def list_all_deployments(
     pool_id: UUID | None = None,
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
+    external_only: bool = False,
 ):
     """
-    List the caller's deployments across all pools.
+    List the caller's deployments. Filter by pool or request external deployments only.
 
     The org comes from the gateway, never the query string, which is kept
     only so existing callers do not break. A caller with no org owns nothing.
     """
     from orchestration.repositories.model_deployment_repo import ModelDeploymentRepository
 
+    if external_only and pool_id is not None:
+        raise HTTPException(422, "External deployments have no pool")
     org_id = caller_org(request)
     if not org_id:
         return {"deployments": [], "total": 0}
 
     repository = ModelDeploymentRepository(request.app.state.pool, event_bus=None)
-    return await repository.list_page(org_id, limit=limit, offset=offset, pool_id=pool_id)
+    return await repository.list_page(
+        org_id, limit=limit, offset=offset, pool_id=pool_id, external_only=external_only
+    )
 
 
 @router.get("/provider/resources")

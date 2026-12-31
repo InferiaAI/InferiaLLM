@@ -1,4 +1,4 @@
-import { CheckCircle2, Loader2, AlertCircle, StopCircle, RefreshCcw, Eye, EyeOff, Copy, Database, Cpu, Clock, Activity, Gauge } from "lucide-react"
+import { CheckCircle2, Loader2, AlertCircle, StopCircle, RefreshCcw, Copy, Database, Cpu, Clock, Activity, Gauge } from "lucide-react"
 import { toast } from "sonner"
 import { cn } from "@/lib/utils"
 import { useState } from "react"
@@ -55,17 +55,18 @@ function calculateP95(values: number[]): number | null {
 export default function DeploymentOverview({ deployment }: DeploymentOverviewProps) {
     const [showRawEndpoint, setShowRawEndpoint] = useState(false)
     const inferenceBaseUrl = new URL(INFERENCE_URL, window.location.origin).toString().replace(/\/$/, "")
-    const publicEmbeddingEndpoint = `${inferenceBaseUrl}/v1/embeddings`
 
     const deploymentId = deployment?.id || deployment?.deployment_id
 
+    const isExternal = deployment.workload_type === "external"
     const isAudio = deployment.model_type === "audio_generation" || deployment.engine === "speaches"
     const isEmbedding = deployment?.model_type === "embedding" || deployment?.engine === "infinity" || deployment?.engine === "tei"
     const isVideoGen = deployment?.model_type === "video_generation" || deployment?.workload_type === "video"
     const isImageGen = deployment?.model_type === "image_generation" || (deployment?.engine === "inferia-diffusion" && !isVideoGen)
     const state = (deployment?.state || deployment?.status || "Unknown").toUpperCase()
     const ready = state === "READY" || state === "RUNNING"
-    const routes = isAudio ? ["audio/transcriptions", "audio/speech"]
+    const routes = isEmbedding ? ["embeddings"]
+        : isAudio ? ["audio/transcriptions", "audio/speech"]
         : isVideoGen ? ["videos/generations"]
         : isImageGen ? ["images/generations"]
         : ["chat/completions"]
@@ -122,67 +123,81 @@ export default function DeploymentOverview({ deployment }: DeploymentOverviewPro
 
     if (!deployment) return null
 
+    const tryModel = ready && deploymentId && deployment.workload_type !== "training" && (
+        <Link
+            className="self-center text-sm font-medium text-primary hover:underline"
+            to={isAudio ? "/dashboard/multi-model" : `/dashboard/sandbox?deployment=${encodeURIComponent(deploymentId)}`}
+        >
+            {isAudio ? "Open Multi-model" : "Open in Sandbox"}
+        </Link>
+    )
+
     return (
         <div className="space-y-6">
-            <div className="bg-card rounded-lg border shadow-sm p-6">
-                <div className="flex items-center justify-between mb-6">
-                    <h3 className="font-mono text-sm font-bold uppercase tracking-wider">Status Overview</h3>
-                    {isEmbedding && (
-                        <span className="flex items-center gap-2 px-3 py-1 rounded-full bg-purple-100 text-purple-700 text-xs font-medium border border-purple-200">
-                            <Database className="w-3 h-3" />
-                            Embedding Model
-                        </span>
-                    )}
-                    {isImageGen && (
-                        <span className="flex items-center gap-2 px-3 py-1 rounded-full bg-pink-100 text-pink-700 text-xs font-medium border border-pink-200 dark:bg-pink-900/20 dark:text-pink-400 dark:border-pink-800">
-                            🎨
-                            Image Generation
-                        </span>
-                    )}
-                    {isVideoGen && (
-                        <span className="flex items-center gap-2 px-3 py-1 rounded-full bg-purple-100 text-purple-700 text-xs font-medium border border-purple-200 dark:bg-purple-900/20 dark:text-purple-400 dark:border-purple-800">
-                            🎬
-                            Video Generation
-                        </span>
-                    )}
-                </div>
-                <div className="grid grid-cols-2 md:grid-cols-4 gap-8">
-                    <div>
-                        <div className="text-xs text-muted-foreground font-mono mb-2 uppercase">Status</div>
-                        <div className={cn(
-                            "flex items-center gap-2 font-medium",
-                            (state === "READY" || state === "RUNNING") ? "text-green-600 dark:text-green-500" :
-                                state === "STOPPED" ? "text-muted-foreground" :
-                                    state === "FAILED" ? "text-red-600" :
-                                        state === "RETRYING" ? "text-amber-600 dark:text-amber-500" :
-                                            "text-yellow-600"
-                        )}>
-                            {(state === "READY" || state === "RUNNING") ? <CheckCircle2 className="w-5 h-5" /> :
-                                state === "STOPPED" || state === "TERMINATED" ? <StopCircle className="w-5 h-5" /> :
-                                    state === "FAILED" ? <AlertCircle className="w-5 h-5" /> :
-                                        state === "RETRYING" ? <RefreshCcw className="w-5 h-5 animate-spin" /> :
-                                            <Loader2 className="w-5 h-5 animate-spin" />}
-                            {state}
+            {isExternal ? (
+                <section className="flex flex-wrap items-center justify-between gap-4 border bg-card p-5">
+                    <div className="max-w-xl">
+                        <h3 className="font-semibold">External endpoint</h3>
+                        <p className="mt-1 text-sm text-muted-foreground">
+                            The server owner manages GPUs and scaling. Disabling access here leaves the server running and charges may continue.
+                        </p>
+                    </div>
+                    {tryModel}
+                </section>
+            ) : (
+                <div className="bg-card rounded-lg border shadow-sm p-6">
+                    <div className="flex items-center justify-between mb-6">
+                        <h3 className="font-mono text-sm font-bold uppercase tracking-wider">Status Overview</h3>
+                        {isEmbedding && (
+                            <span className="flex items-center gap-2 px-3 py-1 rounded-full bg-purple-100 text-purple-700 text-xs font-medium border border-purple-200">
+                                <Database className="w-3 h-3" />
+                                Embedding Model
+                            </span>
+                        )}
+                        {isImageGen && (
+                            <span className="flex items-center gap-2 px-3 py-1 rounded-full bg-pink-100 text-pink-700 text-xs font-medium border border-pink-200 dark:bg-pink-900/20 dark:text-pink-400 dark:border-pink-800">
+                                🎨
+                                Image Generation
+                            </span>
+                        )}
+                        {isVideoGen && (
+                            <span className="flex items-center gap-2 px-3 py-1 rounded-full bg-purple-100 text-purple-700 text-xs font-medium border border-purple-200 dark:bg-purple-900/20 dark:text-purple-400 dark:border-purple-800">
+                                🎬
+                                Video Generation
+                            </span>
+                        )}
+                    </div>
+                    <div className="grid grid-cols-2 md:grid-cols-4 gap-8">
+                        <div>
+                            <div className="text-xs text-muted-foreground font-mono mb-2 uppercase">Status</div>
+                            <div className={cn(
+                                "flex items-center gap-2 font-medium",
+                                (state === "READY" || state === "RUNNING") ? "text-green-600 dark:text-green-500" :
+                                    state === "STOPPED" ? "text-muted-foreground" :
+                                        state === "FAILED" ? "text-red-600" :
+                                            state === "RETRYING" ? "text-amber-600 dark:text-amber-500" :
+                                                "text-yellow-600"
+                            )}>
+                                {(state === "READY" || state === "RUNNING") ? <CheckCircle2 className="w-5 h-5" /> :
+                                    state === "STOPPED" || state === "TERMINATED" ? <StopCircle className="w-5 h-5" /> :
+                                        state === "FAILED" ? <AlertCircle className="w-5 h-5" /> :
+                                            state === "RETRYING" ? <RefreshCcw className="w-5 h-5 animate-spin" /> :
+                                                <Loader2 className="w-5 h-5 animate-spin" />}
+                                {state}
+                            </div>
                         </div>
+                        <div>
+                            <div className="text-xs text-muted-foreground font-mono mb-2 uppercase">Replicas</div>
+                            <div className="text-lg font-medium">{deployment.replicas ?? "—"}</div>
+                        </div>
+                        <div>
+                            <div className="text-xs text-muted-foreground font-mono mb-2 uppercase">Engine</div>
+                            <div className="text-lg font-medium">{deployment.engine || "—"}</div>
+                        </div>
+                        {tryModel}
                     </div>
-                    <div>
-                        <div className="text-xs text-muted-foreground font-mono mb-2 uppercase">Replicas</div>
-                        <div className="text-lg font-medium">{deployment.replicas ?? "—"}</div>
-                    </div>
-                    <div>
-                        <div className="text-xs text-muted-foreground font-mono mb-2 uppercase">Engine</div>
-                        <div className="text-lg font-medium">{deployment.engine || "—"}</div>
-                    </div>
-                    {ready && deploymentId && deployment.workload_type !== "training" && (
-                        <Link
-                            className="self-center text-sm font-medium text-primary hover:underline"
-                            to={isAudio ? "/dashboard/multi-model" : `/dashboard/sandbox?deployment=${encodeURIComponent(deploymentId)}`}
-                        >
-                            {isAudio ? "Open Multi-model" : "Open in Sandbox"}
-                        </Link>
-                    )}
                 </div>
-            </div>
+            )}
 
             {isEmbedding && (
                 <div className="bg-card rounded-lg border shadow-sm p-6">
@@ -228,7 +243,7 @@ export default function DeploymentOverview({ deployment }: DeploymentOverviewPro
 
             <div className="bg-card rounded-lg border shadow-sm p-6">
                 <h3 className="font-mono text-sm font-bold uppercase tracking-wider mb-6">Deployment Information</h3>
-                <div className="grid md:grid-cols-2 gap-8">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
                     <div className="space-y-6">
                         {deployment.created_at && (
                             <div>
@@ -327,178 +342,79 @@ export default function DeploymentOverview({ deployment }: DeploymentOverviewPro
                                 </div>
                             </div>
                         </>
-                    ) : isEmbedding ? (
-                        <>
-                            <div className="flex items-center justify-between mb-4">
-                                <div>
-                                    <div className="text-xs text-muted-foreground font-mono mb-1 uppercase tracking-wider">Raw Embedding Endpoint</div>
-                                    <p className="text-sm text-muted-foreground">The direct URL to the embedding service (hidden by default).</p>
-                                </div>
-                            </div>
-                            <div className="bg-muted p-4 rounded-lg border font-mono text-sm flex justify-between items-center group relative overflow-hidden mb-6">
-                                <div className="flex flex-col gap-1 w-full">
-                                    {deployment.endpoint_url ? (
-                                        <div className="flex items-center gap-2">
-                                            <span className="text-primary break-all">{showRawEndpoint ? deployment.endpoint_url : "•".repeat(deployment.endpoint_url.length)}</span>
-                                        </div>
-                                    ) : (
-                                        <div className="flex items-center gap-2 text-muted-foreground">
-                                            <Loader2 className="w-3 h-3 animate-spin" />
-                                            <span className="text-xs italic">No direct endpoint available</span>
-                                        </div>
-                                    )}
-                                </div>
-                                <div className="flex items-center gap-2">
-                                    <button
-                                        onClick={() => setShowRawEndpoint(!showRawEndpoint)}
-                                        className="p-2 hover:bg-accent rounded-md transition-colors text-muted-foreground hover:text-foreground dark:hover:text-cream shrink-0"
-                                        title={showRawEndpoint ? "Hide Endpoint" : "Show Endpoint"}
-                                        disabled={!deployment.endpoint_url}
-                                    >
-                                        {showRawEndpoint ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                                    </button>
-                                    <button
-                                        onClick={() => {
-                                            if (deployment.endpoint_url) {
-                                                navigator.clipboard.writeText(deployment.endpoint_url)
-                                                toast.success("Raw endpoint copied to clipboard")
-                                            }
-                                        }}
-                                        className="p-2 hover:bg-accent rounded-md transition-colors text-muted-foreground hover:text-foreground dark:hover:text-cream shrink-0"
-                                        title="Copy Endpoint"
-                                        disabled={!deployment.endpoint_url}
-                                    >
-                                        <Copy className="w-4 h-4" />
-                                    </button>
-                                </div>
-                            </div>
-
-                            <div className="flex items-center justify-between mb-4">
-                                <div>
-                                    <div className="text-xs text-muted-foreground font-mono mb-1 uppercase tracking-wider">Public Embedding API</div>
-                                    <p className="text-sm text-muted-foreground">Use an API key to request embeddings through the inference gateway.</p>
-                                </div>
-                                {ready && deployment.endpoint_url && (
-                                    <span className="px-2 py-1 rounded bg-green-100 text-green-700 text-xs font-mono border border-green-200">Active</span>
-                                )}
-                            </div>
-                            <div className="bg-muted p-4 rounded-lg border font-mono text-sm flex justify-between items-center group relative overflow-hidden">
-                                <div className="flex flex-col gap-1 w-full">
-                                    <span className="text-primary break-all">{publicEmbeddingEndpoint}</span>
-                                </div>
-                                <button
-                                    onClick={() => {
-                                        navigator.clipboard.writeText(publicEmbeddingEndpoint)
-                                        toast.success("Endpoint copied to clipboard")
-                                    }}
-                                    className="ml-4 p-2 hover:bg-accent rounded-md transition-colors text-muted-foreground hover:text-foreground dark:hover:text-cream shrink-0"
-                                    title="Copy Endpoint"
-                                >
-                                    <Copy className="w-4 h-4" />
-                                </button>
-                            </div>
-
-                            <div className="mt-6 grid md:grid-cols-2 gap-6">
-                                <div>
-                                    <div className="text-xs text-muted-foreground font-mono mb-1 uppercase">Embedding Engine</div>
-                                    <div className="flex items-center gap-2 p-3 bg-muted rounded border">
-                                        <Cpu className="w-4 h-4 text-purple-500" />
-                                        <span className="font-mono text-sm">{deployment.engine || "—"}</span>
-                                    </div>
-                                </div>
-                                <div>
-                                    <div className="text-xs text-muted-foreground font-mono mb-1 uppercase">Model Type</div>
-                                    <div className="flex items-center gap-2 p-3 bg-muted rounded border">
-                                        <Database className="w-4 h-4 text-purple-500" />
-                                        <span className="font-mono text-sm">Embedding{deployment.gpu_per_replica == null ? "" : deployment.gpu_per_replica > 0 ? " (GPU)" : " (CPU)"}</span>
-                                    </div>
-                                </div>
-                            </div>
-                        </>
                     ) : (
                         <>
-                            <div className="flex items-center justify-between mb-4">
-                                <div>
-                                    <div className="text-xs text-muted-foreground font-mono mb-1 uppercase tracking-wider">Raw Inference Endpoint</div>
-                                    <p className="text-sm text-muted-foreground">The direct URL to the inference service (hidden by default).</p>
-                                </div>
-                            </div>
-                            <div className="bg-muted p-4 rounded-lg border font-mono text-sm flex justify-between items-center group relative overflow-hidden mb-6">
-                                <div className="flex flex-col gap-1 w-full">
-                                    {deployment.endpoint_url ? (
-                                        <div className="flex items-center gap-2">
-                                            <span className="text-primary break-all">{showRawEndpoint ? deployment.endpoint_url : "•".repeat(deployment.endpoint_url.length)}</span>
-                                        </div>
-                                    ) : (
-                                        <div className="flex items-center gap-2 text-muted-foreground">
-                                            <Loader2 className="w-3 h-3 animate-spin" />
-                                            <span className="text-xs italic">No direct endpoint available</span>
-                                        </div>
+                            <h3 className="text-base font-semibold">Application API</h3>
+                            <p className="mt-1 mb-3 text-sm text-muted-foreground">
+                                {isAudio ? "Choose the audio route your model supports. " : ""}
+                                Use a workspace API key{deployment.model_name && (
+                                    <> and set <code>model</code> to <code className="break-all text-foreground">{deployment.model_name}</code></>
+                                )}. InferiaLLM checks access and records usage.
+                            </p>
+                            {routes.map(route => (
+                                <EndpointAddress key={route} label={`${route} endpoint`}
+                                    url={`${inferenceBaseUrl}/v1/${route}`} />
+                            ))}
+                            {deployment.endpoint_url && (
+                                <div className="mt-6 border-t pt-4">
+                                    <button type="button" aria-expanded={showRawEndpoint}
+                                        className="text-sm font-medium underline underline-offset-4"
+                                        onClick={() => setShowRawEndpoint(!showRawEndpoint)}>
+                                        {showRawEndpoint ? "Hide" : "Show"} private server address
+                                    </button>
+                                    {showRawEndpoint && (
+                                        <>
+                                            <p className="my-2 text-sm text-muted-foreground">
+                                                InferiaLLM forwards requests here. Direct calls bypass its access checks and usage tracking.
+                                                Keep this address private.
+                                            </p>
+                                            <EndpointAddress label="private server address" url={deployment.endpoint_url} />
+                                        </>
                                     )}
                                 </div>
-                                <div className="flex items-center gap-2">
-                                    <button
-                                        onClick={() => setShowRawEndpoint(!showRawEndpoint)}
-                                        className="p-2 hover:bg-accent rounded-md transition-colors text-muted-foreground hover:text-foreground dark:hover:text-cream shrink-0"
-                                        title={showRawEndpoint ? "Hide Endpoint" : "Show Endpoint"}
-                                        disabled={!deployment.endpoint_url}
-                                    >
-                                        {showRawEndpoint ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                                    </button>
-                                    <button
-                                        onClick={() => {
-                                            if (deployment.endpoint_url) {
-                                                navigator.clipboard.writeText(deployment.endpoint_url)
-                                                toast.success("Raw endpoint copied to clipboard")
-                                            }
-                                        }}
-                                        className="p-2 hover:bg-accent rounded-md transition-colors text-muted-foreground hover:text-foreground dark:hover:text-cream shrink-0"
-                                        title="Copy Endpoint"
-                                        disabled={!deployment.endpoint_url}
-                                    >
-                                        <Copy className="w-4 h-4" />
-                                    </button>
-                                </div>
-                            </div>
-
-                            <div className="flex items-center justify-between mb-4">
-                                <div>
-                                    <div className="text-xs text-muted-foreground font-mono mb-1 uppercase tracking-wider">{isAudio ? "Audio endpoints" : "Inference endpoint"}</div>
-                                    <p className="text-sm text-muted-foreground">
-                                        {isAudio ? "Choose the route supported by this model. Use an API key for either route."
-                                            : "Use an API key to call this deployment through the inference gateway."}
-                                    </p>
-                                </div>
-                                {ready && deployment.endpoint_url && (
-                                    <span className="px-2 py-1 rounded bg-green-100 text-green-700 text-xs font-mono border border-green-200">Active</span>
-                                )}
-                            </div>
-                            {routes.map(route => {
-                                const endpoint = `${inferenceBaseUrl}/v1/${route}`
-                                return (
-                                    <div key={route} className="mt-2 flex items-center justify-between gap-4 border bg-muted p-4 font-mono text-sm">
-                                        <span className="break-all">{endpoint}</span>
-                                        <button
-                                            aria-label={`Copy ${route} endpoint`}
-                                            onClick={async () => {
-                                                try {
-                                                    await navigator.clipboard.writeText(endpoint)
-                                                    toast.success("Endpoint copied to clipboard")
-                                                } catch {
-                                                    toast.error("Could not copy the endpoint")
-                                                }
-                                            }}
-                                            className="shrink-0 p-2 text-muted-foreground hover:bg-accent"
-                                        >
-                                            <Copy className="w-4 h-4" />
-                                        </button>
+                            )}
+                            {isEmbedding && !isExternal && (
+                                <div className="mt-6 grid md:grid-cols-2 gap-6">
+                                    <div>
+                                        <div className="text-xs text-muted-foreground font-mono mb-1 uppercase">Embedding Engine</div>
+                                        <div className="flex items-center gap-2 p-3 bg-muted rounded border">
+                                            <Cpu className="w-4 h-4 text-purple-500" />
+                                            <span className="font-mono text-sm">{deployment.engine || "—"}</span>
+                                        </div>
                                     </div>
-                                )
-                            })}
+                                    <div>
+                                        <div className="text-xs text-muted-foreground font-mono mb-1 uppercase">Model Type</div>
+                                        <div className="flex items-center gap-2 p-3 bg-muted rounded border">
+                                            <Database className="w-4 h-4 text-purple-500" />
+                                            <span className="font-mono text-sm">Embedding{deployment.gpu_per_replica == null ? "" : deployment.gpu_per_replica > 0 ? " (GPU)" : " (CPU)"}</span>
+                                        </div>
+                                    </div>
+                                </div>
+                            )}
                         </>
                     )}
                 </div>
             </div>
+        </div>
+    )
+}
+
+function EndpointAddress({ url, label }: { url: string; label: string }) {
+    return (
+        <div className="mt-2 flex items-center justify-between gap-3 border bg-muted px-4 py-2">
+            <code className="break-all text-sm">{url}</code>
+            <button type="button" aria-label={`Copy ${label}`}
+                className="shrink-0 p-2 text-muted-foreground hover:bg-accent"
+                onClick={async () => {
+                    try {
+                        await navigator.clipboard.writeText(url)
+                        toast.success("Address copied")
+                    } catch {
+                        toast.error("Could not copy the address")
+                    }
+                }}>
+                <Copy aria-hidden className="h-4 w-4" />
+            </button>
         </div>
     )
 }

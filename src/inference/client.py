@@ -373,7 +373,9 @@ class ApiGatewayClient:
     ) -> Dict[str, Any]:
         """
         Resolve deployment context and config from API Gateway.
-        Cached for the configured context TTL, separately for sandbox tokens.
+        Cache pool deployments for the configured TTL, separately for sandbox tokens.
+        Direct endpoints share only the in-flight lookup so disabling access takes
+        effect on the next request.
         """
         cache_key = (api_key, model, model_type, sandbox)
         if cache_key in self.context_cache:
@@ -406,8 +408,14 @@ class ApiGatewayClient:
             response.raise_for_status()
             data = response.json()
 
-            # Cache success checks
-            if data.get("valid") and (data.get("deployment") or {}).get("worker_replicas") != []:
+            deployment = data.get("deployment") or {}
+            pool_id = deployment.get("pool_id")
+            if (
+                data.get("valid")
+                and isinstance(pool_id, str)
+                and pool_id.strip()
+                and deployment.get("worker_replicas") != []
+            ):
                 self.context_cache[cache_key] = data
 
             return data

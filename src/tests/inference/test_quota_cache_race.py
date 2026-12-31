@@ -5,9 +5,10 @@ redundant task creation (which could produce spurious 429 errors).
 """
 
 import asyncio
-
-import pytest
 from unittest.mock import patch
+
+import httpx
+import pytest
 
 
 @pytest.fixture
@@ -31,6 +32,44 @@ def gateway_client(mock_settings):
     from inference.client import ApiGatewayClient
 
     return ApiGatewayClient()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sandbox", [False, True], ids=["api-key", "sandbox"])
+@pytest.mark.parametrize("deployment", [
+    {},
+    {"pool_id": None, "worker_replicas": None},
+    {"pool_id": ""},
+    {"pool_id": " "},
+    {"pool_id": "pool", "worker_replicas": []},
+], ids=["missing", "direct", "empty", "blank", "no-ready-workers"])
+async def test_context_rechecks_access_after_shared_lookup(gateway_client, sandbox, deployment):
+    allowed = {"valid": True, "deployment": deployment}
+    denied = {"valid": False, "error": "Deployment unavailable"}
+    request = httpx.Request("POST", "http://gateway/internal/context/resolve")
+    responses = [httpx.Response(200, json=body, request=request) for body in (allowed, denied)]
+
+    with patch.object(gateway_client._client, "post", side_effect=responses) as post:
+        first = await asyncio.gather(*(
+            gateway_client.resolve_context("key", "model", sandbox=sandbox) for _ in range(3)
+        ))
+        assert first == [allowed] * 3
+        assert post.await_count == 1
+        assert await gateway_client.resolve_context("key", "model", sandbox=sandbox) == denied
+        assert post.await_count == 2
+        assert post.await_args.kwargs["json"]["sandbox"] is sandbox
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replicas", [None, [{"node_id": "worker"}]])
+async def test_pool_context_stays_warm_per_auth_mode(gateway_client, replicas):
+    body = {"valid": True, "deployment": {"pool_id": "pool", "worker_replicas": replicas}}
+    request = httpx.Request("POST", "http://gateway/internal/context/resolve")
+    response = httpx.Response(200, json=body, request=request)
+    with patch.object(gateway_client._client, "post", return_value=response) as post:
+        for sandbox in (False, True, False, True):
+            assert await gateway_client.resolve_context("key", "model", sandbox=sandbox) == body
+        assert [call.kwargs["json"]["sandbox"] for call in post.await_args_list] == [False, True]
 
 
 @pytest.mark.asyncio

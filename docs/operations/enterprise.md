@@ -31,11 +31,22 @@ Choose the connection closest to the equipment. Only install the integrations th
 
 | Available capacity | Connection | Verification |
 | --- | --- | --- |
-| GPU servers on premises or rented from any cloud | Configure a [worker site](../../src/orchestration/ADAPTERS.md#use-your-own-hosts). Open **Compute pools → New pool**. Enroll a worker per dedicated host. | Compare the reported devices and memory to the physical inventory. Revoke a test enrollment. |
-| An existing model service or private router | Install the [managed endpoint plugin](../../src/orchestration/ADAPTERS.md#attach-a-model-service). Set its organization, model and approved address. | Confirm the model is listed, then check that a different organization cannot attach it. |
+| Dedicated Linux servers with Docker and GPU access | Open **Compute pools → New pool** and choose **Self-hosted**. Open **Workers → Add worker** and follow the [host setup](../../apps/worker/README.md#connect-a-gpu-host) on each server. | Wait for a connected worker. Compare the reported devices and memory to the physical inventory. |
+| A running model server, including one in a rented container | Choose **Deployments → New deployment → Connect endpoint**. Supply the model ID and a private address the gateway can reach. | Open **Compute pools → External endpoints** and select the model. Send a test prompt in **Sandbox**. |
+| An approved model service that operators can select as a pool | Install the [managed endpoint plugin](../../src/orchestration/ADAPTERS.md#attach-a-model-service). Set its organization, model and approved address. | Confirm the model is listed, then check that a different organization cannot attach it. |
 | A separate Kubernetes serving cluster | Follow the [vLLM deployment guide](kubernetes.md). Assign a namespace, limits, storage and one scaling controller per workload. | Load the model, check placement, remove one replica and measure recovery. |
 
 The server decides which connections appear under **Integrations → Compute providers**. A provider name alone does not provision a cloud account. Use a [separate adapter package](../../src/orchestration/ADAPTERS.md) when a new site needs custom lifecycle operations.
+
+### Why can a model answer questions when there are no pools?
+
+SSH gives an operator access to a machine. Connecting its model endpoint lets InferiaLLM send requests. Neither step registers the machine for new deployments. **Enabled** means the route accepts requests. Test the model to confirm it responds. Disabling the route leaves the server running and rental charges may continue.
+
+Use the address under **Application API** with a workspace key. For chat this is `/inf/v1/chat/completions`. [Customer portal](distribution.md) keys use `/api/hosted/v1/chat/completions`. Both paths send requests to the configured model server. Keep that server on a private network. Anyone with direct access to it can bypass InferiaLLM's limits and accounting. A loopback address such as `127.0.0.1` is local to the process making the connection.
+
+For an external endpoint, the gateway rechecks the route and key when admitting new requests. Concurrent requests can share an ongoing check. Disabling a route leaves already admitted requests in progress. Upgrade every gateway process before relying on this behavior. [Worker pools](gateway-routing.md) have separate routing and cache settings.
+
+To let InferiaLLM place models on a host, use a dedicated machine where you control Docker. The worker must reach the control plane and the gateway must reach the worker. A pool shows **Awaiting worker** until registration. Before enrolling a server that already runs a model, move its traffic and free the GPU to prevent competing allocations.
 
 ## 4. Approve, deploy and verify a model
 

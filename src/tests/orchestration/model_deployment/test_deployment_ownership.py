@@ -104,8 +104,8 @@ def listing(monkeypatch):
 
     from orchestration.repositories.model_deployment_repo import ModelDeploymentRepository
 
-    async def list_page(self, org_id, *, limit, offset, pool_id=None):
-        asked.append(org_id)
+    async def list_page(self, org_id, *, limit, offset, pool_id=None, external_only=False):
+        asked.append((org_id, limit, offset, pool_id, external_only))
         return {"deployments": [], "total": 0}
 
     monkeypatch.setattr(ModelDeploymentRepository, "list_page", list_page)
@@ -121,14 +121,31 @@ def test_the_list_is_scoped_to_the_callers_org_not_the_query(listing):
     r = _call(app, "GET", "/deployment/deployments?org_id=org-b", None, OWNER)
 
     assert r.status_code == 200, r.text
-    assert asked == [OWNER]
+    assert asked == [(OWNER, 100, 0, None, False)]
+
+
+def test_external_page_is_scoped_to_the_callers_org(listing):
+    app, asked = listing
+    path = "/deployment/deployments?org_id=org-b&external_only=true&limit=5&offset=10"
+    r = _call(app, "GET", path, None, OWNER)
+
+    assert r.status_code == 200, r.text
+    assert asked == [(OWNER, 5, 10, None, True)]
+
+
+def test_external_and_pool_filters_are_mutually_exclusive(listing):
+    app, asked = listing
+    path = f"/deployment/deployments?external_only=true&pool_id={uuid4()}"
+    assert _call(app, "GET", path, None, OWNER).status_code == 422
+    assert not asked
 
 
 @pytest.mark.parametrize("org", ["", "None", None], ids=["empty", "None", "no-header"])
-def test_a_caller_with_no_org_lists_nothing(listing, org):
+@pytest.mark.parametrize("query", ["", "?external_only=true&org_id=org-b"])
+def test_a_caller_with_no_org_lists_nothing(listing, org, query):
     app, asked = listing
 
-    r = _call(app, "GET", "/deployment/deployments", None, org)
+    r = _call(app, "GET", f"/deployment/deployments{query}", None, org)
 
     assert r.json() == {"deployments": [], "total": 0}
     assert asked == [], "an org-less caller must not reach the unfiltered listing"

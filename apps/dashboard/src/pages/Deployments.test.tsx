@@ -48,6 +48,20 @@ afterEach(() => {
 });
 
 describe("Deployments actions", () => {
+  it("distinguishes access to an external endpoint from running the server", async () => {
+    api.get.mockResolvedValueOnce({ data: { deployments: [{
+      deployment_id: "dep-1", model_name: "qwen", state: "RUNNING", is_external: true, engine: "openai",
+    }] } });
+    renderWithState("RUNNING");
+    expect(await screen.findByText("External endpoint")).toBeInTheDocument();
+    expect(screen.getByText("Enabled")).toBeInTheDocument();
+    expect(screen.queryByText("openai")).toBeNull();
+    vi.mocked(window.confirm).mockReturnValue(false);
+    await userEvent.click(screen.getByRole("button", { name: "Disable" }));
+    expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining("server will keep running"));
+    expect(api.post).not.toHaveBeenCalled();
+  });
+
   it("offers Stop for a deployment waiting on its node, and stops it", async () => {
     renderWithState("PENDING_NODE");
     const [stop] = await screen.findAllByRole("button", { name: "Stop" });
@@ -109,7 +123,7 @@ describe("Deployments actions", () => {
     await userEvent.click(await screen.findByRole("button", { name: /Load more deployments/ }));
     expect(await screen.findByRole("link", { name: "qwen" })).toBeInTheDocument();
     expect(api.get).toHaveBeenLastCalledWith("/deployment/deployments", {
-      params: { org_id: "org-1", limit: 500, offset: 1 },
+      params: { org_id: "org-1", limit: 500, offset: 1 }, signal: expect.any(AbortSignal),
     });
   });
 

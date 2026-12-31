@@ -8,21 +8,9 @@ import { toast } from "sonner";
 import { useAuth } from "@/context/AuthContext";
 import { computeApi } from "@/lib/api";
 import { cn } from "@/lib/utils";
-
-interface Deployment {
-  deployment_id: string;
-  model_name?: string;
-  inference_model?: string;
-  engine?: string;
-  created_at?: string | null;
-  state?: string;
-  error_message?: string | null;
-}
-
-interface DeploymentResponse {
-  deployments: Deployment[];
-  total?: number;
-}
+import {
+  deploymentName, deploymentStatus, isExternal, listDeploymentPage, type Deployment,
+} from "@/services/deploymentList";
 
 const pageSizes = [20, 50, 100];
 const createdDate = new Intl.DateTimeFormat("en-US", {
@@ -39,14 +27,6 @@ function statusDot(state: string) {
   if (state === "STOPPED" || state === "TERMINATED") return "bg-muted-foreground";
   if (state === "FAILED" || state === "ERROR") return "bg-red-500";
   return "bg-amber-500";
-}
-
-function statusText(state: string) {
-  return state.charAt(0) + state.slice(1).toLowerCase().replaceAll("_", " ");
-}
-
-function nameOf(deployment: Deployment) {
-  return deployment.model_name || `Deployment ${deployment.deployment_id.slice(0, 8)}`;
 }
 
 type Action = "start" | "stop" | "delete";
@@ -84,15 +64,8 @@ export default function Deployments() {
     enabled: !!orgId,
     refetchOnMount: "always",
     initialPageParam: 0,
-    queryFn: async ({ pageParam }) => {
-      const { data } = await computeApi.get<DeploymentResponse>("/deployment/deployments", {
-        params: { org_id: orgId, limit: 500, offset: pageParam },
-      });
-      if (!Array.isArray(data?.deployments) || data.deployments.some(d => !d?.deployment_id)) {
-        throw new Error("Invalid deployment list");
-      }
-      return data;
-    },
+    queryFn: ({ pageParam, signal }) =>
+      listDeploymentPage({ org_id: orgId || "", limit: 500, offset: pageParam }, signal),
     getNextPageParam: (last, _pages, offset) => {
       const next = offset + last.deployments.length;
       return last.deployments.length && next < (last.total ?? 0) ? next : undefined;
@@ -100,7 +73,7 @@ export default function Deployments() {
   });
 
   const action = useMutation({
-    mutationFn: async ({ operation, id }: { operation: Action; id: string }) => {
+    mutationFn: async ({ operation, id }: { operation: Action; id: string; external?: boolean }) => {
       if (operation === "delete") {
         await computeApi.delete(`/deployment/delete/${id}`);
       } else {
@@ -108,8 +81,10 @@ export default function Deployments() {
         await computeApi.post(path, { deployment_id: id });
       }
     },
-    onSuccess: (_, { operation }) => {
-      toast.success(success[operation]);
+    onSuccess: (_, { operation, external }) => {
+      toast.success(external && operation !== "delete"
+        ? operation === "start" ? "Endpoint enabled" : "Endpoint disabled"
+        : success[operation]);
       return Promise.all([
         queryClient.invalidateQueries({ queryKey: ["deployments", orgId] }),
         queryClient.invalidateQueries({ queryKey: ["overview", "deployments", orgId] }),
@@ -131,7 +106,7 @@ export default function Deployments() {
 
   const query = search.trim().toLowerCase();
   const matches = query ? deployments.filter(d =>
-    [nameOf(d), d.inference_model, d.deployment_id, d.engine, d.state, statusText(d.state || "PENDING")]
+    [deploymentName(d), d.inference_model, d.deployment_id, d.engine, d.state, deploymentStatus(d), isExternal(d) ? "External endpoint" : ""]
       .some(field => field?.toLowerCase().includes(query))
   ) : deployments;
   const totalPages = Math.max(1, Math.ceil(matches.length / pageSize));
@@ -206,7 +181,7 @@ export default function Deployments() {
             <tr className="[&>th]:py-3 [&>th]:pr-3 [&>th]:font-medium">
               <th scope="col" className="w-[25%]">Deployment</th>
               <th scope="col" className="w-[21%]">Model</th>
-              <th scope="col" className="w-[12%]">Engine</th>
+              <th scope="col" className="w-[12%]">Serving method</th>
               <th scope="col" className="w-[15%]">Status</th>
               <th scope="col">Created</th>
               {(canUpdate || canDelete) && <th scope="col" className="w-32 text-right">Actions</th>}
@@ -215,7 +190,8 @@ export default function Deployments() {
           <tbody className="block divide-y lg:table-row-group">
             {matches.slice(start, start + pageSize).map(d => {
               const id = d.deployment_id;
-              const name = nameOf(d);
+              const name = deploymentName(d);
+              const external = isExternal(d);
               const status = (d.state || "PENDING").toUpperCase();
               const stopped = ["STOPPED", "TERMINATED", "FAILED"].includes(status);
               const active = ["READY", "RUNNING", "PENDING", "PENDING_NODE", "DEPLOYING", "RETRYING"].includes(status);
@@ -228,11 +204,11 @@ export default function Deployments() {
                   <td className="col-span-2 text-muted-foreground">
                     <span className="lg:hidden">Model </span>{d.inference_model || "—"}
                   </td>
-                  <td className="text-muted-foreground"><span className="lg:hidden">Engine </span>{d.engine || "—"}</td>
+                  <td className="text-muted-foreground"><span className="lg:hidden">Serving method </span>{external ? "External endpoint" : d.engine || "—"}</td>
                   <td className="col-start-2 row-start-1">
                     <span className="inline-flex items-center gap-2">
                       <span aria-hidden className={cn("h-1.5 w-1.5 shrink-0 rounded-full", statusDot(status))} />
-                      {statusText(status)}
+                      {deploymentStatus(d)}
                     </span>
                     {status === "FAILED" && d.error_message && (
                       <p className="mt-1 line-clamp-2 text-xs text-red-700 dark:text-red-400" title={d.error_message}>{d.error_message}</p>
@@ -243,10 +219,10 @@ export default function Deployments() {
                     <td className="col-span-2 empty:hidden">
                       <div className="flex flex-wrap items-center gap-1 lg:justify-end [&>button]:rounded-md [&>button]:px-2 [&>button]:py-2 [&>button]:text-xs [&>button]:font-medium [&>button]:hover:bg-muted [&>button]:disabled:opacity-50">
                         {canUpdate && stopped && (
-                          <button type="button" disabled={action.isPending} onClick={() => action.mutate({ operation: "start", id })}>Start</button>
+                          <button type="button" disabled={action.isPending} onClick={() => action.mutate({ operation: "start", id, external })}>{external ? "Enable" : "Start"}</button>
                         )}
                         {canUpdate && active && (
-                          <button type="button" disabled={action.isPending} onClick={() => confirm(`Stop “${name}”?`) && action.mutate({ operation: "stop", id })}>Stop</button>
+                          <button type="button" disabled={action.isPending} onClick={() => confirm(external ? `Disable access to “${name}”? The external server will keep running.` : `Stop “${name}”?`) && action.mutate({ operation: "stop", id, external })}>{external ? "Disable" : "Stop"}</button>
                         )}
                         {canDelete && stopped && (
                           <button type="button" className="text-red-700 dark:text-red-400" disabled={action.isPending} onClick={() => confirm(`Permanently delete “${name}”?`) && action.mutate({ operation: "delete", id })}>Delete</button>

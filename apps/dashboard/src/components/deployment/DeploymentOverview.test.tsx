@@ -6,6 +6,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 
@@ -38,6 +39,30 @@ const baseDeployment = {
 // the entire module with different values per describe block.
 
 describe("DeploymentOverview — endpoint display with default INFERENCE_URL", () => {
+  it.each(["inference", "embedding"])("separates the %s API and private server address", async model_type => {
+    const { default: DeploymentOverview } = await import("./DeploymentOverview");
+    const upstream = "https://private.example/v1";
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <DeploymentOverview deployment={{
+          ...baseDeployment, model_type, workload_type: "external", endpoint_url: upstream,
+        }} />
+      </QueryClientProvider>,
+      { wrapper: MemoryRouter },
+    );
+    expect(screen.getByRole("heading", { name: "Application API" })).toBeInTheDocument();
+    expect(screen.getByText(/Use a workspace API key/)).toHaveTextContent("llama3");
+    expect(screen.queryByText(upstream)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Copy private server address" })).toBeNull();
+    const toggle = screen.getByRole("button", { name: "Show private server address" });
+    await userEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText(/Direct calls bypass/)).toBeInTheDocument();
+    expect(screen.getByText(upstream)).toBeInTheDocument();
+    await userEvent.click(toggle);
+    expect(screen.queryByText(upstream)).toBeNull();
+  });
+
   it("links speech models to Multi-model and shows the audio gateway routes", async () => {
     const { default: DeploymentOverview } = await import("./DeploymentOverview");
     render(
