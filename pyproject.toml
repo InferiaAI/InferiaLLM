@@ -40,7 +40,7 @@ dependencies = [
   "PyJWT[crypto]>=2.12",
   "bcrypt",
   "pyotp",
-  "qrcode[png]>=8.2",
+  "qrcode[png]>=8.3.1",
 
   # Databases / Cache
   "asyncpg==0.32.0",
