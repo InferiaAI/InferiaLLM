@@ -997,7 +997,7 @@ requires-dist = [
     { name = "pulumi", marker = "extra == 'gcp'", specifier = ">=3.140.0,<4" },
     { name = "pulumi-aws", marker = "extra == 'aws'", specifier = ">=7.58.0,<8" },
     { name = "pulumi-azure-native", marker = "extra == 'azure'", specifier = ">=2.50.0,<3" },
-    { name = "pulumi-gcp", marker = "extra == 'gcp'", specifier = ">=8.0.0,<9" },
+    { name = "pulumi-gcp", marker = "extra == 'gcp'", specifier = ">=10.6.0,<11" },
     { name = "pydantic", specifier = ">=2.0" },
     { name = "pydantic-settings", specifier = ">=2.0" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.12" },
@@ -1485,16 +1485,16 @@ wheels = [
 
 [[package]]
 name = "pulumi-gcp"
-version = "8.41.1"
+version = "10.6.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "parver" },
+    { name = "packaging" },
     { name = "pulumi" },
     { name = "semver" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b2/e9/95559175372dbdc73fec5a473b612281df55198422e81acef11d836d09e7/pulumi_gcp-8.41.1.tar.gz", hash = "sha256:ff310d79dd929cdc3667eb37d18829438119d93bcd5cb2acae1ca60bd2ac33c2", size = 8343000, upload-time = "2025-08-25T21:45:11.845Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/f5/04/1a20e5848616250c4055b1fa5caaa36a5b73b174a9d4d7b197b851d30b93/pulumi_gcp-10.6.0.tar.gz", hash = "sha256:ce23d3a051922a57c8c8ed5626ce5c4d345872b65bc3874e2f4396caf22684a4", size = 12369165, upload-time = "2026-12-02T11:33:31.964Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/5b/0b/5841ca0cc22108d59a83a249abb83aa10534173ab44c9283ccefdb25fc05/pulumi_gcp-8.41.1-py3-none-any.whl", hash = "sha256:bac9fd9beb41b4cd8264c69722b5c817c037be5a2a11dec498456227a24b757c", size = 10415884, upload-time = "2025-08-25T21:45:08.566Z" },
+    { url = "https://files.pythonhosted.org/packages/2a/d2/c276fc3b887d029d97d701086a5be8a173b0a289c0369514178a7e25bfb9/pulumi_gcp-10.6.0-py3-none-any.whl", hash = "sha256:b00bef50eee5ea2544793fe03cbbadb353e9d2d916be094d0edc36162708be89", size = 14890550, upload-time = "2026-12-02T11:33:29.483Z" },
 ]
 
 [[package]]

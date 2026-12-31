@@ -79,7 +79,7 @@ Documentation = "https://github.com/InferiaAI/InferiaLLM/tree/main/docs"
 [project.optional-dependencies]
 k8s = ["kubernetes>=33.1.0,<40"]
 aws = ["pulumi>=3.140.0,<4", "pulumi-aws>=7.58.0,<8", "boto3>=1.42.10,<2"]
-gcp = ["pulumi>=3.140.0,<4", "pulumi-gcp>=8.0.0,<9"]
+gcp = ["pulumi>=3.140.0,<4", "pulumi-gcp>=10.6.0,<11"]
 azure = ["pulumi>=3.140.0,<4", "pulumi-azure-native>=2.50.0,<3"]
 all-providers = ["inferiallm[aws,azure,gcp,k8s]"]
 dev = [
