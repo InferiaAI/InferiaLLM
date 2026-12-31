@@ -1,6 +1,5 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import "tailwindcss" source(none);
+@config "../tailwind.config.js";
 
 @layer base {
   :root {
@@ -50,6 +49,7 @@
   }
 
   * { @apply border-border; }
+  button:enabled, [role="button"]:not([aria-disabled="true"]) { cursor: pointer; }
   button, input, textarea, select { border-radius: var(--radius); accent-color: hsl(var(--primary)); }
   body {
     @apply bg-background text-foreground font-sans antialiased;

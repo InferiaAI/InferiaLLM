@@ -1,4 +1,5 @@
 import colors from "tailwindcss/colors";
+import animate from "tailwindcss-animate";
 
 // Keep installed extensions and older utility names on the same neutral scale.
 const scales = Object.fromEntries(
@@ -8,7 +9,7 @@ const scales = Object.fromEntries(
 
 /** @type {import('tailwindcss').Config} */
 export default {
-    darkMode: ["class"],
+    darkMode: "class",
     content: [
         "./pages/**/*.{ts,tsx}",
         "./components/**/*.{ts,tsx}",
@@ -78,5 +79,5 @@ export default {
             },
         },
     },
-    plugins: [require("tailwindcss-animate")],
+    plugins: [animate],
 }
