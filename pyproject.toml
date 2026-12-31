@@ -43,7 +43,7 @@ dependencies = [
   "qrcode[png]>=8.2",
 
   # Databases / Cache
-  "asyncpg==0.31.0",
+  "asyncpg==0.32.0",
   "redis>=5.0",
   "sqlalchemy>=2.0",
   "greenlet",
