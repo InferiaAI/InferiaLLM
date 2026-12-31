@@ -32,7 +32,7 @@ services:
       - inferia-net
 
   redis:
-    image: redis:7@sha256:19f8c410eb398a34e767a57c9fd37cb9fb6e8c7b34439db8e8b856d861c10669
+    image: redis:8@sha256:1a83f8503a70bf0197c8a1dbf96a12ade5954714e9170955cc6e9159431b7a71
     restart: unless-stopped
     stop_grace_period: 30s
     command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
