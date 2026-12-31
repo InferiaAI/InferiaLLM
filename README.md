@@ -1,6 +1,6 @@
 # InferiaLLM
 
-Run models on your GPUs and give applications one API to call. Your team chooses which models to offer, who can use them and how much each customer pays. New installations start private.
+InferiaLLM is a self-hosted platform that helps data centers, GPU cloud providers and enterprises serve large language models at scale. Connect your GPUs and deploy models behind one API. Keep access private, sell inference directly to customers or distribute it through third-party routers.
 
 [Try without a GPU](https://github.com/InferiaAI/InferiaLLM/blob/main/docs/operations/simulation.md#interactive-preview) · [Operator guides](https://github.com/InferiaAI/InferiaLLM/tree/main/docs) · [Architecture](https://github.com/InferiaAI/InferiaLLM/blob/main/docs/architecture.md) · [Releases](https://github.com/InferiaAI/InferiaLLM/releases)
 
@@ -67,9 +67,17 @@ Look for the answer followed by `[DONE]`. Open **Usage** to check the request.
 | A Kubernetes cluster | [Connect the cluster](https://github.com/InferiaAI/InferiaLLM/blob/main/docs/operations/kubernetes.md), set the minimum and maximum number of copies and choose how long requests can wait. |
 | A running model server | Use **Connect endpoint** with its HTTPS address, model ID and credentials. The server owner controls GPU allocation and scaling. |
 
-For customer access, [enable Distribution](https://github.com/InferiaAI/InferiaLLM/blob/main/docs/operations/distribution.md). Open registration or invite specific people, set prices and grant prepaid credit. Give each distributor a separate key to track its traffic and charges.
+## Plan for peak traffic
 
-**Beta** · The dashboard, gateway, worker and optional plugins ship from this repository. Keep them on the same release. Check the installed version with `docker compose exec app inferiallm --version`. Before serving customers, [verify your site](https://github.com/InferiaAI/InferiaLLM/blob/main/docs/operations/acceptance.md) and [measure capacity](https://github.com/InferiaAI/InferiaLLM/blob/main/docs/operations/load-testing.md) on your hardware.
+1. [Test one copy of the model](https://github.com/InferiaAI/InferiaLLM/blob/main/docs/operations/tuning.md) with typical prompts and response lengths. Measure how many requests per second it can handle within your response time target.
+2. Enter that rate, your GPU layout and the number of spare hosts in **Capacity planner**. Include the measured gateway limit to see which part of the system will reach capacity first.
+3. [Verify the installation](https://github.com/InferiaAI/InferiaLLM/blob/main/docs/operations/acceptance.md) at peak load. Repeat the test with a host offline before opening access.
+
+## Give customers access
+
+New installations start private. In [Distribution](https://github.com/InferiaAI/InferiaLLM/blob/main/docs/operations/distribution.md), open registration or invite specific people, set prices and grant prepaid credit. Give each distributor a separate key to track its traffic and charges.
+
+**Beta** · The dashboard, gateway, worker and optional plugins ship from this repository. Keep them on the same release. Check the installed version with `docker compose exec app inferiallm --version`.
 
 ## License
 
