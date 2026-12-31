@@ -38,6 +38,7 @@ updates:
   - package-ecosystem: docker
     directories:
       - /deploy
+      - /envoy
       - /apps/worker
     schedule:
       interval: weekly

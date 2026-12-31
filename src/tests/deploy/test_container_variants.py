@@ -239,5 +239,8 @@ def test_kind_rebuild_uses_the_same_network_and_private_credentials(tmp_path, re
 def test_envoy_discovery_uses_controller_port_and_stays_internal(render):
     proxy = render("COMPOSE_PROFILES=envoy\nHTTP_PORT=18080\n")["front-envoy"]
     assert not proxy.get("ports")
-    assert "@sha256:" in proxy["image"]
+    assert Path(proxy["build"]["context"]).resolve() == (REPO / "envoy").resolve()
+    sources = (REPO / "envoy/Dockerfile").read_text().splitlines()
+    bases = [line for line in sources if line.startswith("FROM ")]
+    assert len(bases) == 2 and all("@sha256:" in base for base in bases)
     assert "port_value: 18080" in proxy["command"][-1]

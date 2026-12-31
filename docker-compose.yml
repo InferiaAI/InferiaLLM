@@ -130,7 +130,7 @@ services:
 
   front-envoy:
     profiles: ["envoy"]
-    image: envoyproxy/envoy:distroless-v1.40.2@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded
+    build: ./envoy
     container_name: inferia-envoy
     restart: unless-stopped
     # The gateway supplies the worker cluster header. Keep this proxy internal.
@@ -151,8 +151,6 @@ services:
                 - endpoint:
                     address:
                       socket_address: { address: app, port_value: ${HTTP_PORT:-8080} }
-    volumes:
-      - ./envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro
     depends_on:
       - app
     networks:

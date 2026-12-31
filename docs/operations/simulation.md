@@ -109,8 +109,12 @@ Using the installed wheels, run `python -u -m scripts.smoke.lab --preview --phas
 | [Recipe controls](results/recipes.jsonl) | 6,200 | 6,200 | 49.79 ms | 98.18 ms |
 | [Distribution, missed send](results/distribution-missed-slot.jsonl) | 6,200 | 6,199 | 52.74 ms | 102.78 ms |
 | [Distribution, repeat](results/distribution.jsonl) | 6,200 | 6,200 | 50.56 ms | 98.05 ms |
+| [0.2.0b1, missed sends](results/beta-missed-slots.jsonl) | 6,200 | 6,195 | 61.63 ms | 108.93 ms |
+| [0.2.0b1, repeat](results/beta-repeat.jsonl) | 6,200 | 6,200 | 56.19 ms | 103.42 ms |
 
-The second run failed because the generator missed one scheduled send. All attempted streams completed. Logs, daily usage and Redis each recorded 6,199 requests and 154,975 tokens. The repeat used the same threshold and schedule. Each store recorded 6,200 requests and 155,000 tokens. These tests used an echo simulator and short prompts.
+The generator missed one scheduled send during the distribution test and five during the first beta test. All submitted streams completed. Logs, daily usage and Redis agreed on 6,199 requests and 154,975 tokens for the first miss and 6,195 requests and 154,875 tokens for the second. Both repeats used the original schedule and threshold. Each store recorded 6,200 requests and 155,000 tokens on each repeat.
+
+The beta tests used the wheels built from `ae635e60` and `--check-preview` to stop after the recovery checks. During the first run, the generator fell 23.64 ms behind a 10 ms request interval. Run the load generator on a separate host before making capacity commitments.
 
 ### Batched writer baseline
 

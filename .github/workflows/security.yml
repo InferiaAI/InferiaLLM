@@ -148,6 +148,24 @@ jobs:
               assert not child.is_alive()
           PY
 
+      - name: Verify a fresh install and restart with the scanned core image
+        if: matrix.name == 'core'
+        run: |
+          umask 077
+          ./setup.sh --yes --no-up --superadmin-email site@example.com \
+            --public-url http://localhost:8000 > "$RUNNER_TEMP/setup.log" 2>&1
+          export COMPOSE_PROJECT_NAME=inferia-check
+          docker tag inferia-local:checked inferia-check-app:latest
+          trap 'docker compose down --volumes --remove-orphans' EXIT
+          docker compose up --no-build --wait --wait-timeout 180
+          test "$(docker inspect -f '{{.Image}}' inferia-app)" = "$(docker image inspect -f '{{.Id}}' inferia-local:checked)"
+          curl -fsS http://127.0.0.1:8000/readyz
+          curl -fsS http://127.0.0.1:8000/ -o "$RUNNER_TEMP/dashboard.html"
+          grep -q 'id="root"' "$RUNNER_TEMP/dashboard.html"
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/inf/v1/models)" = 401
+          docker compose up -d --no-build --force-recreate --no-deps --wait --wait-timeout 120 app
+          curl -fsS http://127.0.0.1:8000/readyz
+
   compose:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -166,26 +184,29 @@ jobs:
         run: |
           export INFERIA_ENV_FILE="$RUNNER_TEMP/compose.env"
           echo POSTGRES_PASSWORD=render-only > "$INFERIA_ENV_FILE"
-          image=$(docker compose --env-file "$INFERIA_ENV_FILE" --profile '*' config --format json |
-            jq -er --arg service "$SERVICE" '.services[$service].image')
-          [[ "$image" =~ @sha256:[a-f0-9]{64}$ ]]
-          docker pull "$image"
+          if [[ "$SERVICE" == front-envoy ]]; then
+            image=inferia-proxy:checked
+            docker build --tag "$image" ./envoy
+          else
+            image=$(docker compose --env-file "$INFERIA_ENV_FILE" --profile '*' config --format json |
+              jq -er --arg service "$SERVICE" '.services[$service].image')
+            [[ "$image" =~ @sha256:[a-f0-9]{64}$ ]]
+            docker pull "$image"
+          fi
           echo "image=$image" >> "$GITHUB_OUTPUT"
       - name: Validate the Envoy listener and discovery settings
         if: matrix.service == 'front-envoy'
         run: |
           export INFERIA_ENV_FILE="$RUNNER_TEMP/compose.env"
           python - <<'PY'
-          import json, os, pathlib, subprocess
+          import json, os, subprocess
           rendered = subprocess.check_output([
               "docker", "compose", "--env-file", os.environ["INFERIA_ENV_FILE"],
               "--profile", "envoy", "config", "--format", "json",
           ])
           proxy = json.loads(rendered)["services"]["front-envoy"]
-          config = pathlib.Path("envoy/envoy.yaml").resolve()
           subprocess.run(["docker", "run", "--rm", "--network", "none",
-                          "-v", f"{config}:/etc/envoy/envoy.yaml:ro",
-                          proxy["image"], *proxy["command"], "--mode", "validate"], check=True)
+                          "inferia-proxy:checked", *proxy["command"], "--mode", "validate"], check=True)
           PY
       - uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
