@@ -126,14 +126,15 @@ jobs:
           assert not shutil.which("pulumi")
           assert not shutil.which("npm")
           if optional:
-              import multiprocessing, secrets, time, urllib.request
-              from cli import run_nosana_sidecar
+              import secrets, subprocess, sys, time, urllib.request
               os.environ["INTERNAL_API_KEY"] = secrets.token_urlsafe()
-              child = multiprocessing.Process(target=run_nosana_sidecar)
-              child.start()
+              # A spawned multiprocessing child cannot import the stdin script.
+              child = subprocess.Popen([
+                  sys.executable, "-c", "from cli import run_nosana_sidecar; run_nosana_sidecar()",
+              ])
               try:
                   for _ in range(60):
-                      assert child.is_alive(), child.exitcode
+                      assert child.poll() is None, child.returncode
                       try:
                           with urllib.request.urlopen("http://127.0.0.1:3000/health", timeout=1) as response:
                               assert response.status == 200
@@ -144,8 +145,7 @@ jobs:
                       raise SystemExit("Optional compute service failed to start")
               finally:
                   child.terminate()
-                  child.join(15)
-              assert not child.is_alive()
+                  child.wait(timeout=15)
           PY
 
       - name: Verify a fresh install and restart with the scanned core image

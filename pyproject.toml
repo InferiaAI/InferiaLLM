@@ -7,7 +7,7 @@ name = "inferiallm"
 version = "0.2.0b1"
 description = "Deploy and serve models on GPU hosts, Kubernetes and existing inference endpoints"
 readme = "README.md"
-requires-python = ">=3.11,<3.13"
+requires-python = ">=3.11,<3.16"
 license = "Apache-2.0"
 
 authors = [
