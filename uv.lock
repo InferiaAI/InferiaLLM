@@ -1014,7 +1014,7 @@ requires-dist = [
     { name = "redis", specifier = ">=5.0" },
     { name = "respx", marker = "extra == 'dev'", specifier = ">=0.21" },
     { name = "sqlalchemy", specifier = ">=2.0" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.40,<1" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.58.0,<1" },
 ]
 provides-extras = ["k8s", "aws", "gcp", "azure", "all-providers", "dev"]
 
