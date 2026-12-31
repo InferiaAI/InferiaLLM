@@ -114,6 +114,23 @@ Confirm the extension migrations and test authorization before opening public in
 
 To use Envoy for worker requests, set `COMPOSE_PROFILES=envoy` and `ENVOY_URL=http://front-envoy:10000`. Rebuild with `./setup.sh --build` to include the [proxy configuration](../../envoy/envoy.yaml) and pinned runtime. Compose sets the discovery address from `HTTP_PORT` and keeps the proxy listener inside the Compose network. Send clients to the gateway. Review [gateway routing](gateway-routing.md) before switching traffic. Remove `ENVOY_URL` when disabling Envoy.
 
+## Choose PostgreSQL before the first start
+
+Compose uses a pinned PostgreSQL 15 image by default. Existing installations should keep their original PostgreSQL major version. Both supported images use the same `pgdata` volume with `PGDATA=/var/lib/postgresql/data`.
+
+For PostgreSQL 19 on **a new site with no existing data**, add the pinned release to the generated environment file once, before starting the stack.
+
+```bash
+./setup.sh --no-up --yes --public-url https://inference.example.com
+cat deploy/postgres19.env >> .env
+docker compose config --images
+./setup.sh --build
+```
+
+Keep this setting when updating the site. Setup preserves it across `--force`. To apply a newer 19 image pin, replace the existing `INFERIA_POSTGRES_RELEASE` line with the updated line from `deploy/postgres19.env`.
+
+Changing the image cannot upgrade a database. To move from 15 to 19, stop writes, back up the database and keys, and [restore a logical dump into a separate cluster](https://www.postgresql.org/docs/current/upgrading.html) with the original application credentials and encryption keys. Verify data, application readiness and a model request before switching traffic. Retain the original volume and configuration for rollback. Never use `--reset-db` to upgrade.
+
 ## Upgrade checks
 
 Back up PostgreSQL, Redis, encryption keys and Pulumi state before upgrading. If the previous Redis container used an anonymous volume, drain pending work or migrate its data before switching to `redisdata`. The new named volume starts empty. `./setup.sh --reset-db` removes all stack volumes, including Redis and Pulumi state.

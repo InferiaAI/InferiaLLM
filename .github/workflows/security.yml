@@ -157,14 +157,27 @@ jobs:
           export COMPOSE_PROJECT_NAME=inferia-check
           docker tag inferia-local:checked inferia-check-app:latest
           trap 'docker compose down --volumes --remove-orphans' EXIT
-          docker compose up --no-build --wait --wait-timeout 180
-          test "$(docker inspect -f '{{.Image}}' inferia-app)" = "$(docker image inspect -f '{{.Id}}' inferia-local:checked)"
-          curl -fsS http://127.0.0.1:8000/readyz
-          curl -fsS http://127.0.0.1:8000/ -o "$RUNNER_TEMP/dashboard.html"
-          grep -q 'id="root"' "$RUNNER_TEMP/dashboard.html"
-          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/inf/v1/models)" = 401
-          docker compose up -d --no-build --force-recreate --no-deps --wait --wait-timeout 120 app
-          curl -fsS http://127.0.0.1:8000/readyz
+          cluster_id() {
+            docker compose exec -T postgres pg_controldata | awk -F ': *' '/^Database system identifier:/ {print $2}'
+          }
+          verify_stack() {
+            docker compose up --no-build --wait --wait-timeout 180
+            test "$(docker inspect -f '{{.Image}}' inferia-app)" = "$(docker image inspect -f '{{.Id}}' inferia-local:checked)"
+            curl -fsS http://127.0.0.1:8000/readyz
+            curl -fsS http://127.0.0.1:8000/ -o "$RUNNER_TEMP/dashboard.html"
+            grep -q 'id="root"' "$RUNNER_TEMP/dashboard.html"
+            test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/inf/v1/models)" = 401
+            test "$(docker compose exec -T postgres sh -c 'cat "$PGDATA/PG_VERSION"')" = "$1"
+            before=$(cluster_id)
+            test -n "$before"
+            docker compose up -d --no-build --force-recreate --wait --wait-timeout 180 postgres app
+            test "$(cluster_id)" = "$before"
+            curl -fsS http://127.0.0.1:8000/readyz
+          }
+          verify_stack 15
+          docker compose down --volumes --remove-orphans
+          cat deploy/postgres19.env >> .env
+          verify_stack 19
 
   compose:
     runs-on: ubuntu-latest
@@ -172,7 +185,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        service: [postgres, redis, front-envoy]
+        service: [postgres, postgres19, redis, front-envoy]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -184,6 +197,10 @@ jobs:
         run: |
           export INFERIA_ENV_FILE="$RUNNER_TEMP/compose.env"
           echo POSTGRES_PASSWORD=render-only > "$INFERIA_ENV_FILE"
+          if [[ "$SERVICE" == postgres19 ]]; then
+            cat deploy/postgres19.env >> "$INFERIA_ENV_FILE"
+            SERVICE=postgres
+          fi
           if [[ "$SERVICE" == front-envoy ]]; then
             image=inferia-proxy:checked
             docker build --tag "$image" ./envoy

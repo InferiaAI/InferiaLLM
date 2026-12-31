@@ -288,14 +288,15 @@ def build_env(
     return env
 
 
-# Secrets preserved verbatim across a --force regeneration: rotating the Fernet
-# key would orphan encrypted DB rows; rotating the Postgres password would lock
-# out the existing pgdata volume.
+# Settings preserved across a --force regeneration: rotating the Fernet
+# key would orphan encrypted DB rows. Changing the PostgreSQL major version
+# or password would break access to the existing pgdata volume.
 _PRESERVE_KEYS = (
     "INFERIA_DEPLOYMENT_RECIPES_FILE",
     "INFERIA_WORKER_JWT_SECRET",
     "SECRET_ENCRYPTION_KEY",
     "LOG_ENCRYPTION_KEY",
+    "INFERIA_POSTGRES_RELEASE",
     "POSTGRES_PASSWORD",
     "PG_ADMIN_PASSWORD",
     "DATABASE_URL",

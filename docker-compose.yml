@@ -7,10 +7,12 @@ name: deploy
 
 services:
   postgres:
-    image: postgres:15@sha256:5d4ebd8c2a83b1322d09de54bbc5cf9aa452dad0437209204f6410603599b538
+    image: postgres:${INFERIA_POSTGRES_RELEASE:-15@sha256:5d4ebd8c2a83b1322d09de54bbc5cf9aa452dad0437209204f6410603599b538}
     restart: unless-stopped
     stop_grace_period: 60s
     environment:
+      # Keep the named volume at its original path, including on PostgreSQL 18+.
+      PGDATA: /var/lib/postgresql/data
       POSTGRES_DB: ${INFERIA_DB:-inferia}
       POSTGRES_USER: ${POSTGRES_USER:-inferia}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Generate a deployment environment with ./setup.sh}

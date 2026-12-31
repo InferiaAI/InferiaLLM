@@ -328,6 +328,13 @@ def test_merge_preserve_keeps_secrets_and_pg():
     assert merged["JWT_SECRET_KEY"] == "newjwt"  # non-preserved is rotated
 
 
+def test_force_keeps_postgres_release():
+    selected = {"INFERIA_POSTGRES_RELEASE": "19@sha256:" + "a" * 64}
+    merged = mod.merge_preserve(selected, {})
+    rendered = mod.render_env_from_template(mod.default_template_path().read_text(), merged)
+    assert mod.parse_env_text(rendered)["INFERIA_POSTGRES_RELEASE"] == selected["INFERIA_POSTGRES_RELEASE"]
+
+
 def test_merge_preserve_no_existing_keys_is_noop():
     fresh = {"JWT_SECRET_KEY": "j", "SECRET_ENCRYPTION_KEY": "new"}
     merged = mod.merge_preserve({}, fresh)
