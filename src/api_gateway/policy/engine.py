@@ -220,6 +220,7 @@ class PolicyEngine:
             self.context_cache[cache_key] = {
                 "valid": True,
                 "deployment": deployment_dict,
+                "_updated_at": getattr(deployment, "updated_at", None),
                 "config": config,
                 "user_id_context": user_id,
                 "org_id": org_id,
@@ -227,6 +228,25 @@ class PolicyEngine:
             }
 
             return self.context_cache[cache_key]
+
+    @staticmethod
+    async def _direct_route_current(db: AsyncSession, cached: dict) -> bool:
+        """A running external server outlives its route. Check admission on the primary."""
+        deployment = cached["deployment"]
+        stmt = select(DBDeployment.updated_at).where(
+            DBDeployment.id == deployment["id"],
+            DBDeployment.org_id == deployment["org_id"],
+            DBDeployment.pool_id.is_(None),
+            DBDeployment.state.in_(("RUNNING", "READY", "ready")),
+        )
+        if "_key_id" in cached:
+            stmt = stmt.join(DBApiKey, DBApiKey.org_id == DBDeployment.org_id).where(
+                DBApiKey.id == cached["_key_id"],
+                DBApiKey.is_active.is_(True),
+                DBApiKey.deployment_id == cached["_key_binding"],
+            )
+        row = (await db.execute(stmt)).first()
+        return row is not None and row[0] == cached["_updated_at"]
 
     async def resolve_context(
         self,
@@ -241,8 +261,15 @@ class PolicyEngine:
         """
         cache_key = (api_key, model, model_type, sandbox)
         async with self._cache_lock:
-            if cache_key in self.context_cache:
-                return self.context_cache[cache_key]
+            cached = self.context_cache.get(cache_key)
+        if cached is not None:
+            if cached["deployment"].get("pool_id") or await self._direct_route_current(db, cached):
+                return cached
+            # Resolve an edited route or newly bound key from scratch. No database
+            # work holds the shared cache lock, including on a concurrent refresh.
+            async with self._cache_lock:
+                if self.context_cache.get(cache_key) is cached:
+                    self.context_cache.pop(cache_key, None)
 
         # Handle sandbox mode - api_key is in format "sandbox:{org_id}:{user_id}"
         if sandbox and api_key.startswith("sandbox:"):
@@ -389,6 +416,9 @@ class PolicyEngine:
         final_result = {
             "valid": True,
             "deployment": deployment_dict,
+            "_updated_at": getattr(deployment, "updated_at", None),
+            "_key_id": auth_key_record.id,
+            "_key_binding": auth_key_record.deployment_id,
             "config": config,
             "user_id_context": f"apikey:{auth_key_record.id}",
             "log_payloads": getattr(organization, "log_payloads", False) is True,

@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { Plus, RefreshCw, Search } from "lucide-react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { ArrowUpRight, Plus, RefreshCw, Search } from "lucide-react";
 import { Link } from "react-router-dom";
 import { InfoHint } from "@/components/ui/info-hint";
 import { useAuth } from "@/context/AuthContext";
 import { cn } from "@/lib/utils";
 import { listPoolsPage, type PoolView } from "@/services/poolService";
+import { deploymentName, deploymentStatus, isExternal, listDeploymentPage } from "@/services/deploymentList";
 
 const pageSize = 25;
 
@@ -44,6 +45,7 @@ export default function Pools() {
 }
 
 function PoolList({ orgId, canCreate }: { orgId: string; canCreate: boolean }) {
+  const client = useQueryClient();
   const [search, setSearch] = useState("");
   const [{ q, offset }, setPage] = useState({ q: "", offset: 0 });
   const filtering = q !== search.trim();
@@ -78,7 +80,10 @@ function PoolList({ orgId, canCreate }: { orgId: string; canCreate: boolean }) {
           <button type="button" className="console-button w-9 px-0"
             aria-label="Refresh pools" title="Refresh pools"
             disabled={!orgId || list.isFetching}
-            onClick={() => void list.refetch()}>
+            onClick={() => {
+              void list.refetch();
+              void client.invalidateQueries({ queryKey: ["deployments", orgId, "external"] });
+            }}>
             <RefreshCw aria-hidden size={15} className={cn(list.isFetching && "motion-safe:animate-spin")} />
           </button>
           {canCreate && orgId && (showSearch || list.isError) && (
@@ -126,8 +131,14 @@ function PoolList({ orgId, canCreate }: { orgId: string; canCreate: boolean }) {
           </button>
         </p>
       ) : matches.length === 0 && !list.isError ? (
-        <div className="space-y-2 border-t py-16 text-center text-sm">
+        <div className="space-y-3 border-y py-10 text-center text-sm">
           <p role="status" className="font-semibold">{q ? "No matching pools" : "No pools yet"}</p>
+          {!q && (
+            <p className="mx-auto max-w-md text-muted-foreground">
+              A pool groups servers for model deployments.
+              {canCreate && " Create a pool, then add a worker on each GPU server."}
+            </p>
+          )}
           {q ? (
             <button type="button" className="underline underline-offset-4" onClick={() => {
               setSearch("");
@@ -192,6 +203,68 @@ function PoolList({ orgId, canCreate }: { orgId: string; canCreate: boolean }) {
           </div>
         </nav>
       )}
+      {orgId && !q && !filtering && <ExternalEndpoints orgId={orgId} />}
     </div>
+  );
+}
+
+const endpointPageSize = 5;
+
+function ExternalEndpoints({ orgId }: { orgId: string }) {
+  const [offset, setOffset] = useState(0);
+  const list = useQuery({
+    queryKey: ["deployments", orgId, "external", offset],
+    queryFn: async ({ signal }) => {
+      const page = await listDeploymentPage({
+        org_id: orgId, external_only: true, limit: endpointPageSize, offset,
+      }, signal);
+      // During a rolling upgrade an older server can return pooled rows too.
+      const rows = page.deployments.filter(isExternal).map(d => ({
+        id: d.deployment_id, name: deploymentName(d), status: deploymentStatus(d),
+      }));
+      return { rows, more: offset + page.deployments.length < (page.total ?? 0) };
+    },
+    refetchInterval: 30_000,
+    retry: false,
+  });
+  if (list.isPending) return null;
+  const { rows = [], more = false } = list.data ?? {};
+  if (!list.isError && !rows.length && !more && !offset) return null;
+
+  return (
+    <section aria-label="External endpoints" className="space-y-3 pt-2 text-sm">
+      <h2 className="text-base font-semibold">External endpoints</h2>
+      <p className="text-muted-foreground">
+        InferiaLLM sends requests to these model servers. Their owners manage the GPUs and scaling outside your pools.
+      </p>
+      {list.isError && (
+        <p role="alert">Could not {list.data ? "refresh" : "load"} external endpoints.{" "}
+          <button type="button" className="font-medium underline" onClick={() => void list.refetch()}>Retry</button>
+        </p>
+      )}
+      {rows.length > 0 && (
+        <ul className="divide-y border-y">
+          {rows.map(row => (
+            <li key={row.id}>
+              <Link to={`/dashboard/deployments/${encodeURIComponent(row.id)}`}
+                aria-label={`${row.name} ${row.status}`} className="flex items-center gap-3 py-4 hover:bg-muted/30">
+                <span className="min-w-0 flex-1 font-semibold [overflow-wrap:anywhere]">{row.name}</span>
+                <span className="text-muted-foreground">{row.status}</span>
+                <ArrowUpRight aria-hidden size={15} />
+              </Link>
+            </li>
+          ))}
+        </ul>
+      )}
+      {!list.isError && !rows.length && <p>No external endpoints on this page.</p>}
+      {(offset > 0 || more) && (
+        <nav aria-label="Endpoint pages" className="flex justify-end gap-2">
+          <button type="button" className="console-button" disabled={!offset}
+            onClick={() => setOffset(offset - endpointPageSize)}>Previous</button>
+          <button type="button" className="console-button" disabled={!more}
+            onClick={() => setOffset(offset + endpointPageSize)}>Next</button>
+        </nav>
+      )}
+    </section>
   );
 }

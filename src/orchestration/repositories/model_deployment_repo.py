@@ -505,20 +505,34 @@ class ModelDeploymentRepository(BaseRepository):
             return [_batch_row(r) for r in rows]
 
     async def list_page(
-        self, org_id: str, *, limit: int, offset: int, pool_id: UUID | None = None
+        self,
+        org_id: str,
+        *,
+        limit: int,
+        offset: int,
+        pool_id: UUID | None = None,
+        external_only: bool = False,
     ) -> dict:
         """Read a stable dashboard page without loading or decrypting configuration."""
         if not org_id or not 1 <= limit <= 500 or offset < 0:
             raise ValueError("Invalid deployment page")
+        if external_only and pool_id is not None:
+            raise ValueError("External deployments have no pool")
+        # Only _create_external_deployment omits both references. A provider
+        # can supply its own default URL and workload_type is encrypted.
+        external = "(pool_id IS NULL AND model_id IS NULL)"
         # Use separate plans so a pool page can use the narrower index.
         where = "org_id = $1"
         args: tuple = (org_id,)
         if pool_id is not None:
             where += " AND pool_id = $2"
             args += (pool_id,)
+        elif external_only:
+            where += f" AND {external}"
         query = f"""
             SELECT deployment_id::text, COALESCE(NULLIF(model_name, ''), model_id::text, '') AS model_name,
                    COALESCE(inference_model, '') AS inference_model,
+                   {external} AS is_external,
                    'latest' AS model_version, state, replicas,
                    COALESCE(pool_id::text, '') AS pool_id, created_at,
                    COALESCE(engine, '') AS engine, COALESCE(endpoint, '') AS endpoint,

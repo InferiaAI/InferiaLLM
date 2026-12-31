@@ -7,7 +7,13 @@ import Pools from "./Pools";
 import { listPools } from "@/services/poolService";
 
 const get = vi.hoisted(() => vi.fn());
-vi.mock("@/lib/api", () => ({ computeApi: { get } }));
+const deployments = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/api", () => ({
+  computeApi: {
+    get: (path: string, options?: unknown) => path === "/deployment/deployments"
+      ? deployments(options) : options ? get(path, options) : get(path),
+  },
+}));
 
 const auth = vi.hoisted(() => ({ canCreate: true }));
 vi.mock("@/context/AuthContext", () => ({
@@ -62,6 +68,44 @@ describe("Pools", () => {
     vi.clearAllMocks();
     auth.canCreate = true;
     get.mockReset().mockResolvedValue({ data: { pools: MOCK_POOLS, total: 1 } });
+    deployments.mockReset().mockResolvedValue({ data: { deployments: [], total: 0 } });
+  });
+
+  it("shows a direct connection separately without claiming GPU capacity or exposing its address", async () => {
+    get.mockResolvedValue({ data: { pools: [], total: 0 } });
+    deployments.mockResolvedValue({ data: { deployments: [
+      { deployment_id: "one", model_name: "Chat", pool_id: "", endpoint: "https://private.example", state: "RUNNING" },
+      { deployment_id: "two", model_name: "Pooled", pool_id: "pool", endpoint: "https://private.example" },
+      { deployment_id: "three", model_name: "Pending", is_external: false, pool_id: "", endpoint: "https://private.example" },
+    ], total: 3 } });
+    renderPools();
+    expect(await screen.findByRole("link", { name: "Chat Enabled" })).toHaveAttribute("href", "/dashboard/deployments/one");
+    expect(screen.getByText("No pools yet")).toBeInTheDocument();
+    expect(screen.queryByText(/Pooled|Pending|private.example|Running/)).toBeNull();
+    expect(screen.queryByRole("table")).toBeNull();
+    expect(deployments).toHaveBeenCalledWith(expect.objectContaining({
+      params: { org_id: "org-1", external_only: true, offset: 0, limit: 5 },
+    }));
+  });
+
+  it("keeps read-only endpoint pages separate from pool counts and recovers from a failed refresh", async () => {
+    auth.canCreate = false;
+    deployments.mockRejectedValueOnce(new Error("offline")).mockImplementation(async ({ params }) => ({
+      data: { deployments: Array.from({ length: params.offset ? 1 : 5 }, (_, i) => ({
+        deployment_id: String(params.offset + i), model_name: "Service " + (params.offset + i),
+        state: "STOPPED", is_external: true,
+      })), total: 6 },
+    }));
+    renderPools();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load external endpoints");
+    expect(screen.getByText("1 pool")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("link", { name: "Service 0 Disabled" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByRole("link", { name: "Service 5 Disabled" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Next" })).toBeDisabled();
+    expect(screen.queryByRole("link", { name: "New pool" })).toBeNull();
+    expect(get).toHaveBeenCalledTimes(1);
   });
 
   it("shows the provider and total deployments without inferring GPU capacity or service health", async () => {

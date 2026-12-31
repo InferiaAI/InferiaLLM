@@ -18,6 +18,11 @@ import { useAuth } from "@/context/AuthContext"
 
 type TabType = "overview" | "logs" | "terminal" | "rate_limit" | "config" | "metrics"
 type ActionModalType = "start" | "stop" | "delete" | null
+const endpointActions = {
+  start: { label: "Enable", message: "InferiaLLM will forward requests to the external server again." },
+  stop: { label: "Disable", message: "InferiaLLM will stop forwarding requests. The external server keeps running and charges may continue." },
+  delete: { label: "Delete", message: "This removes the connection from InferiaLLM. The external server and its billing are unchanged." },
+}
 
 type DeploymentData = {
   id?: string;
@@ -85,6 +90,7 @@ function DeploymentPage({ id }: { id: string }) {
     },
   })
   const deployment = status.data
+  const isExternal = deployment?.workload_type === "external"
   const providerId = deployment?.provider?.toLowerCase()
   const { data: providers } = useComputeProviders(!!providerId)
   const provider = providerForPool(providers, providerId)
@@ -104,8 +110,11 @@ function DeploymentPage({ id }: { id: string }) {
   const tabs = useMemo(() => {
     const logLabel = isTraining ? "Training Logs" : isEmbedding ? "Embedding Logs" : isImageGen ? "Image Gen Logs" : isVideoGen ? "Video Gen Logs" : "Inference Logs"
     const list: { id: TabType; label: string }[] = [{ id: "overview", label: "Overview" }, { id: "logs", label: logLabel }, { id: "metrics", label: "Metrics" }, { id: "terminal", label: "Terminal Logs" }, { id: "rate_limit", label: "Rate Limits" }, { id: "config", label: "Configuration" }];
-    return list.filter((t) => !(t.id === "terminal" && !supportsTerminal))
-  }, [isEmbedding, isTraining, isImageGen, isVideoGen, supportsTerminal])
+    return list.filter(({ id }) => {
+      if (isExternal) return id === "overview" || id === "logs" || id === "rate_limit"
+      return id !== "terminal" || supportsTerminal
+    })
+  }, [isEmbedding, isTraining, isImageGen, isVideoGen, supportsTerminal, isExternal])
 
   const activeTab: TabType = (tabs.find(t => t.id === searchParams.get("tab"))?.id || "overview") as TabType;
 
@@ -128,7 +137,9 @@ function DeploymentPage({ id }: { id: string }) {
         navigate("/dashboard/deployments")
         return
       }
-      toast.success(action === "start" ? "Deployment start requested" : "Deployment stop requested")
+      toast.success(isExternal
+        ? (action === "start" ? "Endpoint enabled" : "Endpoint disabled")
+        : (action === "start" ? "Deployment start requested" : "Deployment stop requested"))
       await status.refetch()
     } catch (error) {
       const detail = (error as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail
@@ -150,7 +161,7 @@ function DeploymentPage({ id }: { id: string }) {
   }
 
   return (
-    <div className="space-y-6">
+    <div className="min-w-0 space-y-6">
       <DeploymentHeader
         deployment={deployment}
         providerName={provider?.display_name ?? deployment?.provider}
@@ -189,7 +200,7 @@ function DeploymentPage({ id }: { id: string }) {
         </div>
       )}
 
-      <div className="flex gap-1 border-b pb-0">
+      <div className="flex flex-wrap gap-1 border-b pb-0">
         {tabs.map((tab) => (
           <button key={tab.id} onClick={() => setSearchParams({ tab: tab.id })} className={cn("px-4 py-2 text-sm font-medium border-b-2 transition-colors", activeTab === tab.id ? "border-primary text-primary bg-muted/20 rounded-t-lg" : "border-transparent text-muted-foreground hover:text-foreground hover:bg-muted/10 rounded-t-lg")}>
             {tab.label}
@@ -199,7 +210,7 @@ function DeploymentPage({ id }: { id: string }) {
 
       <TabContent activeTab={activeTab} deployment={deployment} fetchDeployment={refresh} />
 
-      {actionModal && <ActionModal type={actionModal} onCancel={() => setActionModal(null)} onConfirm={() => { handleAction(actionModal); setActionModal(null); }} />}
+      {actionModal && <ActionModal type={actionModal} isExternal={isExternal} onCancel={() => setActionModal(null)} onConfirm={() => { handleAction(actionModal); setActionModal(null); }} />}
     </div>
   )
 }
@@ -227,33 +238,40 @@ function DeploymentHeader({
 }) {
   const state = (deployment.state || deployment.status || "").toUpperCase()
   const ready = state === "RUNNING" || state === "READY"
+  const isExternal = deployment.workload_type === "external"
   return (
-    <div className="flex items-center justify-between">
-      <div>
-        <h1 className="text-3xl font-bold tracking-tight mb-2">{deployment.model_name || "Deployment"}</h1>
-        <div className="flex items-center gap-2">
-          {providerName && (
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="min-w-0">
+        <h1 className="text-3xl font-bold tracking-tight mb-2 [overflow-wrap:anywhere]">{deployment.model_name || "Deployment"}</h1>
+        <div className="flex flex-wrap items-center gap-2">
+          {!isExternal && providerName && (
             <>
               <span className="text-muted-foreground text-sm">Provider</span>
               <span className="px-2 py-0.5 rounded-md bg-muted text-xs font-medium tracking-wide">{providerName}</span>
             </>
           )}
-          <div className={cn("flex items-center gap-1.5 px-2 py-0.5 rounded-md text-xs font-medium uppercase tracking-wider border", !ready && isRunning ? "bg-amber-500/10 text-amber-500 border-amber-500/20" : ready ? "bg-green-500/10 text-green-500 border-green-500/20" : "bg-red-500/10 text-red-500 border-red-500/20")}>
-            <div className={cn("w-1.5 h-1.5 rounded-full", !ready && isRunning ? "bg-amber-500 animate-pulse" : ready ? "bg-green-500" : "bg-red-500")} />
-            {state}
-          </div>
+          {isExternal ? (
+            <span className="border px-2 py-0.5 text-xs font-medium">
+              {ready ? "Enabled" : state === "STOPPED" || state === "TERMINATED" ? "Disabled" : state}
+            </span>
+          ) : (
+            <div className={cn("flex items-center gap-1.5 px-2 py-0.5 rounded-md text-xs font-medium uppercase tracking-wider border", !ready && isRunning ? "bg-amber-500/10 text-amber-500 border-amber-500/20" : ready ? "bg-green-500/10 text-green-500 border-green-500/20" : "bg-red-500/10 text-red-500 border-red-500/20")}>
+              <div className={cn("w-1.5 h-1.5 rounded-full", !ready && isRunning ? "bg-amber-500 animate-pulse" : ready ? "bg-green-500" : "bg-red-500")} />
+              {state}
+            </div>
+          )}
         </div>
       </div>
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <button onClick={onRefresh} disabled={processing} className="px-4 py-1.5 bg-card border border-border text-foreground dark:text-cream/70 rounded-md text-sm font-medium hover:bg-muted dark:hover:bg-card flex items-center gap-2 disabled:opacity-50 transition-colors"><RefreshCcw className={cn("w-4 h-4", processing && "animate-spin")} /> {processing ? "..." : "Refresh"}</button>
         {isRunning ? (
           canUpdateDeployment && (
-          <button onClick={() => onAction('stop')} disabled={processing} className="px-4 py-1.5 bg-card border border-amber-500/20 text-amber-600 dark:text-amber-500 rounded-md text-sm font-medium hover:bg-amber-50 dark:hover:bg-amber-500/10 flex items-center gap-2 disabled:opacity-50 transition-colors"><Square className="w-4 h-4" /> Stop</button>
+            <button onClick={() => onAction('stop')} disabled={processing} className="px-4 py-1.5 bg-card border border-amber-500/20 text-amber-600 dark:text-amber-500 rounded-md text-sm font-medium hover:bg-amber-50 dark:hover:bg-amber-500/10 flex items-center gap-2 disabled:opacity-50 transition-colors"><Square className="w-4 h-4" /> {isExternal ? endpointActions.stop.label : "Stop"}</button>
           )
         ) : (
           <div className="flex gap-2">
             {canUpdateDeployment && (
-              <button onClick={() => onAction('start')} disabled={processing} className="px-5 py-1.5 bg-ember-600 text-white rounded-md text-sm font-semibold hover:bg-ember-500 flex items-center gap-2 disabled:opacity-50"><Play className="w-4 h-4 fill-current" /> Start</button>
+              <button onClick={() => onAction('start')} disabled={processing} className="px-5 py-1.5 bg-ember-600 text-white rounded-md text-sm font-semibold hover:bg-ember-500 flex items-center gap-2 disabled:opacity-50"><Play className="w-4 h-4 fill-current" /> {isExternal ? endpointActions.start.label : "Start"}</button>
             )}
             {canDeleteDeployment && (
               <button onClick={() => onAction('delete')} disabled={deleting} className="px-4 py-1.5 bg-card border border-red-500/20 text-red-600 dark:text-red-400 rounded-md text-sm font-medium hover:bg-red-50 dark:hover:bg-red-500/10 flex items-center gap-2 disabled:opacity-50 transition-colors"><Trash2 className="w-4 h-4" /> Delete</button>
@@ -289,20 +307,24 @@ function TabContent({ activeTab, deployment, fetchDeployment }: { activeTab: Tab
   }
 }
 
-function ActionModal({ type, onCancel, onConfirm }: { type: ActionModalType; onCancel: () => void; onConfirm: () => void }) {
+function ActionModal({ type, isExternal, onCancel, onConfirm }: { type: NonNullable<ActionModalType>; isExternal: boolean; onCancel: () => void; onConfirm: () => void }) {
+  const action = isExternal ? endpointActions[type] : {
+    label: type === "delete" ? "Delete" : type === "stop" ? "Stop" : "Start",
+    message: type === "delete" ? "This permanently removes the deployment and cannot be undone." : type === "stop" ? "Traffic will stop until you start the deployment again." : "The deployment will be scheduled to start.",
+  }
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
-      <div className="w-full max-w-md rounded-xl border bg-background shadow-xl p-5">
+      <div role="dialog" aria-modal="true" aria-labelledby="deployment-action" className="w-full max-w-md rounded-xl border bg-background shadow-xl p-5">
         <div className="flex items-start gap-3">
           <div className="mt-0.5 rounded-full bg-amber-500/10 p-2"><AlertTriangle className="h-5 w-5 text-amber-500" /></div>
           <div>
-            <h3 className="text-base font-semibold capitalize">{type} deployment?</h3>
-            <p className="mt-1 text-sm text-muted-foreground">{type === "delete" ? "This permanently removes the deployment and cannot be undone." : type === "stop" ? "Traffic will stop until you start the deployment again." : "The deployment will be scheduled to start."}</p>
+            <h3 id="deployment-action" className="text-base font-semibold">{action.label} {isExternal ? "endpoint" : "deployment"}?</h3>
+            <p className="mt-1 text-sm text-muted-foreground">{action.message}</p>
           </div>
         </div>
         <div className="mt-5 flex items-center justify-end gap-2">
           <button type="button" onClick={onCancel} className="px-3 py-1.5 text-sm rounded-md border hover:bg-muted">Cancel</button>
-          <button type="button" onClick={onConfirm} className={cn("px-3 py-1.5 text-sm rounded-md text-white", type === "delete" ? "bg-red-600 hover:bg-red-700" : "bg-ember-600 hover:bg-ember-700")}>{type === "delete" ? "Delete" : type === "stop" ? "Stop" : "Start"}</button>
+          <button type="button" onClick={onConfirm} className={cn("px-3 py-1.5 text-sm rounded-md text-white", type === "delete" ? "bg-red-600 hover:bg-red-700" : "bg-ember-600 hover:bg-ember-700")}>{action.label}</button>
         </div>
       </div>
     </div>
