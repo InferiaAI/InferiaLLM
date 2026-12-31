@@ -381,14 +381,24 @@ def _certificate_for(hostname, tmp_path):
     now = datetime.datetime.now(datetime.timezone.utc)
     day = datetime.timedelta(days=1)
     ca_key, key = ec.generate_private_key(ec.SECP256R1()), ec.generate_private_key(ec.SECP256R1())
+    # Python 3.13+ checks the certificate chain with VERIFY_X509_STRICT.
+    ca_id = x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key())
+    signing = x509.KeyUsage(
+        digital_signature=False, content_commitment=False, key_encipherment=False,
+        data_encipherment=False, key_agreement=False, key_cert_sign=True,
+        crl_sign=True, encipher_only=False, decipher_only=False,
+    )
     ca = (x509.CertificateBuilder().subject_name(_name("test ca")).issuer_name(_name("test ca"))
           .public_key(ca_key.public_key()).serial_number(1)
           .not_valid_before(now - day).not_valid_after(now + day)
+          .add_extension(ca_id, critical=False)
+          .add_extension(signing, critical=True)
           .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
           .sign(ca_key, hashes.SHA256()))
     leaf = (x509.CertificateBuilder().subject_name(_name(hostname)).issuer_name(ca.subject)
             .public_key(key.public_key()).serial_number(2)
             .not_valid_before(now - day).not_valid_after(now + day)
+            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(ca_id), critical=False)
             .add_extension(x509.SubjectAlternativeName([x509.DNSName(hostname)]), critical=False)
             .sign(ca_key, hashes.SHA256()))
     pem = serialization.Encoding.PEM
