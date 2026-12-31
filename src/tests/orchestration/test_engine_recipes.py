@@ -227,3 +227,18 @@ def test_a_profile_overrides_the_engine(tmp_path, monkeypatch):
     assert recipes.resolve("split-engine", "gpu").port == 2000
     assert recipes.resolve("split-engine", "gpu").model_dir == "/shared", \
         "a profile inherits what it does not override"
+
+
+@pytest.mark.parametrize("invalid", [
+    "port: 65536", "port: 0", "port: 80, memory_gb: -1",
+    "port: 80, imgae: secret-value", "port: [",
+])
+def test_malformed_recipe_never_silently_changes_engine(tmp_path, monkeypatch, invalid):
+    (tmp_path / "custom.yaml").write_text(
+        "engines:\n  vllm: {" + invalid + ", profiles: {gpu: {}}}\n", encoding="utf-8",
+    )
+    monkeypatch.setenv("INFERIA_RECIPES_DIR", str(tmp_path))
+    recipes.reload()
+    with pytest.raises(ValueError, match="custom.yaml") as exc:
+        recipes.resolve("vllm", "gpu")
+    assert "secret-value" not in str(exc.value)

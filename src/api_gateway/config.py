@@ -263,8 +263,11 @@ class Settings(BaseSettings):
 
     # Rate Limiting Settings
     rate_limit_enabled: bool = False
+    api_key_verify_concurrency: int = Field(default=4, ge=1, le=64)
     rate_limit_requests_per_minute: int = 10000
     rate_limit_burst_size: int = 1000
+    redis_max_connections: int = Field(20, ge=1, validation_alias="REDIS_MAX_CONNECTIONS")
+    redis_pool_wait_seconds: float = Field(2.0, gt=0, validation_alias="REDIS_POOL_WAIT_SECONDS")
     redis_url: Optional[str] = Field(default=None, validation_alias="REDIS_URL")
     redis_host: str = Field(default="localhost", validation_alias="REDIS_HOST")
     redis_port: int = Field(default=6379, validation_alias="REDIS_PORT")
@@ -287,6 +290,15 @@ class Settings(BaseSettings):
     # Database Settings
     # In production, use strong credentials and enable SSL
     # Example: postgresql+asyncpg://user:strong_password@host:5432/dbname?sslmode=require
+    database_pool_size: int = Field(8, ge=1, validation_alias="DATABASE_POOL_SIZE")
+    database_max_overflow: int = Field(0, ge=0, validation_alias="DATABASE_MAX_OVERFLOW")
+    insights_database_url: str = Field("", repr=False, validation_alias="INSIGHTS_DATABASE_URL")
+    insights_concurrency: int = Field(2, ge=1, le=32, validation_alias="INSIGHTS_CONCURRENCY")
+    insights_timeout_ms: int = Field(5000, ge=100, le=60000, validation_alias="INSIGHTS_TIMEOUT_MS")
+    # Report targets. Changing these does not resize a serving cluster.
+    target_success_pct: float = Field(99.9, gt=0, le=100, validation_alias="INFERIA_TARGET_SUCCESS_PCT")
+    target_first_token_ms: int = Field(2000, ge=1, le=300000, validation_alias="INFERIA_TARGET_FIRST_TOKEN_MS")
+    target_first_token_pct: float = Field(95, gt=0, le=100, validation_alias="INFERIA_TARGET_FIRST_TOKEN_PCT")
     database_url: str = Field(
         default="postgresql+asyncpg://inferia:inferia@localhost:5432/inferia",
         validation_alias="DATABASE_URL",

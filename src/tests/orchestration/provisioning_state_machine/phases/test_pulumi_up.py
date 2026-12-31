@@ -91,10 +91,21 @@ async def test_outputs_omit_region_ami_when_stack_does_not_export_them():
 
 
 @pytest.mark.asyncio
-async def test_aws_bootstrap_injected_when_user_data_absent():
+async def test_local_image_rejected_before_aws_bootstrap(monkeypatch):
+    monkeypatch.setattr("orchestration.config.settings.worker_image", "inferia-worker")
+    ctx = _ctx()
+    with pytest.raises(ValueError, match="INFERIA_WORKER_IMAGE"):
+        await PulumiUpHandler().run(_job(spec={"provider": "aws"}), ctx)
+    ctx.db.acquire.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_aws_bootstrap_injected_when_user_data_absent(monkeypatch):
     """A spec with no user_data triggers _inject_aws_bootstrap, which mints a
     token + builds cloud-init and injects user_data + bootstrap_id before
     build_program. We assert build_program saw a non-empty user_data."""
+    monkeypatch.setattr("orchestration.config.settings.worker_image", "registry.example.com/worker")
+    monkeypatch.setattr("orchestration.config.settings.worker_image_tag", "123")
     job = _job(spec={"provider": "aws", "instance_class": "normal_gpu",
                       "instance_type": "g6.xlarge", "region": "us-east-1",
                       "pool_id": "p", "org_id": "o", "gpu_count": 1})
@@ -139,6 +150,7 @@ async def test_aws_bootstrap_injected_when_user_data_absent():
 
     assert captured["user_data"]  # non-empty cloud-init was injected
     assert captured["bootstrap_id"]
+    assert "registry.example.com/worker:123" in captured["user_data"]
     # The setdefault threading puts the placeholder node id into the spec so
     # build_program stamps it as the per-node sweep tag (InferiaNodeId).
     assert captured["node_id"] == str(job.node_id)
@@ -233,6 +245,7 @@ async def test_emit_event_logs_progress():
 @pytest.mark.parametrize("keys,expected", [("ssh-ed25519 AAAA op@host\n", True), ("\n", False), (None, False)])
 async def test_ssh_ingress_follows_the_operator_keys(tmp_path, monkeypatch, keys, expected):
     """Port 22 opens on the created security group only when SSH keys are installed."""
+    monkeypatch.setattr("orchestration.config.settings.worker_image", "registry.example.com/worker")
     job = _job(spec={"provider": "aws", "instance_class": "normal_gpu",
                       "instance_type": "g6.xlarge", "region": "us-east-1",
                       "pool_id": "p", "org_id": "o", "gpu_count": 1})

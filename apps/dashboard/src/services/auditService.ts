@@ -9,7 +9,7 @@ export interface AuditLog {
     category: string | null;
     resource_type: string | null;
     resource_id: string | null;
-    details: Record<string, any> | null;
+    details: Record<string, unknown> | null;
     ip_address: string | null;
     status: string;
 }

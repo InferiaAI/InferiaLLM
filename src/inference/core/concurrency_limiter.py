@@ -3,8 +3,10 @@ Concurrency limiter for upstream inference calls.
 """
 
 import asyncio
+from collections import Counter
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator, Optional
+from weakref import WeakValueDictionary
 
 from cachetools import TTLCache
 from fastapi import HTTPException
@@ -23,7 +25,14 @@ class UpstreamConcurrencyLimiter:
         self._global_limit = settings.upstream_global_max_in_flight
         self._per_deployment_limit = settings.upstream_per_deployment_max_in_flight
         self._acquire_timeout_seconds = settings.upstream_slot_acquire_timeout_seconds
+        self._max_queued = int(settings.upstream_max_queued)
+        self._max_queued_per_deployment = int(settings.upstream_per_deployment_max_queued)
+        self._queued = 0
+        self._waiting: Counter[str] = Counter()
         self._deployment_semaphores: TTLCache = TTLCache(maxsize=10000, ttl=300)
+        # Active holders and queued waiters keep a strong reference. Even
+        # after TTL or LRU eviction they must share the same semaphore.
+        self._live: WeakValueDictionary[str, asyncio.Semaphore] = WeakValueDictionary()
         self._lock: Optional[asyncio.Lock] = None
 
     def _ensure_initialized(self):
@@ -41,22 +50,43 @@ class UpstreamConcurrencyLimiter:
 
         async with self._lock:
             if deployment_key not in self._deployment_semaphores:
-                self._deployment_semaphores[deployment_key] = asyncio.Semaphore(
-                    self._per_deployment_limit
-                )
+                semaphore = self._live.get(deployment_key)
+                if semaphore is None:
+                    semaphore = asyncio.Semaphore(self._per_deployment_limit)
+                    self._live[deployment_key] = semaphore
+                self._deployment_semaphores[deployment_key] = semaphore
             return self._deployment_semaphores[deployment_key]
 
-    async def _acquire_or_timeout(self, semaphore: asyncio.Semaphore):
+    async def _acquire_or_timeout(self, semaphore, key, deadline):
+        # Avoid scheduling a task on the uncontended path. Both counters
+        # apply only while waiting, so a full queue cannot reject an idle
+        # deployment with a free global slot.
+        if not semaphore.locked():
+            await semaphore.acquire()
+            return
+        remaining = deadline - asyncio.get_running_loop().time()
+        if (remaining <= 0 or self._queued >= self._max_queued
+                or self._waiting[key] >= self._max_queued_per_deployment):
+            raise self._overloaded()
+        self._queued += 1
+        self._waiting[key] += 1
         try:
-            await asyncio.wait_for(
-                semaphore.acquire(), timeout=self._acquire_timeout_seconds
-            )
+            await asyncio.wait_for(semaphore.acquire(), timeout=remaining)
         except asyncio.TimeoutError as e:
-            raise HTTPException(
-                status_code=429,
-                detail="Server is handling too many concurrent requests. Please retry.",
-                headers={"Retry-After": "1"},
-            ) from e
+            raise self._overloaded() from e
+        finally:
+            self._queued -= 1
+            self._waiting[key] -= 1
+            if not self._waiting[key]:
+                del self._waiting[key]
+
+    @staticmethod
+    def _overloaded() -> HTTPException:
+        return HTTPException(
+            status_code=429,
+            detail="Server is handling too many concurrent requests. Please retry.",
+            headers={"Retry-After": "1"},
+        )
 
     @asynccontextmanager
     async def limit(self, deployment_key: str) -> AsyncGenerator[None, None]:
@@ -73,16 +103,18 @@ class UpstreamConcurrencyLimiter:
             metrics.queued.labels(deployment=deployment_key).inc()
             counted_queued = True
 
-            if self._global_semaphore is not None:
-                await self._acquire_or_timeout(self._global_semaphore)
-                acquired_global = True
-
+            # Never let a saturated deployment reserve global slots while
+            # waiting for local capacity. Both waits share a single budget.
+            deadline = asyncio.get_running_loop().time() + self._acquire_timeout_seconds
             deployment_semaphore = await self._get_or_create_deployment_semaphore(
                 deployment_key
             )
             if deployment_semaphore is not None:
-                await self._acquire_or_timeout(deployment_semaphore)
+                await self._acquire_or_timeout(deployment_semaphore, deployment_key, deadline)
                 acquired_deployment = True
+            if self._global_semaphore is not None:
+                await self._acquire_or_timeout(self._global_semaphore, deployment_key, deadline)
+                acquired_global = True
 
             metrics.queued.labels(deployment=deployment_key).dec()
             counted_queued = False

@@ -11,7 +11,7 @@ That proxy:
 When an ``envoy_url`` is configured, worker-hosted deploys are routed through
 the front Envoy proxy instead of directly to the worker.  The Envoy uses the
 ``X-Inferia-Route-Cluster`` header to decide which upstream cluster to forward
-to (see docs/specs/2026-06-17-envoy-xds-proxy.md).
+to (see docs/operations/gateway-routing.md).
 
 These helpers compute the bearer + extra headers + upstream model so the
 completion handler treats worker-hosted and external-provider deploys

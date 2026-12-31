@@ -11,7 +11,7 @@ CREATE TABLE organizations (
     id VARCHAR NOT NULL, 
     name VARCHAR NOT NULL, 
     api_key VARCHAR, 
-    log_payloads BOOLEAN DEFAULT TRUE,
+    log_payloads BOOLEAN DEFAULT FALSE,
     created_at TIMESTAMP WITHOUT TIME ZONE, 
     updated_at TIMESTAMP WITHOUT TIME ZONE, 
     PRIMARY KEY (id)
@@ -44,6 +44,7 @@ CREATE UNIQUE INDEX ix_users_email ON users (email);
 -- ENUMS (Shared System Constraints)
 -- ------------------------------------------------
 
+-- Legacy type retained for historical migrations only.
 CREATE TYPE provider_type AS ENUM (
     'aws',
     'gcp',
@@ -96,7 +97,7 @@ CREATE TYPE pricing_model AS ENUM (
 CREATE TABLE IF NOT EXISTS public.provider_resources
 (
     id uuid NOT NULL DEFAULT gen_random_uuid(),
-    provider provider_type NOT NULL,
+    provider text NOT NULL CHECK (provider ~ '^[a-z][a-z0-9_-]{0,62}$'),
     provider_resource_id text COLLATE pg_catalog."default" NOT NULL,
     gpu_type text COLLATE pg_catalog."default",
     gpu_count integer DEFAULT 0,
@@ -156,7 +157,7 @@ CREATE TABLE IF NOT EXISTS public.compute_pools
     description text COLLATE pg_catalog."default",
     owner_type pool_owner_type NOT NULL,
     owner_id text COLLATE pg_catalog."default",
-    provider provider_type NOT NULL,
+    provider text NOT NULL CHECK (provider ~ '^[a-z][a-z0-9_-]{0,62}$'),
     pool_type pool_lifecycle_type NOT NULL DEFAULT 'job',  -- 'job' = ephemeral (Nosana), 'cluster' = persistent (SkyPilot)
     allowed_gpu_types text[] COLLATE pg_catalog."default",
     gpu_count integer NOT NULL DEFAULT 1,  -- Number of GPUs to provision per node
@@ -194,7 +195,7 @@ CREATE TABLE IF NOT EXISTS public.compute_inventory
 (
     id uuid NOT NULL DEFAULT gen_random_uuid(),
     pool_id uuid NOT NULL,
-    provider provider_type NOT NULL,
+    provider text NOT NULL CHECK (provider ~ '^[a-z][a-z0-9_-]{0,62}$'),
     provider_instance_id text COLLATE pg_catalog."default" NOT NULL,
     provider_resource_id uuid,
     hostname text COLLATE pg_catalog."default",
@@ -397,6 +398,7 @@ CREATE TABLE IF NOT EXISTS public.model_deployments
     updated_at timestamp with time zone DEFAULT now(),
     error_message text,
     auto_replica_enabled boolean DEFAULT false,
+    auto_replica_parent_id uuid REFERENCES public.model_deployments(deployment_id) ON DELETE SET NULL,
     tokens_per_second_threshold float DEFAULT NULL,
     auto_replica_last_scale_at timestamp with time zone DEFAULT NULL,
     CONSTRAINT model_deployments_pkey PRIMARY KEY (deployment_id),
@@ -470,10 +472,10 @@ CREATE TABLE usage_stats (
     user_id VARCHAR NOT NULL, 
     date DATE NOT NULL, 
     model VARCHAR NOT NULL, 
-    prompt_tokens INTEGER, 
-    completion_tokens INTEGER, 
-    total_tokens INTEGER, 
-    request_count INTEGER, 
+    prompt_tokens BIGINT,
+    completion_tokens BIGINT,
+    total_tokens BIGINT,
+    request_count BIGINT,
     created_at TIMESTAMP WITHOUT TIME ZONE, 
     updated_at TIMESTAMP WITHOUT TIME ZONE, 
     PRIMARY KEY (id), 
@@ -546,7 +548,6 @@ CREATE TABLE inference_logs (
 CREATE INDEX ix_inference_logs_user_id ON inference_logs (user_id);
 CREATE INDEX ix_inference_logs_ip_address ON inference_logs (ip_address);
 CREATE INDEX ix_inference_logs_request_id ON inference_logs (request_id);
-CREATE INDEX ix_inference_logs_id ON inference_logs (id);
 CREATE INDEX ix_inference_logs_model ON inference_logs (model);
 CREATE INDEX ix_inference_logs_created_at ON inference_logs (created_at);
 CREATE INDEX ix_inference_logs_deployment_id ON inference_logs (deployment_id);

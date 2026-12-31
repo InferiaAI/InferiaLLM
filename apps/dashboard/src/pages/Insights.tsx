@@ -1,8 +1,10 @@
+import { ServiceTargets } from "@/components/insights/ServiceTargets";
+import { useAuth } from "@/context/AuthContext";
+import { Select } from "@/components/ui/select";
 import { type ComponentType, type ReactNode, useCallback, useEffect, useMemo, useReducer } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
     Activity,
-    Clock3,
     Download,
     Gauge,
     Layers3,
@@ -120,7 +122,6 @@ function createInitialStateFromParams(searchParams: URLSearchParams, defaultStar
         customStart: searchParams.get("customStart") || baseState.customStart,
         customEnd: searchParams.get("customEnd") || baseState.customEnd,
         deploymentId: searchParams.get("deploymentId") || "",
-        ipAddress: searchParams.get("ipAddress") || "",
         requestId: searchParams.get("requestId") || "",
         status: status ? (status as InsightsStatus) : baseState.status,
         page,
@@ -142,6 +143,13 @@ function reducer(state: State, action: Action): State {
 }
 
 export default function Insights() {
+    const { user } = useAuth();
+    if (!user) return null;
+    const scope = JSON.stringify([user.org_id, user.user_id]);
+    return <Usage key={scope} scope={scope} />;
+}
+
+function Usage({ scope }: { scope: string }) {
     const [searchParams, setSearchParams] = useSearchParams();
     const now = new Date();
     const defaultStart = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
@@ -172,7 +180,9 @@ export default function Insights() {
         setOrDelete("customStart", timePreset === "custom" ? customStart : null);
         setOrDelete("customEnd", timePreset === "custom" ? customEnd : null);
         setOrDelete("deploymentId", deploymentId || null);
-        setOrDelete("ipAddress", ipAddress.trim() || null);
+        // IP searches stay local to this page. Strip old links without replaying them.
+        next.delete("ipAddress");
+        next.delete("ip_address");
         setOrDelete("requestId", requestId.trim() || null);
         setOrDelete("status", status === "all" ? null : status);
         setOrDelete("page", page > 1 ? String(page) : null);
@@ -181,7 +191,7 @@ export default function Insights() {
         if (next.toString() !== searchParams.toString()) {
             setSearchParams(next, { replace: true });
         }
-    }, [deploymentType, timePreset, customStart, customEnd, deploymentId, ipAddress, requestId, status, page, pageSize, searchParams, setSearchParams]);
+    }, [deploymentType, timePreset, customStart, customEnd, deploymentId, requestId, status, page, pageSize, searchParams, setSearchParams]);
 
     const debouncedIpAddress = useDebouncedValue(ipAddress.trim(), IP_DEBOUNCE_DELAY);
     const debouncedRequestId = useDebouncedValue(requestId.trim(), IP_DEBOUNCE_DELAY);
@@ -215,124 +225,100 @@ export default function Insights() {
         return { start: parsedStart, end: parsedEnd };
     }, [timePreset, customStart, customEnd]);
 
-    const baseParams: InsightsQueryParams = useMemo(
-        () => ({
-            start_time: range.start.toISOString(),
-            end_time: range.end.toISOString(),
-            deployment_id: deploymentId || undefined,
-            ip_address: debouncedIpAddress || undefined,
-            status,
-            deployment_type: deploymentType,
-        }),
-        [range.start, range.end, deploymentId, debouncedIpAddress, status, deploymentType]
-    );
-
-    const granularity: InsightsGranularity = useMemo(() => {
-        const durationHours = (range.end.getTime() - range.start.getTime()) / (1000 * 60 * 60);
-        return durationHours <= 48 ? "hour" : "day";
-    }, [range.start, range.end]);
-
+    const filterParams = {
+        start_time: range.start.toISOString(),
+        end_time: range.end.toISOString(),
+        deployment_type: deploymentType,
+    };
     const filtersQuery = useQuery({
-        queryKey: ["insights", "filters", baseParams.start_time, baseParams.end_time, deploymentType],
-        queryFn: () =>
-            insightsService.getFilters({
-                start_time: baseParams.start_time,
-                end_time: baseParams.end_time,
-                deployment_type: deploymentType,
-            }),
-        staleTime: QUERY_STALE_TIME,
+        queryKey: ["insights", "filters", scope, filterParams],
+        queryFn: async ({ signal }) => {
+            // Replace stale suggestions on failure instead of retaining the last
+            // successful response while the rest of the page remains usable.
+            const data = await insightsService.getFilters(filterParams, signal).catch(() => null);
+            if (!data) return null;
+            return data.client_ip_logging === true ? data : { ...data, ip_addresses: [] };
+        },
+        gcTime: 0,
+        staleTime: 0,
+        retry: false,
+        refetchOnMount: "always",
+        refetchOnWindowFocus: "always",
     });
+    // A cached response or a failed refresh cannot grant access to client addresses.
+    const checked = filtersQuery.isFetchedAfterMount && !filtersQuery.isFetching;
+    const filters = checked && filtersQuery.isSuccess ? filtersQuery.data : undefined;
+    const showIps = filters?.client_ip_logging === true;
+    useEffect(() => {
+        if (checked && !showIps && ipAddress) {
+            dispatch({ type: "SET_FIELD", field: "ipAddress", value: "" });
+            dispatch({ type: "SET_FIELD", field: "page", value: 1 });
+        }
+    }, [checked, showIps, ipAddress]);
 
+    const ip = showIps && ipAddress.trim() === debouncedIpAddress ? debouncedIpAddress : "";
+    const baseParams: InsightsQueryParams = {
+        ...filterParams,
+        deployment_id: deploymentId || undefined,
+        ...(ip ? { ip_address: ip } : {}),
+        status,
+    };
+    const granularity: InsightsGranularity =
+        range.end.getTime() - range.start.getTime() <= 48 * 3600000 ? "hour" : "day";
+
+    // Drop sensitive results on scope or policy changes. Only the filter query
+    // revalidates on focus, so a previously selected IP cannot be resent first.
+    const options = {
+        enabled: checked && (!showIps || !ipAddress.trim() || !!ip),
+        staleTime: QUERY_STALE_TIME,
+        gcTime: 0,
+        refetchOnWindowFocus: false,
+        refetchOnReconnect: false,
+        retry: false,
+    };
+    const key = [scope, baseParams, showIps ? filtersQuery.dataUpdatedAt : null];
     const summaryQuery = useQuery({
-        queryKey: [
-            "insights",
-            "summary",
-            baseParams.start_time,
-            baseParams.end_time,
-            deploymentId,
-            debouncedIpAddress,
-            status,
-            deploymentType,
-        ],
-        queryFn: () => insightsService.getSummary(baseParams),
-        staleTime: QUERY_STALE_TIME,
+        ...options,
+        queryKey: ["insights", "summary", ...key],
+        queryFn: ({ signal }) => insightsService.getSummary(baseParams, signal),
     });
-
     const timeseriesQuery = useQuery({
-        queryKey: [
-            "insights",
-            "timeseries",
-            baseParams.start_time,
-            baseParams.end_time,
-            deploymentId,
-            debouncedIpAddress,
-            status,
-            granularity,
-            deploymentType,
-        ],
-        queryFn: () => insightsService.getTimeseries({ ...baseParams, granularity }),
-        staleTime: QUERY_STALE_TIME,
+        ...options,
+        queryKey: ["insights", "timeseries", ...key, granularity],
+        queryFn: ({ signal }) => insightsService.getTimeseries({ ...baseParams, granularity }, signal),
     });
-
     const topIpsQuery = useQuery({
-        queryKey: [
-            "insights",
-            "top-ips",
-            baseParams.start_time,
-            baseParams.end_time,
-            deploymentId,
-            debouncedIpAddress,
-            status,
-            deploymentType,
-        ],
-        queryFn: () => insightsService.getTopIps(baseParams),
-        staleTime: QUERY_STALE_TIME,
+        ...options,
+        enabled: options.enabled && showIps,
+        queryKey: ["insights", "top-ips", ...key],
+        queryFn: ({ signal }) => insightsService.getTopIps(baseParams, signal),
     });
-
     const topModelsQuery = useQuery({
-        queryKey: [
-            "insights",
-            "top-models",
-            baseParams.start_time,
-            baseParams.end_time,
-            deploymentId,
-            debouncedIpAddress,
-            status,
-            deploymentType,
-        ],
-        queryFn: () => insightsService.getTopModels(baseParams),
-        staleTime: QUERY_STALE_TIME,
+        ...options,
+        queryKey: ["insights", "top-models", ...key],
+        queryFn: ({ signal }) => insightsService.getTopModels(baseParams, signal),
     });
-
     const logsQuery = useQuery({
-        queryKey: [
-            "insights",
-            "logs",
-            baseParams.start_time,
-            baseParams.end_time,
-            deploymentId,
-            debouncedIpAddress,
-            debouncedRequestId,
-            status,
-            page,
-            pageSize,
-            deploymentType,
-        ],
-        // Only the logs list can be searched by request ID; the totals and charts cannot.
-        queryFn: () =>
-            insightsService.getLogs({
+        ...options,
+        queryKey: ["insights", "logs", ...key, debouncedRequestId, page, pageSize],
+        queryFn: async ({ signal }) => {
+            const data = await insightsService.getLogs({
                 ...baseParams,
                 request_id: debouncedRequestId || undefined,
                 limit: pageSize,
                 offset: (page - 1) * pageSize,
-            }),
-        staleTime: QUERY_STALE_TIME,
+            }, signal);
+            // Older gateways can return IPs even without advertising the setting.
+            if (showIps) return data;
+            return { ...data, items: data.items.map(log => ({ ...log, ip_address: null })) };
+        },
     });
 
     const summary = summaryQuery.data;
     const timeseries = timeseriesQuery.data;
-    const logs = logsQuery.data;
-    const filters = filtersQuery.data;
+    const logs = logsQuery.isError ? undefined : logsQuery.data;
+    const failedReports = [summaryQuery, timeseriesQuery, topModelsQuery, ...(showIps ? [topIpsQuery] : [])]
+        .filter(query => query.isError);
 
     const isEmbedding = deploymentType === "embedding";
     const filteredDeployments = useMemo(() => {
@@ -361,9 +347,6 @@ export default function Insights() {
         const totalPrompt = chartData.reduce((sum, item) => sum + item.prompt_tokens, 0);
         const totalCompletion = chartData.reduce((sum, item) => sum + item.completion_tokens, 0);
         const avgReqPerBucket = totalRequests / totalBuckets;
-        const avgLatencyAcrossBuckets =
-            chartData.reduce((sum, item) => sum + item.avg_latency_ms, 0) / totalBuckets;
-
         const peakRequestsBucket = chartData.reduce(
             (acc, item) => (item.requests > acc.requests ? item : acc),
             chartData[0] || { label: "-", requests: 0 }
@@ -385,7 +368,6 @@ export default function Insights() {
             totalPrompt,
             totalCompletion,
             avgReqPerBucket,
-            avgLatencyAcrossBuckets,
             peakRequestsBucket,
             slowestLatencyBucket,
             fastestLatencyBucket,
@@ -396,14 +378,14 @@ export default function Insights() {
     const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
 
     const isInitialLoading =
+        !options.enabled ||
         summaryQuery.isLoading ||
         timeseriesQuery.isLoading ||
         topIpsQuery.isLoading ||
-        topModelsQuery.isLoading ||
-        logsQuery.isLoading;
+        topModelsQuery.isLoading;
     const hasNoData = (summary?.totals.requests ?? 0) === 0 && !isInitialLoading;
 
-    const hasActiveFilters = deploymentId !== "" || ipAddress !== "" || requestId !== "" || status !== "all";
+    const hasActiveFilters = deploymentId !== "" || (showIps && ipAddress !== "") || requestId !== "" || status !== "all";
 
     const clearFilters = useCallback(() => {
         dispatch({ type: 'CLEAR_FILTERS' });
@@ -411,13 +393,13 @@ export default function Insights() {
 
     const exportLogsToCSV = useCallback(() => {
         if (!logs?.items.length) return;
-        const headers = ["Timestamp", "Request ID", "Deployment ID", "Model", "IP Address", "Prompt Tokens", "Completion Tokens", "Total Tokens", "Latency (ms)", "Status"];
+        const headers = ["Timestamp", "Request ID", "Deployment ID", "Model", ...(showIps ? ["IP Address"] : []), "Prompt Tokens", "Completion Tokens", "Total Tokens", "Latency (ms)", "Status"];
         const rows = logs.items.map((log) => [
             log.created_at,
             log.request_id || "",
             log.deployment_id,
             log.model,
-            log.ip_address || "",
+            ...(showIps ? [log.ip_address || ""] : []),
             log.prompt_tokens,
             log.completion_tokens,
             log.total_tokens,
@@ -431,15 +413,12 @@ export default function Insights() {
         link.download = `insights-logs-${new Date().toISOString().split("T")[0]}.csv`;
         link.click();
         URL.revokeObjectURL(link.href);
-    }, [logs]);
+    }, [logs, showIps]);
 
     return (
         <div className="space-y-6">
             <div className="flex flex-col gap-1">
-                <h1 className="text-2xl font-bold tracking-tight">Insights</h1>
-                <p className="text-muted-foreground">
-                    Analytics from {isEmbedding ? "embedding" : "inference"} logs across your organization.
-                </p>
+                <h1 className="text-2xl font-semibold tracking-tight">Usage</h1>
             </div>
 
             <div className="flex border-b">
@@ -476,10 +455,18 @@ export default function Insights() {
             </div>
 
             <div className="rounded-xl border bg-card p-4">
-                <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-6">
+                {checked && !filters && (
+                    <p role="status" className="mb-3 text-sm text-muted-foreground">
+                        Some filters are unavailable.{" "}
+                        <button type="button" className="underline" onClick={() => void filtersQuery.refetch()}>Retry</button>
+                    </p>
+                )}
+                <div className={cn("grid gap-3 md:grid-cols-2", timePreset === "custom"
+                    ? showIps ? "lg:grid-cols-6" : "lg:grid-cols-5"
+                    : showIps ? "lg:grid-cols-4" : "md:grid-cols-3")}>
                     <div className="space-y-1">
                         <label htmlFor="insight-time-preset" className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Time range</label>
-                        <select
+                        <Select
                             id="insight-time-preset"
                             name="timePreset"
                             value={timePreset}
@@ -487,7 +474,6 @@ export default function Insights() {
                                 dispatch({ type: 'SET_FIELD', field: 'timePreset', value: e.target.value as TimePreset });
                                 dispatch({ type: 'SET_FIELD', field: 'page', value: 1 });
                             }}
-                            className="h-9 w-full rounded-md border bg-background px-3 text-sm"
                         >
                             <option value="30m">Last 30 mins</option>
                             <option value="1h">Last 1 hour</option>
@@ -496,7 +482,7 @@ export default function Insights() {
                             <option value="7d">Last 7 days</option>
                             <option value="30d">Last 30 days</option>
                             <option value="custom">Custom</option>
-                        </select>
+                        </Select>
                     </div>
 
                     {timePreset === "custom" && (
@@ -534,7 +520,7 @@ export default function Insights() {
 
                     <div className="space-y-1">
                         <label htmlFor="insight-deployment-id" className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Deployment</label>
-                        <select
+                        <Select
                             id="insight-deployment-id"
                             name="deploymentId"
                             value={deploymentId}
@@ -542,7 +528,6 @@ export default function Insights() {
                                 dispatch({ type: 'SET_FIELD', field: 'deploymentId', value: e.target.value });
                                 dispatch({ type: 'SET_FIELD', field: 'page', value: 1 });
                             }}
-                            className="h-9 w-full rounded-md border bg-background px-3 text-sm"
                         >
                             <option value="">All {isEmbedding ? "embedding" : "inference"} deployments</option>
                             {filteredDeployments.map((deployment) => (
@@ -550,12 +535,12 @@ export default function Insights() {
                                     {deployment.model_name} ({(deployment.id || "").slice(0, 8)})
                                 </option>
                             ))}
-                        </select>
+                        </Select>
                     </div>
 
                     <div className="space-y-1">
                         <label htmlFor="insight-status" className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Status</label>
-                        <select
+                        <Select
                             id="insight-status"
                             name="status"
                             value={status}
@@ -563,39 +548,40 @@ export default function Insights() {
                                 dispatch({ type: 'SET_FIELD', field: 'status', value: e.target.value as InsightsStatus });
                                 dispatch({ type: 'SET_FIELD', field: 'page', value: 1 });
                             }}
-                            className="h-9 w-full rounded-md border bg-background px-3 text-sm"
                         >
                             {(filters?.status_options || ["all", "success", "error"]).map((option) => (
                                 <option key={option} value={option}>
                                     {option[0].toUpperCase() + option.slice(1)}
                                 </option>
                             ))}
-                        </select>
+                        </Select>
                     </div>
 
-                    <div className="space-y-1">
-                        <label htmlFor="insight-ip-address" className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">IP Address</label>
-                        <input
-                            id="insight-ip-address"
-                            name="ipAddress"
-                            type="text"
-                            list="insights-ip-options"
-                            value={ipAddress}
-                            onChange={(e) => {
-                                dispatch({ type: 'SET_FIELD', field: 'ipAddress', value: e.target.value });
-                                dispatch({ type: 'SET_FIELD', field: 'page', value: 1 });
-                            }}
-                            placeholder="All IPs"
-                            autoComplete="off"
-                            spellCheck={false}
-                            className="h-9 w-full rounded-md border bg-background px-3 text-sm"
-                        />
-                        <datalist id="insights-ip-options">
-                            {(filters?.ip_addresses || []).map((ipOption) => (
-                                <option key={ipOption} value={ipOption} />
-                            ))}
-                        </datalist>
-                    </div>
+                    {showIps && (
+                        <div className="space-y-1">
+                            <label htmlFor="insight-ip-address" className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">IP Address</label>
+                            <input
+                                id="insight-ip-address"
+                                name="ipAddress"
+                                type="text"
+                                list="insights-ip-options"
+                                value={ipAddress}
+                                onChange={(e) => {
+                                    dispatch({ type: 'SET_FIELD', field: 'ipAddress', value: e.target.value });
+                                    dispatch({ type: 'SET_FIELD', field: 'page', value: 1 });
+                                }}
+                                placeholder="All IPs"
+                                autoComplete="off"
+                                spellCheck={false}
+                                className="h-9 w-full rounded-md border bg-background px-3 text-sm"
+                            />
+                            <datalist id="insights-ip-options">
+                                {(filters?.ip_addresses || []).map((ipOption) => (
+                                    <option key={ipOption} value={ipOption} />
+                                ))}
+                            </datalist>
+                        </div>
+                    )}
                 </div>
                 {hasActiveFilters && (
                     <div className="mt-3 flex justify-end">
@@ -611,53 +597,35 @@ export default function Insights() {
                 )}
             </div>
 
-            <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-5">
-                <MetricCard
-                    icon={Activity}
-                    title="Requests"
-                    value={isInitialLoading ? "…" : formatNumber(summary?.totals.requests || 0, 0)}
-                    subtitle={`${formatNumber(summary?.totals.successful_requests || 0, 0)} successful`}
-                />
-                <MetricCard
-                    icon={TrendingUp}
-                    title="Success Rate"
-                    value={isInitialLoading ? "…" : `${formatNumber(summary?.totals.success_rate || 0)}%`}
-                    subtitle={`${formatNumber(summary?.totals.failed_requests || 0, 0)} failed`}
-                />
-                <MetricCard
-                    icon={Layers3}
-                    title={isEmbedding ? "Total Tokens" : "Total Tokens"}
-                    value={isInitialLoading ? "…" : formatNumber(summary?.totals.total_tokens || 0, 0)}
-                    subtitle={isEmbedding
-                        ? `${formatNumber(summary?.totals.prompt_tokens || 0, 0)} tokens processed`
-                        : `In ${formatNumber(summary?.totals.prompt_tokens || 0, 0)} / Out ${formatNumber(summary?.totals.completion_tokens || 0, 0)}`
-                    }
-                />
-                <MetricCard
-                    icon={Gauge}
-                    title="Avg Latency"
-                    value={isInitialLoading ? "…" : `${formatNumber(summary?.latency_ms.avg || 0)} ms`}
-                    subtitle={
-                        // ttft_ms is guarded as well as summary: it is a new
-                        // field, so a response from an older backend has none.
-                        isEmbedding || !summary?.ttft_ms?.samples
-                            ? `${formatNumber(summary?.throughput.requests_per_minute || 0)} req/min (active time)`
-                            : `TTFT ${formatNumber(summary.ttft_ms.avg)} ms over ${formatNumber(summary.ttft_ms.samples, 0)} streamed`
-                    }
-                />
-                <MetricCard
-                    icon={Zap}
-                    title={isEmbedding ? "Avg Req/min" : "Avg Token/s"}
-                    value={isInitialLoading ? "…" : isEmbedding
-                        ? formatNumber(summary?.throughput.requests_per_minute || 0, 0)
-                        : formatNumber(summary?.throughput.avg_tokens_per_second || 0)
-                    }
-                    subtitle={isEmbedding
-                        ? `${formatNumber(summary?.totals.requests || 0, 0)} total requests`
-                        : `${formatNumber(summary?.throughput.tokens_per_second || 0)} tok/s overall`
-                    }
-                />
-            </div>
+            {failedReports.length ? (
+                <div className="border p-4 text-sm" role="alert">
+                    Usage report unavailable.{" "}
+                    <button className="underline" onClick={() => failedReports.forEach(query => void query.refetch())}>Retry report</button>
+                </div>
+            ) : <>
+            {summary && (
+                <div className={cn("grid gap-3 sm:grid-cols-2", isEmbedding ? "xl:grid-cols-4" : "md:grid-cols-3 xl:grid-cols-6")}>
+                    <MetricCard icon={Activity} title="Requests" value={formatNumber(summary.totals.requests, 0)}
+                        subtitle={`${formatNumber(summary.totals.successful_requests, 0)} successful`} />
+                    <MetricCard icon={TrendingUp} title="Success rate"
+                        value={summary.totals.requests ? `${formatNumber(summary.totals.success_rate, 3)}%` : "—"}
+                        subtitle={`${formatNumber(summary.totals.failed_requests, 0)} failed`} />
+                    <MetricCard icon={Layers3} title="Tokens" value={formatNumber(summary.totals.total_tokens, 0)}
+                        subtitle={isEmbedding ? "Processed" : `${formatNumber(summary.totals.prompt_tokens, 0)} in · ${formatNumber(summary.totals.completion_tokens, 0)} out`} />
+                    <MetricCard icon={Gauge} title="Response time"
+                        value={summary.latency_ms.samples ? `${formatNumber(summary.latency_ms.avg)} ms` : "—"}
+                        subtitle="Average duration" />
+                    {!isEmbedding && <>
+                        <MetricCard icon={MessageSquare} title="First token"
+                            value={summary.ttft_ms?.samples ? `${formatNumber(summary.ttft_ms.avg)} ms` : "—"}
+                            subtitle={`Average over ${formatNumber(summary.ttft_ms?.samples || 0, 0)} streams`} />
+                        <MetricCard icon={Zap} title="Tokens / sec"
+                            value={summary.totals.completion_tokens ? formatNumber(summary.throughput.avg_tokens_per_second) : "—"}
+                            subtitle="Average per request" />
+                    </>}
+                </div>
+            )}
+            {summary && status === "all" && !ip && <ServiceTargets summary={summary} streams={!isEmbedding} />}
 
             {isInitialLoading && (
                 <div className="grid gap-4 lg:grid-cols-2">
@@ -677,7 +645,7 @@ export default function Insights() {
             {!isInitialLoading && !hasNoData && (
                 <>
                     <div className="grid gap-4 lg:grid-cols-2">
-                        <ChartCard title="Request Quality" subtitle="Successful vs failed requests per bucket">
+                        <ChartCard title="Request outcomes">
                             <ChartLegend
                                 items={[
                                     { label: "Successful", colorClass: "bg-green-600" },
@@ -698,7 +666,7 @@ export default function Insights() {
                             />
                         </ChartCard>
 
-                        <ChartCard title="Request Volume" subtitle={`${granularity === "hour" ? "Hourly" : "Daily"} requests`}>
+                        <ChartCard title="Requests over time" subtitle={`${granularity === "hour" ? "Hourly" : "Daily"} requests`}>
                             <ChartLegend items={[{ label: "Requests", colorClass: "bg-ember-600" }]} />
                             <Suspense fallback={<Skeleton className="h-[260px] w-full" />}>
                                 <RequestVolumeChart data={chartData} />
@@ -706,7 +674,7 @@ export default function Insights() {
                             <ChartSummary
                                 items={[
                                     `Total: ${formatNumber(chartTotals.totalRequests, 0)}`,
-                                    `Avg per bucket: ${formatNumber(chartTotals.avgReqPerBucket, 1)}`,
+                                    `Average per ${granularity}: ${formatNumber(chartTotals.avgReqPerBucket, 1)}`,
                                     `Peak: ${peakBucketText(
                                         chartTotals.peakRequestsBucket.label,
                                         chartTotals.peakRequestsBucket.requests
@@ -725,8 +693,8 @@ export default function Insights() {
                         </ChartCard>
                     </div>
 
-                    <div className="grid gap-4 lg:grid-cols-2">
-                        <ChartCard title="Requests by Model" subtitle="Distribution of traffic across models">
+                    <div className={cn("grid gap-4", showIps && "lg:grid-cols-2")}>
+                        <ChartCard title="Requests by model">
                             <Suspense fallback={<Skeleton className="h-[260px] w-full" />}>
                                 <ModelDistributionChart data={topModelsQuery.data?.items || []} />
                             </Suspense>
@@ -739,28 +707,29 @@ export default function Insights() {
                             />
                         </ChartCard>
 
-                        <ChartCard title="Top IPs by Traffic" subtitle="Top active clients by request volume">
-                            <ChartLegend items={[{ label: "Requests", colorClass: "bg-purple-600" }]} />
-                            <Suspense fallback={<Skeleton className="h-[260px] w-full" />}>
-                                <TrafficByIpChart data={topIpsQuery.data?.items || []} />
-                            </Suspense>
-                            <ChartSummary
-                                items={[
-                                    `Unique IPs: ${topIpsQuery.data?.items.length || 0}`,
-                                    `Top IP: ${topIpsQuery.data?.items[0]
-                                        ? `${topIpsQuery.data.items[0].ip_address} (${formatNumber(
-                                            topIpsQuery.data.items[0].requests
-                                        )})`
-                                        : "-"
-                                    }`,
-                                ]}
-                            />
-                        </ChartCard>
+                        {showIps && (
+                            <ChartCard title="Top IPs by Traffic" subtitle="Top active clients by request volume">
+                                <ChartLegend items={[{ label: "Requests", colorClass: "bg-purple-600" }]} />
+                                <Suspense fallback={<Skeleton className="h-[260px] w-full" />}>
+                                    <TrafficByIpChart data={topIpsQuery.data?.items || []} />
+                                </Suspense>
+                                <ChartSummary
+                                    items={[
+                                        `Unique IPs: ${topIpsQuery.data?.items.length || 0}`,
+                                        `Top IP: ${topIpsQuery.data?.items[0]
+                                            ? `${topIpsQuery.data.items[0].ip_address} (${formatNumber(
+                                                topIpsQuery.data.items[0].requests
+                                            )})`
+                                            : "-"
+                                        }`,
+                                    ]}
+                                />
+                            </ChartCard>
+                        )}
                     </div>
 
                     <ChartCard
-                        title="Average Latency Trend"
-                        subtitle="Average total request latency over time"
+                        title="Average response time"
                     >
                         <ChartLegend items={[{ label: "Avg Latency (ms)", colorClass: "bg-sky-500" }]} />
                         <ResponsiveContainer width="100%" height={300}>
@@ -773,7 +742,7 @@ export default function Insights() {
                                 <Line
                                     type="monotone"
                                     dataKey="avg_latency_ms"
-                                    stroke="#0ea5e9"
+                                    stroke="hsl(var(--foreground))"
                                     strokeWidth={2}
                                     dot={false}
                                     name="Avg Latency (ms)"
@@ -782,7 +751,7 @@ export default function Insights() {
                         </ResponsiveContainer>
                         <ChartSummary
                             items={[
-                                `Avg across buckets: ${formatNumber(chartTotals.avgLatencyAcrossBuckets)} ms`,
+                                `Average: ${formatNumber(summary?.latency_ms.avg || 0)} ms`,
                                 `Fastest: ${peakBucketText(
                                     chartTotals.fastestLatencyBucket.label,
                                     chartTotals.fastestLatencyBucket.avg_latency_ms,
@@ -799,19 +768,16 @@ export default function Insights() {
 
                     <div className="rounded-xl border bg-card shadow-sm overflow-hidden">
                         <div className="border-b px-4 py-3">
-                            <h3 className="font-semibold">Trend Breakdown</h3>
-                            <p className="text-xs text-muted-foreground">
-                                Exact values per time bucket for quick interpretation.
-                            </p>
+                            <h3 className="font-semibold">{granularity === "hour" ? "Hourly" : "Daily"} totals</h3>
                         </div>
                         <div className="overflow-x-auto">
                             <table className="w-full min-w-[760px] text-sm">
                                 <thead className="bg-muted/40 text-muted-foreground">
                                     <tr>
-                                        <th className="px-4 py-3 text-left font-medium">Bucket</th>
+                                        <th className="px-4 py-3 text-left font-medium">Time</th>
                                         <th className="px-4 py-3 text-left font-medium">Requests</th>
                                         <th className="px-4 py-3 text-left font-medium">Success %</th>
-                                        <th className="px-4 py-3 text-left font-medium">Avg Latency</th>
+                                        <th className="px-4 py-3 text-left font-medium">Response time</th>
                                         <th className="px-4 py-3 text-left font-medium">Total Tokens</th>
                                     </tr>
                                 </thead>
@@ -834,18 +800,11 @@ export default function Insights() {
                 </>
             )}
 
-            <div className="rounded-xl border bg-card shadow-sm overflow-hidden">
-                <div className="border-b px-4 py-3 flex items-start justify-between">
-                    <div>
-                        <h3 className="font-semibold">Detailed {isEmbedding ? "Embedding" : "Inference"} Logs</h3>
-                        <p className="text-xs text-muted-foreground">
-                            {isEmbedding
-                                ? `${formatNumber(summary?.throughput.requests_per_minute || 0, 0)} req/min avg`
-                                : `Avg token speed: ${formatNumber(summary?.throughput.avg_tokens_per_second || 0)} tok/s | Overall token speed: ${formatNumber(summary?.throughput.tokens_per_second || 0)} tok/s`
-                            }
-                        </p>
-                    </div>
-                    <div className="flex items-center gap-2">
+            </>}
+            <div className="border bg-card overflow-hidden">
+                <div className="border-b px-4 py-3 flex flex-wrap gap-3 items-center justify-between">
+                    <h3 className="font-semibold">Request history</h3>
+                    <div className="flex flex-wrap items-center gap-2">
                         <input
                             id="insight-request-id"
                             aria-label="Find a request by its ID"
@@ -882,7 +841,7 @@ export default function Insights() {
                                 <th className="px-4 py-3 text-left font-medium">Request ID</th>
                                 <th className="px-4 py-3 text-left font-medium">Deployment</th>
                                 <th className="px-4 py-3 text-left font-medium">Model</th>
-                                <th className="px-4 py-3 text-left font-medium">IP</th>
+                                {showIps && <th className="px-4 py-3 text-left font-medium">IP</th>}
                                 <th className="px-4 py-3 text-left font-medium">{isEmbedding ? "Tokens" : "Tokens (In/Out)"}</th>
                                 <th className="px-4 py-3 text-left font-medium">Latency</th>
                                 <th className="px-4 py-3 text-left font-medium">Status</th>
@@ -902,7 +861,7 @@ export default function Insights() {
                                         {String(log.deployment_id).slice(0, 8)}…
                                     </td>
                                     <td className="px-4 py-3">{log.model}</td>
-                                    <td className="px-4 py-3 font-mono text-xs">{log.ip_address || "-"}</td>
+                                    {showIps && <td className="px-4 py-3 font-mono text-xs">{log.ip_address || "-"}</td>}
                                     <td className="px-4 py-3 font-mono text-xs">
                                         {isEmbedding
                                             ? formatNumber(log.total_tokens, 0)
@@ -928,9 +887,15 @@ export default function Insights() {
                                     </td>
                                 </tr>
                             ))}
-                            {!logsQuery.isLoading && (logs?.items.length || 0) === 0 && (
+                            {logsQuery.isError && (
+                                <tr><td colSpan={showIps ? 8 : 7} role="alert" className="p-4">
+                                    Request history unavailable.{" "}
+                                    <button className="underline" onClick={() => void logsQuery.refetch()}>Retry history</button>
+                                </td></tr>
+                            )}
+                            {options.enabled && !logsQuery.isError && !logsQuery.isLoading && (logs?.items.length || 0) === 0 && (
                                 <tr>
-                                    <td colSpan={8} className="px-4 py-8 text-center text-muted-foreground">
+                                    <td colSpan={showIps ? 8 : 7} className="px-4 py-8 text-center text-muted-foreground">
                                         {debouncedRequestId
                                             ? "No log with this request ID in the selected time range."
                                             : "No logs found for the selected filters."}
@@ -973,10 +938,10 @@ function MetricCard({
     return (
         <div className="rounded-xl border bg-card p-4 shadow-sm">
             <div className="mb-3 flex items-center justify-between">
-                <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{title}</span>
+                <span className="text-sm font-medium">{title}</span>
                 <Icon className="h-4 w-4 text-ember-500" />
             </div>
-            <div className="text-2xl font-bold">{value}</div>
+            <div className="text-xl font-semibold tabular-nums break-words">{value}</div>
             <div className="mt-1 text-xs text-muted-foreground">{subtitle}</div>
         </div>
     );
@@ -998,7 +963,6 @@ function ChartCard({
                     <h3 className="font-semibold">{title}</h3>
                     {subtitle && <p className="text-xs text-muted-foreground">{subtitle}</p>}
                 </div>
-                <Clock3 className="h-4 w-4 text-muted-foreground" />
             </div>
             {children}
         </div>

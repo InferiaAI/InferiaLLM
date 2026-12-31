@@ -1,0 +1,86 @@
+# Apply in the web namespace. Permit trusted Prometheus scrapes in site policy.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: inferia-gateway
+  labels:
+    app.kubernetes.io/part-of: inferia
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: inferia-web
+  podMetricsEndpoints:
+    - port: web
+      path: /inf/metrics
+      interval: 15s
+      scrapeTimeout: 5s
+      relabelings:
+        - action: replace
+          targetLabel: inferia_gateway
+          replacement: web
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: inferia-gateway
+  labels:
+    app.kubernetes.io/part-of: inferia
+spec:
+  groups:
+    - name: inferia.gateway
+      rules:
+        - alert: InferiaGatewayScrapeFailed
+          expr: up{inferia_gateway="web"} == 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: 'Gateway metrics unavailable on {{ $labels.namespace }}/{{ $labels.pod }}'
+            description: 'Check web pod readiness, the /inf/metrics path and network policies at both ends.'
+        - alert: InferiaGatewayQueueBacklog
+          expr: sum by (namespace, deployment) (inferia_upstream_queued_requests{inferia_gateway="web"}) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: 'Gateway admission queue persists for {{ $labels.deployment }}'
+            description: 'Compare gateway concurrency limits, edge 429s and engine queue depth before adding GPU capacity.'
+        # Fraction of observed streams with a first token inside the 2s bucket.
+        - alert: InferiaGatewaySlowFirstToken
+          expr: |
+            sum by (namespace, deployment) (
+              increase(inferia_inference_ttft_seconds_bucket{inferia_gateway="web",le=~"2([.]0)?"}[5m])
+            ) /
+            sum by (namespace, deployment) (
+              increase(inferia_inference_ttft_seconds_count{inferia_gateway="web"}[5m])
+            ) < 0.95
+            and
+            sum by (namespace, deployment) (
+              increase(inferia_inference_ttft_seconds_count{inferia_gateway="web"}[5m])
+            ) >= 20
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: 'Fewer than 95% of observed streams reach first token within 2s on {{ $labels.deployment }}'
+            description: 'Compare vLLM first-token latency and check admission delays, upstream connectivity and buffering.'
+        # Diagnostic ratio among logged 2xx and 5xx completions. Measure SLA
+        # availability separately at the edge, including failed streams.
+        - alert: InferiaGatewayServerErrors
+          expr: |
+            sum by (namespace, deployment) (
+              increase(inferia_inference_requests_total{inferia_gateway="web",status_code=~"5.."}[5m])
+            ) /
+            sum by (namespace, deployment) (
+              increase(inferia_inference_requests_total{inferia_gateway="web",status_code=~"[25].."}[5m])
+            ) > 0.01
+            and
+            sum by (namespace, deployment) (
+              increase(inferia_inference_requests_total{inferia_gateway="web",status_code=~"[25].."}[5m])
+            ) >= 100
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: 'Observed gateway server errors exceed 1% on {{ $labels.deployment }}'
+            description: 'Check the edge error rate and affected upstream readiness. Route traffic back if a rollout caused the regression.'

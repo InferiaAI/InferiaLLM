@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from typing import Optional
-from jose import JWTError, jwt
+import jwt
 from fastapi import HTTPException, status
 from sqlalchemy.future import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -81,7 +81,10 @@ class AuthService:
     def decode_token(self, token: str, expected_type: Optional[str] = None) -> TokenPayload:
         """Decode and validate JWT token."""
         try:
-            payload = jwt.decode(token, self.secret_key, algorithms=[self.algorithm])
+            payload = jwt.decode(
+                token, self.secret_key, algorithms=[self.algorithm],
+                options={"require": ["sub", "type", "exp", "iat"]},
+            )
             token_payload = TokenPayload(
                 sub=payload.get("sub"),
                 exp=payload.get("exp"),
@@ -98,7 +101,7 @@ class AuthService:
                     headers={"WWW-Authenticate": "Bearer"},
                 )
             return token_payload
-        except JWTError:
+        except (jwt.PyJWTError, ValueError, TypeError):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid token",

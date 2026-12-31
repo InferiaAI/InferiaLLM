@@ -120,6 +120,7 @@ async def test_creates_org_with_idp_name():
     org = added[0]
     assert org.id == ORG_ID
     assert org.name == "Acme Corp"
+    assert org.log_payloads is False
     membership = added[1]
     assert membership.user_id == "u1"
     assert membership.org_id == ORG_ID

@@ -1,3 +1,4 @@
+import { lazy } from "react";
 import {
   createBrowserRouter,
   RouterProvider,
@@ -12,36 +13,46 @@ import Register from "@/pages/Register";
 import AcceptInvite from "@/pages/AcceptInvite";
 import Setup2FA from "@/pages/Auth/Setup2FA";
 import Overview from "@/pages/Overview";
-import Insights from "@/pages/Insights";
 import NotFound from "@/pages/NotFound";
 
-import Deployments from "@/pages/Deployments";
-import NewDeployment from "@/pages/NewDeployment";
-import DeploymentDetail from "@/pages/DeploymentDetail";
-import ApiKeys from "@/pages/ApiKeys";
-import Roles from "@/pages/Settings/Roles";
-import Users from "@/pages/Settings/Users";
-import Organization from "@/pages/Settings/Organization";
-import AuditLogs from "@/pages/Settings/AuditLogs";
-import Security from "@/pages/Settings/Security";
-import ProviderCategories from "@/pages/Settings/Providers/ProviderCategories";
-import ProviderList from "@/pages/Settings/Providers/ProviderList";
-import ProviderConfigPage from "@/pages/Settings/Providers/ProviderConfig";
-import Status from "@/pages/Status";
-import Sandbox from "@/pages/Sandbox";
-import Workflows from "@/pages/Workflows";
-import Models from "@/pages/Models";
-import NewModel from "@/pages/NewModel";
-import Pools from "@/pages/Compute/Pools";
-import PoolDetail from "@/pages/Compute/PoolDetail";
-import NewPool from "@/pages/Compute/NewPool";
-import ExtensionPage from "@/pages/ExtensionPage";
-import { AuthProvider, useAuth } from "@/context/AuthContext";
+import { useAuth } from "@/context/AuthContext";
+import { AuthProvider } from "@/context/AuthProvider";
 import { ThemeProvider } from "@/components/theme-provider";
 import { Toaster } from "sonner";
 import { PermissionGuard } from "@/components/PermissionGuard";
 import { ExternalIdentityGuard } from "@/components/ExternalIdentityGuard";
 import { useTokenFragmentConsumer } from "@/hooks/useTokenFragmentConsumer";
+
+// Download editors and provider integrations only when their route is opened.
+const Insights = lazy(() => import("@/pages/Insights"));
+const Distribution = lazy(() => import("@/pages/Distribution"));
+const Capacity = lazy(() => import("@/pages/Compute/Capacity"));
+const Guide = lazy(() => import("@/pages/Guide"));
+const Deployments = lazy(() => import("@/pages/Deployments"));
+const NewDeployment = lazy(() => import("@/pages/NewDeployment"));
+const DeploymentDetail = lazy(() => import("@/pages/DeploymentDetail"));
+const ApiKeys = lazy(() => import("@/pages/ApiKeys"));
+const Roles = lazy(() => import("@/pages/Settings/Roles"));
+const Users = lazy(() => import("@/pages/Settings/Users"));
+const Organization = lazy(() => import("@/pages/Settings/Organization"));
+const AuditLogs = lazy(() => import("@/pages/Settings/AuditLogs"));
+const Security = lazy(() => import("@/pages/Settings/Security"));
+const ProviderCategories = lazy(() => import("@/pages/Settings/Providers/ProviderCategories"));
+const ProviderList = lazy(() => import("@/pages/Settings/Providers/ProviderList"));
+const ProviderConfigPage = lazy(() => import("@/pages/Settings/Providers/ProviderConfig"));
+const Status = lazy(() => import("@/pages/Status"));
+const Sandbox = lazy(() => import("@/pages/Sandbox"));
+const MultiModel = lazy(() => import("@/pages/MultiModel"));
+const Models = lazy(() => import("@/pages/Models"));
+const Pools = lazy(() => import("@/pages/Compute/Pools"));
+const PoolDetail = lazy(() => import("@/pages/Compute/PoolDetail"));
+const NewPool = lazy(() => import("@/pages/Compute/NewPool"));
+const ExtensionPage = lazy(() => import("@/pages/ExtensionPage"));
+
+function DistributionRoute() {
+  const { isSuperadmin } = useAuth();
+  return isSuperadmin ? <ExternalIdentityGuard><Distribution /></ExternalIdentityGuard> : <Navigate to="/dashboard" replace />;
+}
 
 function RequireAuth() {
   const { isAuthenticated, isLoading } = useAuth();
@@ -84,6 +95,8 @@ const router = createBrowserRouter([
       {
         element: <DashboardLayout />,
         children: [
+          { path: "guide", element: <Guide /> },
+          { path: "distribution", element: <DistributionRoute /> },
           {
             element: <PermissionGuard permission="organization:view" />,
             children: [
@@ -96,6 +109,10 @@ const router = createBrowserRouter([
           {
             element: <PermissionGuard permission="deployment:list" />,
             children: [
+              {
+                path: "capacity",
+                element: <Capacity />,
+              },
               {
                 path: "insights",
                 element: <Insights />,
@@ -110,8 +127,12 @@ const router = createBrowserRouter([
                 element: <Sandbox />,
               },
               {
+                path: "multi-model",
+                element: <MultiModel />,
+              },
+              {
                 path: "workflows",
-                element: <Workflows />,
+                element: <Navigate to="/dashboard/multi-model" replace />,
               },
               {
                 path: "deployments",
@@ -167,12 +188,7 @@ const router = createBrowserRouter([
             element: <PermissionGuard permission="model:list" />,
             children: [
               { path: "models", element: <Models /> },
-            ],
-          },
-          {
-            element: <PermissionGuard permission="model:add" />,
-            children: [
-              { path: "models/new", element: <NewModel /> },
+              { path: "models/new", element: <Navigate to="/dashboard/models" replace /> },
             ],
           },
           {
@@ -248,14 +264,13 @@ const router = createBrowserRouter([
 
 function App() {
   // Consume `#access_token=<jwt>` left by the gateway's /auth/callback redirect
-  // BEFORE AuthProvider's init effect reads the in-memory token. This runs
-  // before AuthProvider mounts because hooks fire top-down.
+  // before AuthProvider's passive effect reads the in-memory token.
   useTokenFragmentConsumer();
 
   return (
     <AuthProvider>
-      <ThemeProvider defaultTheme="system" storageKey="vite-ui-theme">
-        <Toaster position="top-center" richColors />
+      <ThemeProvider defaultTheme="light" storageKey="vite-ui-theme">
+        <Toaster position="top-center" toastOptions={{ style: { borderRadius: 0, background: "hsl(var(--card))", color: "hsl(var(--foreground))", borderColor: "hsl(var(--border))" } }} />
         <RouterProvider router={router} />
       </ThemeProvider>
     </AuthProvider>

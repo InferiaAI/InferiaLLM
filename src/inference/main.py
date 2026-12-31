@@ -11,6 +11,7 @@ def start_api():
         reload=settings.reload,
         workers=settings.workers,
         log_level=settings.log_level.lower(),
+        access_log=False,
     )
 
 

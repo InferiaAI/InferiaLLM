@@ -1,0 +1,44 @@
+name: Build and check a local image
+description: Gate the exact runtime image before any registry login or upload.
+inputs:
+  local-tag:
+    description: Isolated local name for the scanned candidate
+    default: inferia-local:checked
+  context:
+    description: Docker build context
+    default: "."
+  file:
+    description: Path to the Dockerfile
+    default: deploy/Dockerfile
+  labels:
+    description: Optional registry metadata
+    default: ""
+  build-args:
+    description: Optional provider and plugin build selections
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+    - name: Build the local candidate
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        context: ${{ inputs.context }}
+        file: ${{ inputs.file }}
+        tags: ${{ inputs.local-tag }}
+        labels: ${{ inputs.labels }}
+        build-args: ${{ inputs.build-args }}
+        load: true
+        push: false
+      env:
+        DOCKER_BUILD_RECORD_UPLOAD: "false"
+    - name: Block fixable high and critical vulnerabilities
+      uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+      with:
+        image: ${{ inputs.local-tag }}
+        grype-version: v0.124.0
+        output-format: table
+        severity-cutoff: high
+        only-fixed: true
+        fail-build: true

@@ -1,271 +1,51 @@
-import { useState, useEffect, useCallback } from "react"
-import { useNavigate } from "react-router-dom"
-import { Search, LayoutDashboard, Rocket, Box, Key, Building2, Users, Shield, Clock, Activity, X, Cloud, BarChart3 } from "lucide-react"
-import { cn } from "@/lib/utils"
-import { useAuth } from "@/context/AuthContext"
-import { isExternalAuthMode } from "@/lib/authMode"
+import { useEffect, useRef, useState } from "react";
+import { Link } from "react-router-dom";
+import { Search, X, type LucideIcon } from "lucide-react";
+import { cn } from "@/lib/utils";
 
-interface SearchItem {
-    title: string
-    path: string
-    icon: any
-    category: "Navigation" | "Settings" | "Actions"
-    keywords?: string[]
-    permission?: string
-    /** S6: When true, this entry is hidden in external-auth mode (IdP owns the page). */
-    externalHidden?: boolean
-}
+export type PageLink = { label: string; href: string; icon: LucideIcon; keywords?: string };
 
-const SEARCH_ITEMS: SearchItem[] = [
-    // Navigation
-    { title: "Overview", path: "/dashboard", icon: LayoutDashboard, category: "Navigation", keywords: ["home", "dashboard", "main"], permission: "organization:view" },
-    { title: "Insights", path: "/dashboard/insights", icon: BarChart3, category: "Navigation", keywords: ["analytics", "metrics", "latency", "tokens", "charts"], permission: "deployment:list" },
-    { title: "Deployments", path: "/dashboard/deployments", icon: Rocket, category: "Navigation", keywords: ["deploy", "models", "inference"], permission: "deployment:list" },
-    { title: "New Deployment", path: "/dashboard/deployments/new", icon: Rocket, category: "Actions", keywords: ["create", "add", "deploy"], permission: "deployment:create" },
-    { title: "Compute Pools", path: "/dashboard/compute/pools", icon: Box, category: "Navigation", keywords: ["pool", "instances", "compute", "gpu"], permission: "deployment:list" },
-    { title: "New Pool", path: "/dashboard/compute/pools/new", icon: Box, category: "Actions", keywords: ["create", "add", "pool"], permission: "deployment:create" },
-    { title: "API Keys", path: "/dashboard/api-keys", icon: Key, category: "Navigation", keywords: ["keys", "tokens", "auth"], permission: "api_key:list" },
-    // Settings
-    { title: "Organization", path: "/dashboard/settings/organization", icon: Building2, category: "Settings", keywords: ["org", "company"], permission: "organization:view", externalHidden: true },
-    { title: "Users", path: "/dashboard/settings/users", icon: Users, category: "Settings", keywords: ["team", "members", "invite"], permission: "member:list", externalHidden: true },
-    { title: "Roles", path: "/dashboard/settings/roles", icon: Shield, category: "Settings", keywords: ["permissions", "access"], permission: "role:list", externalHidden: true },
-    { title: "Audit Logs", path: "/dashboard/settings/audit-logs", icon: Clock, category: "Settings", keywords: ["logs", "history", "activity"], permission: "audit_log:list" },
-    { title: "Infrastructure & Compute", path: "/dashboard/settings/providers/cloud", icon: Cloud, category: "Settings", keywords: ["infrastructure", "aws", "nosana", "akash", "depin", "cloud"], permission: "organization:update" },
-    { title: "AWS Configuration", path: "/dashboard/settings/providers/cloud/aws", icon: Cloud, category: "Settings", keywords: ["amazon", "s3", "iam", "cloud"], permission: "organization:update" },
-    { title: "Security", path: "/dashboard/settings/security", icon: Shield, category: "Settings", keywords: ["2fa", "auth", "password", "security", "totp"] },
-    { title: "System Status", path: "/dashboard/status", icon: Activity, category: "Settings", keywords: ["health", "services", "status", "uptime"], permission: "organization:view" },
-]
+export function SpotlightSearch({ items, onClose }: { items: PageLink[]; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const current = useRef<HTMLAnchorElement>(null);
+  const [text, setText] = useState("");
+  const [active, setActive] = useState(0);
+  const query = text.trim().toLowerCase();
+  const matches = items.filter(item =>
+    [item.label, item.keywords, item.href].some(value => value?.toLowerCase().includes(query)));
+  useEffect(() => {
+    const element = dialog.current!;
+    element.showModal();
+    return () => element.close();
+  }, []);
+  useEffect(() => { current.current?.scrollIntoView?.({ block: "nearest" }); }, [active]);
 
-interface SpotlightSearchProps {
-    isOpen: boolean
-    onClose: () => void
-}
-
-export function SpotlightSearch({ isOpen, onClose }: SpotlightSearchProps) {
-    const navigate = useNavigate()
-    const { hasPermission } = useAuth()
-    const [query, setQuery] = useState("")
-    const [selectedIndex, setSelectedIndex] = useState(0)
-
-    const externalAuth = isExternalAuthMode()
-    const accessibleItems = SEARCH_ITEMS.filter(item => {
-        // S6: Hide IdP-owned pages (Organization, Users, Roles) in external mode.
-        if (externalAuth && item.externalHidden) return false
-        return !item.permission || hasPermission(item.permission)
-    })
-
-    const filteredItems = query
-        ? accessibleItems.filter(item => {
-            const searchLower = query.toLowerCase()
-            return (
-                item.title.toLowerCase().includes(searchLower) ||
-                item.path.toLowerCase().includes(searchLower) ||
-                item.keywords?.some(k => k.toLowerCase().includes(searchLower))
-            )
-        })
-        : accessibleItems
-
-    // Group by category
-    const groupedItems = filteredItems.reduce((acc, item) => {
-        if (!acc[item.category]) acc[item.category] = []
-        acc[item.category].push(item)
-        return acc
-    }, {} as Record<string, SearchItem[]>)
-
-    const flatItems = Object.values(groupedItems).flat()
-
-    const handleSelect = useCallback((item: SearchItem) => {
-        navigate(item.path)
-        onClose()
-        setQuery("")
-    }, [navigate, onClose])
-
-    // Keyboard navigation
-    useEffect(() => {
-        const handleKeyDown = (e: KeyboardEvent) => {
-            if (!isOpen) return
-
-            switch (e.key) {
-                case "ArrowDown":
-                    e.preventDefault()
-                    setSelectedIndex(prev => Math.min(prev + 1, flatItems.length - 1))
-                    break
-                case "ArrowUp":
-                    e.preventDefault()
-                    setSelectedIndex(prev => Math.max(prev - 1, 0))
-                    break
-                case "Enter":
-                    e.preventDefault()
-                    if (flatItems[selectedIndex]) {
-                        handleSelect(flatItems[selectedIndex])
-                    }
-                    break
-                case "Escape":
-                    e.preventDefault()
-                    onClose()
-                    break
-            }
-        }
-
-        window.addEventListener("keydown", handleKeyDown)
-        return () => window.removeEventListener("keydown", handleKeyDown)
-    }, [isOpen, flatItems, selectedIndex, handleSelect, onClose])
-
-    // Reset on open
-    useEffect(() => {
-        if (isOpen) {
-            setQuery("")
-            setSelectedIndex(0)
-        }
-    }, [isOpen])
-
-    if (!isOpen) return null
-
-    let currentIndex = 0
-
-    return (
-        <>
-            {/* Backdrop */}
-            <div
-                className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50"
-                onClick={onClose}
-            />
-
-            {/* Modal */}
-            <div className="fixed top-[20%] left-1/2 -translate-x-1/2 w-full max-w-xl z-50 animate-in fade-in zoom-in-95 duration-200">
-                <div className="bg-card rounded-xl shadow-lg border dark:border-border overflow-hidden">
-                    {/* Search Input */}
-                    <div className="flex items-center px-4 border-b dark:border-border">
-                        <Search className="w-5 h-5 text-muted-foreground shrink-0" />
-                        <input
-                            autoFocus
-                            value={query}
-                            onChange={(e) => {
-                                setQuery(e.target.value)
-                                setSelectedIndex(0)
-                            }}
-                            placeholder="Search pages and actions..."
-                            className="flex-1 h-14 px-4 bg-transparent border-none outline-none text-base text-foreground dark:text-cream placeholder:text-muted-foreground"
-                        />
-                        <button
-                            onClick={onClose}
-                            className="p-1.5 hover:bg-muted dark:hover:bg-card rounded-md transition-colors"
-                        >
-                            <X className="w-4 h-4 text-muted-foreground" />
-                        </button>
-                    </div>
-
-                    {/* Results */}
-                    <div className="max-h-[400px] overflow-y-auto">
-                        {Object.entries(groupedItems).map(([category, items]) => (
-                            <div key={category}>
-                                <div className="px-4 py-2 text-xs font-semibold text-muted-foreground uppercase tracking-wider bg-muted dark:bg-background">
-                                    {category}
-                                </div>
-                                {items.map((item) => {
-                                    const itemIndex = currentIndex++
-                                    const isSelected = itemIndex === selectedIndex
-
-                                    return (
-                                        <button
-                                            key={item.path}
-                                            onClick={() => handleSelect(item)}
-                                            onMouseEnter={() => setSelectedIndex(itemIndex)}
-                                            className={cn(
-                                                "w-full flex items-center gap-3 px-4 py-3 text-left transition-colors",
-                                                isSelected
-                                                    ? "bg-ember-50 dark:bg-ember-900/20"
-                                                    : "hover:bg-muted dark:hover:bg-card/80"
-                                            )}
-                                        >
-                                            <div className={cn(
-                                                "p-2 rounded-lg",
-                                                isSelected
-                                                    ? "bg-ember-100 dark:bg-ember-900/40"
-                                                    : "bg-muted dark:bg-card"
-                                            )}>
-                                                <item.icon className={cn(
-                                                    "w-4 h-4",
-                                                    isSelected
-                                                        ? "text-ember-600 dark:text-ember-400"
-                                                        : "text-muted-foreground"
-                                                )} />
-                                            </div>
-                                            <div className="flex-1 min-w-0">
-                                                <div className={cn(
-                                                    "font-medium text-sm",
-                                                    isSelected
-                                                        ? "text-ember-700 dark:text-ember-300"
-                                                        : "text-foreground dark:text-cream"
-                                                )}>
-                                                    {item.title}
-                                                </div>
-                                                <div className="text-xs text-muted-foreground truncate">
-                                                    {item.path}
-                                                </div>
-                                            </div>
-                                            {isSelected && (
-                                                <kbd className="hidden sm:flex items-center gap-1 px-2 py-1 text-xs bg-muted dark:bg-card text-muted-foreground rounded border dark:border-border">
-                                                    Enter ↵
-                                                </kbd>
-                                            )}
-                                        </button>
-                                    )
-                                })}
-                            </div>
-                        ))}
-
-                        {filteredItems.length === 0 && (
-                            <div className="p-8 text-center text-muted-foreground">
-                                <Search className="w-8 h-8 mx-auto mb-2 opacity-30" />
-                                <p>No results found for "{query}"</p>
-                            </div>
-                        )}
-                    </div>
-
-                    {/* Footer */}
-                    <div className="px-4 py-2 border-t dark:border-border bg-muted dark:bg-background flex items-center justify-between text-xs text-muted-foreground">
-                        <div className="flex items-center gap-4">
-                            <span className="flex items-center gap-1">
-                                <kbd className="px-1.5 py-0.5 bg-card border dark:border-border rounded text-[10px]">↑</kbd>
-                                <kbd className="px-1.5 py-0.5 bg-card border dark:border-border rounded text-[10px]">↓</kbd>
-                                Navigate
-                            </span>
-                            <span className="flex items-center gap-1">
-                                <kbd className="px-1.5 py-0.5 bg-card border dark:border-border rounded text-[10px]">↵</kbd>
-                                Select
-                            </span>
-                            <span className="flex items-center gap-1">
-                                <kbd className="px-1.5 py-0.5 bg-card border dark:border-border rounded text-[10px]">esc</kbd>
-                                Close
-                            </span>
-                        </div>
-                    </div>
-                </div>
-            </div>
-        </>
-    )
-}
-
-// Hook for opening spotlight with ⌘K
-export function useSpotlight() {
-    const [isOpen, setIsOpen] = useState(false)
-
-    useEffect(() => {
-        const handleKeyDown = (e: KeyboardEvent) => {
-            if ((e.metaKey || e.ctrlKey) && e.key === "k") {
-                e.preventDefault()
-                setIsOpen(prev => !prev)
-            }
-        }
-
-        window.addEventListener("keydown", handleKeyDown)
-        return () => window.removeEventListener("keydown", handleKeyDown)
-    }, [])
-
-    return {
-        isOpen,
-        open: () => setIsOpen(true),
-        close: () => setIsOpen(false),
-    }
+  return (
+    <dialog ref={dialog} onCancel={onClose} aria-label="Search console"
+      className="top-[14vh] mx-auto my-0 w-[calc(100%-2rem)] max-w-lg border bg-card text-foreground shadow-xl backdrop:bg-black/25"
+      onClick={event => { if (event.target === dialog.current) onClose(); }}>
+      <div className="flex items-center gap-3 border-b px-4">
+        <Search size={17} className="text-muted-foreground" />
+        <input autoFocus type="search" aria-label="Search pages" value={text} placeholder="Search pages and actions"
+          className="h-14 min-w-0 flex-1 bg-transparent text-sm focus-visible:outline-none"
+          onChange={event => { setText(event.target.value); setActive(0); }}
+          onKeyDown={event => {
+            if (event.key === "Enter") current.current?.click();
+            if (!matches.length || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
+            event.preventDefault();
+            setActive((active + (event.key === "ArrowUp" ? -1 : 1) + matches.length) % matches.length);
+          }} />
+        <button onClick={onClose} className="console-icon" aria-label="Close search"><X size={17}/></button>
+      </div>
+      <div className="max-h-[56vh] overflow-y-auto p-2">
+        {!matches.length && <p className="p-5 text-center text-sm text-muted-foreground">No matching pages</p>}
+        {matches.map(({ href, label, icon: Icon }, index) => (
+          <Link key={href} to={href} onClick={onClose} ref={index === active ? current : null}
+            className={cn("flex items-center gap-3 p-2.5 text-sm hover:bg-muted", active === index && "bg-accent")}>
+            <Icon size={16}/>{label}
+          </Link>
+        ))}
+      </div>
+    </dialog>
+  );
 }

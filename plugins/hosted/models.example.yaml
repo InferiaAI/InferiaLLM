@@ -1,0 +1,11 @@
+- id: lab-model
+  name: Lab echo
+  service_key_env: INFERIA_SERVING_LAB_KEY
+  max_input_tokens: 4096
+  max_output_tokens: 128
+  input_micros_per_million: 500000
+  output_micros_per_million: 1500000
+  country_code: IN
+  region: lab
+  public: true
+  distributor: true

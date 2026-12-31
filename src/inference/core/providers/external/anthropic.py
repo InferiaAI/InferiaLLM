@@ -80,7 +80,7 @@ class AnthropicAdapter(ProviderAdapter):
         return {
             "id": response.get("id", ""),
             "object": "chat.completion",
-            "created": 0,  # Anthropic doesn't provide this
+            "created": int(time.time()),
             "model": response.get("model", ""),
             "choices": [
                 {

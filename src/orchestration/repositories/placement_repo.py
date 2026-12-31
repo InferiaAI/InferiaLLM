@@ -1,6 +1,6 @@
 from uuid import UUID
 
-EPHEMERAL_PROVIDERS = {"nosana", "akash"}
+from orchestration.provisioning.engine.registry import is_ephemeral_provider
 
 
 class PlacementRepository:
@@ -22,7 +22,7 @@ class PlacementRepository:
             if not pool_row:
                 return []
             provider = pool_row["provider"]
-            is_ephemeral = provider.lower() in EPHEMERAL_PROVIDERS
+            is_ephemeral = is_ephemeral_provider(provider.lower())
 
         base_query = """
         SELECT

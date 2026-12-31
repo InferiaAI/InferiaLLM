@@ -1,7 +1,9 @@
+import { Select } from "@/components/ui/select";
 import { useEffect, useRef, useState } from "react";
 import { getToken } from "@/lib/tokenStore";
 import { openSocket, toWsUrl } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { stripAnsi } from "./stripAnsi";
 
 interface NodeShellProps {
   nodeId: string;
@@ -10,17 +12,6 @@ interface NodeShellProps {
   className?: string;
   nodeState?: string;
   currentPhase?: string | null;
-  nodeProvider?: string;
-}
-
-const DEPIN_PROVIDERS = ["nosana", "akash"];
-
-// Strip ANSI escape sequences. Container shells (bash/sh) emit a lot of
-// cursor/colour control, none of which renders meaningfully in a plain
-// <pre> — filtering keeps the output readable.
-const ANSI_RE = /\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[=>]/g;
-function stripAnsi(s: string): string {
-  return s.replace(ANSI_RE, "");
 }
 
 const SHELL_OPTIONS: { label: string; value: string }[] = [
@@ -45,19 +36,7 @@ const USER_OPTIONS: { label: string; value: string }[] = [
 // the React "Rendered more hooks than during the previous render" crash that
 // occurs when a component transitions between two code-paths that call
 // different numbers of hooks.
-export default function NodeShell({ nodeId, deploymentId, containerId, className, nodeState, currentPhase, nodeProvider }: NodeShellProps) {
-  // DePIN nodes (nosana/akash) have no worker control channel — there is no
-  // interactive shell to attach to. Show a static explanation (no hooks) and
-  // point operators at the Logs tab. This backstops a deep-linked /shell even
-  // though NodeDetail hides the Shell tab for these providers.
-  if (nodeProvider && DEPIN_PROVIDERS.includes(nodeProvider)) {
-    return (
-      <div className="rounded-md border bg-card p-6 text-sm text-muted-foreground">
-        Interactive shell is not available for DePIN compute nodes — the model runs in a
-        confidential, isolated job. Use the Logs tab for live container output.
-      </div>
-    );
-  }
+export default function NodeShell({ nodeId, deploymentId, containerId, className, nodeState, currentPhase }: NodeShellProps) {
   if (nodeState && nodeState !== "ready") {
     return (
       <div className="rounded-md border bg-card p-6 text-sm text-muted-foreground">
@@ -65,7 +44,7 @@ export default function NodeShell({ nodeId, deploymentId, containerId, className
       </div>
     );
   }
-  return <NodeShellWS nodeId={nodeId} deploymentId={deploymentId} containerId={containerId} className={className} />;
+  return <NodeShellWS key={JSON.stringify([nodeId, deploymentId, containerId])} nodeId={nodeId} deploymentId={deploymentId} containerId={containerId} className={className} />;
 }
 
 // All hooks and WS plumbing live here. This component is only ever mounted
@@ -86,10 +65,6 @@ function NodeShellWS({ nodeId, deploymentId, containerId, className }: {
   const [shellCustom, setShellCustom] = useState<string>("");
   const [userSelect, setUserSelect] = useState<string>("");
   const [userCustom, setUserCustom] = useState<string>("");
-  // generation counter — incrementing it triggers a (re)connect with the
-  // current selections.
-  const [connectGen, setConnectGen] = useState<number>(0);
-
   const wsRef = useRef<WebSocket | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -98,8 +73,13 @@ function NodeShellWS({ nodeId, deploymentId, containerId, className }: {
   const effectiveShell = shellSelect === "__custom__" ? shellCustom.trim() : shellSelect;
   const effectiveUser = userSelect === "__custom__" ? userCustom.trim() : userSelect;
 
-  useEffect(() => {
-    if (connectGen === 0) return; // wait for Connect click
+  useEffect(() => () => {
+    wsRef.current?.close();
+    wsRef.current = null;
+  }, []);
+
+  function handleConnect() {
+    wsRef.current?.close();
     const token = getToken();
     if (!token) {
       setStatus("error");
@@ -126,8 +106,9 @@ function NodeShellWS({ nodeId, deploymentId, containerId, className }: {
     setErrorMsg("");
     setOutput("");
 
-    ws.onopen = () => setStatus("open");
+    ws.onopen = () => { if (wsRef.current === ws) setStatus("open"); };
     ws.onmessage = (e) => {
+      if (wsRef.current !== ws) return;
       try {
         const obj = JSON.parse(e.data);
         if (obj.type === "error") {
@@ -145,23 +126,18 @@ function NodeShellWS({ nodeId, deploymentId, containerId, className }: {
           setStatus("closed");
         }
       } catch {
-        setOutput((prev) => prev + e.data);
+        setOutput((prev) => (prev + e.data).slice(-200_000));
       }
     };
     ws.onerror = () => {
+      if (wsRef.current !== ws) return;
       setStatus("error");
       setErrorMsg("WebSocket connection failed.");
     };
-    ws.onclose = () => setStatus((s) => (s === "error" ? s : "closed"));
-
-    return () => {
-      try { ws.close(); } catch { /* ignore */ }
+    ws.onclose = () => {
+      if (wsRef.current === ws) setStatus(current => current === "error" ? current : "closed");
     };
-  // We intentionally key the connect on `connectGen`, not on the form
-  // fields — re-rendering on each keystroke must not drop the live
-  // shell. Operators bump connectGen via the Connect button.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connectGen]);
+  }
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -186,13 +162,6 @@ function NodeShellWS({ nodeId, deploymentId, containerId, className }: {
     }
   };
 
-  const handleConnect = () => {
-    if (wsRef.current) {
-      try { wsRef.current.close(); } catch { /* ignore */ }
-    }
-    setConnectGen((g) => g + 1);
-  };
-
   const handleDisconnect = () => {
     if (wsRef.current) {
       try { wsRef.current.close(); } catch { /* ignore */ }
@@ -203,21 +172,20 @@ function NodeShellWS({ nodeId, deploymentId, containerId, className }: {
   const connected = status === "open";
 
   return (
-    <div className={cn("rounded-xl border bg-card text-card-foreground shadow-sm overflow-hidden", className)}>
+    <div className={cn("rounded-md border border-border bg-card text-card-foreground overflow-hidden", className)}>
       {/* Pre-connect / always-visible config bar. */}
       <div className="px-4 py-3 border-b bg-muted/30 flex flex-wrap items-end gap-3 text-xs">
         <div className="flex flex-col gap-1 min-w-[160px]">
-          <label className="text-muted-foreground uppercase tracking-wider text-[10px]">Entrypoint</label>
-          <select
+          <label htmlFor="shell-binary" className="text-muted-foreground">Shell</label>
+          <Select id="shell-binary"
             value={shellSelect}
             onChange={(e) => setShellSelect(e.target.value)}
-            disabled={connected}
-            className="px-2 py-1.5 rounded-md border bg-background text-foreground font-mono disabled:opacity-50"
+            disabled={connected} className="w-40 font-mono"
           >
             {SHELL_OPTIONS.map((o) => (
               <option key={o.value} value={o.value}>{o.label}</option>
             ))}
-          </select>
+          </Select>
           {shellSelect === "__custom__" && (
             <input
               type="text"
@@ -231,17 +199,16 @@ function NodeShellWS({ nodeId, deploymentId, containerId, className }: {
         </div>
 
         <div className="flex flex-col gap-1 min-w-[160px]">
-          <label className="text-muted-foreground uppercase tracking-wider text-[10px]">User</label>
-          <select
+          <label htmlFor="shell-user" className="text-muted-foreground">User</label>
+          <Select id="shell-user"
             value={userSelect}
             onChange={(e) => setUserSelect(e.target.value)}
-            disabled={connected}
-            className="px-2 py-1.5 rounded-md border bg-background text-foreground font-mono disabled:opacity-50"
+            disabled={connected} className="w-40 font-mono"
           >
             {USER_OPTIONS.map((o) => (
               <option key={o.value} value={o.value}>{o.label}</option>
             ))}
-          </select>
+          </Select>
           {userSelect === "__custom__" && (
             <input
               type="text"
@@ -259,9 +226,9 @@ function NodeShellWS({ nodeId, deploymentId, containerId, className }: {
             <button
               onClick={handleConnect}
               disabled={!effectiveShell || status === "connecting"}
-              className="px-3 py-1.5 rounded-md border bg-ember-600 text-white hover:bg-ember-700 disabled:opacity-50 disabled:cursor-not-allowed font-medium"
+              className="px-3 py-1.5 rounded-md border bg-foreground text-background hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed font-medium"
             >
-              {status === "connecting" ? "Connecting…" : connectGen === 0 ? "Connect" : "Reconnect"}
+              {status === "connecting" ? "Connecting…" : status === "idle" ? "Connect" : "Reconnect"}
             </button>
           ) : (
             <button
@@ -280,7 +247,7 @@ function NodeShellWS({ nodeId, deploymentId, containerId, className }: {
             className={cn(
               "inline-flex items-center gap-1.5 px-2 py-0.5 rounded border",
               status === "open" && "border-emerald-500/20 text-emerald-600 dark:text-emerald-400 bg-emerald-500/10",
-              status === "connecting" && "border-amber-500/20 text-amber-600 dark:text-amber-400 bg-amber-500/10",
+              status === "connecting" && "border-border text-muted-foreground",
               status === "closed" && "border-muted-foreground/20 text-muted-foreground bg-muted-foreground/10",
               status === "idle" && "border-muted-foreground/20 text-muted-foreground bg-muted-foreground/10",
               status === "error" && "border-red-500/20 text-red-600 dark:text-red-400 bg-red-500/10",
@@ -289,8 +256,8 @@ function NodeShellWS({ nodeId, deploymentId, containerId, className }: {
             <span
               className={cn(
                 "w-1.5 h-1.5 rounded-full",
-                status === "open" && "bg-emerald-500 animate-pulse",
-                status === "connecting" && "bg-amber-500 animate-pulse",
+                status === "open" && "bg-emerald-500",
+                status === "connecting" && "bg-muted-foreground",
                 status === "closed" && "bg-muted-foreground",
                 status === "idle" && "bg-muted-foreground",
                 status === "error" && "bg-red-500",
@@ -309,17 +276,17 @@ function NodeShellWS({ nodeId, deploymentId, containerId, className }: {
       </div>
       <div
         ref={scrollRef}
-        className="h-[440px] overflow-y-auto bg-black text-cream/90 font-mono text-xs p-4 whitespace-pre-wrap break-all"
+        className="h-[440px] overflow-y-auto bg-background text-foreground font-mono text-xs p-4 whitespace-pre-wrap break-all"
         onClick={() => inputRef.current?.focus()}
       >
         {output ? output : (
           <div className="text-muted-foreground">
-            {status === "idle" ? "Pick an entrypoint + user, then Connect." : "Waiting for shell…"}
+            {status === "idle" ? "Choose a shell and user, then connect." : "Waiting for shell…"}
           </div>
         )}
       </div>
-      <div className="border-t bg-black px-4 py-2 flex items-center gap-2">
-        <span className="text-cream/60 font-mono text-sm">$</span>
+      <div className="border-t bg-background px-4 py-2 flex items-center gap-2">
+        <span className="text-muted-foreground font-mono text-sm">$</span>
         <input
           ref={inputRef}
           type="text"
@@ -328,7 +295,7 @@ function NodeShellWS({ nodeId, deploymentId, containerId, className }: {
           onKeyDown={onKey}
           disabled={status !== "open"}
           placeholder={status === "open" ? "Type a command…" : "Not connected"}
-          className="flex-1 bg-transparent text-cream/90 font-mono text-sm focus:outline-none disabled:opacity-50"
+          className="flex-1 bg-transparent text-foreground font-mono text-sm focus:outline-none disabled:opacity-50"
         />
       </div>
     </div>

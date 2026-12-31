@@ -1,7 +1,7 @@
 import { useState } from "react";
-import { Copy, X, Loader2, ServerCog, CheckCircle2 } from "lucide-react";
+import { Copy, Download, X } from "lucide-react";
 import { toast } from "sonner";
-import { cn } from "@/lib/utils";
+import { Button } from "@/components/ui/button";
 import {
   mintBootstrapToken,
   type MintBootstrapTokenResponse,
@@ -13,185 +13,149 @@ interface Props {
   onClose: () => void;
 }
 
-const COMPOSE_INSTRUCTIONS = `# On a fresh GPU host with Docker + NVIDIA Container Toolkit:
-# 1. Clone the inferia-worker repo
-# 2. cp .env.sample .env
-# 3. Paste the values above into .env
-# 4. Fill in NODE_NAME and WORKER_ADVERTISE_URL for this host
-# 5. docker compose up -d
-#
-# The worker will appear in this pool's Workers tab within ~10 seconds.`;
+function SetupFile({ name, contents }: { name: string; contents: string }) {
+  const [visible, setVisible] = useState(false);
+  const download = () => {
+    const link = document.createElement("a");
+    const url = URL.createObjectURL(new Blob([contents], { type: "text/plain" }));
+    link.href = url;
+    link.download = name;
+    link.click();
+    setTimeout(URL.revokeObjectURL.bind(URL, url), 1000);
+  };
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(contents);
+      toast.success(`${name} copied to clipboard`);
+    } catch {
+      setVisible(true);
+      toast.error("Clipboard unavailable. Select and copy the file contents manually.");
+    }
+  };
+  return (
+    <div className="border-b py-3">
+      <div className="flex flex-wrap items-center gap-4">
+        <button type="button" aria-expanded={visible} className="mr-auto text-left font-mono"
+          onClick={() => setVisible(!visible)}>{name} <span className="text-xs text-muted-foreground">{visible ? "Hide" : "Show"}</span></button>
+        <button type="button" onClick={copy} aria-label={`Copy ${name}`}
+          className="inline-flex items-center gap-1.5 hover:underline">
+          <Copy size={14} /> Copy
+        </button>
+        <button type="button" onClick={download} aria-label={`Download ${name}`}
+          className="inline-flex items-center gap-1.5 hover:underline">
+          <Download size={14} /> Download
+        </button>
+      </div>
+      {visible && <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-all border p-3 text-xs">{contents}</pre>}
+    </div>
+  );
+}
+
+function issueError(status?: number) {
+  switch (status) {
+    case 401: return "Sign in again, then generate a new token.";
+    case 403: return "Ask an administrator for permission to create deployments.";
+    case 404: return "Pool not found. Return to Compute pools and check your organization.";
+    case 409: return "This pool cannot accept workers. Check that the pool is running and supports registration.";
+    case 422: return "Enter a whole number of hours from 1 to 24.";
+    case 429: return "Too many requests. Wait a minute before trying again.";
+    default: return "Could not generate the setup files. Check the control plane connection and try again.";
+  }
+}
+
+type Setup = MintBootstrapTokenResponse & { compose_snippet: string; worker_image: string };
 
 export default function AddWorkerModal({ poolId, poolName, onClose }: Props) {
-  const [ttlHours, setTtlHours] = useState(1);
-  const [result, setResult] = useState<MintBootstrapTokenResponse | null>(null);
+  const [hours, setHours] = useState("1");
+  const [result, setResult] = useState<Setup>();
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const valid = /^([1-9]|1[0-9]|2[0-4])$/.test(hours);
 
-  const handleGenerate = async () => {
+  async function generate() {
+    if (!valid || loading) return;
     setLoading(true);
+    setError("");
     try {
-      const res = await mintBootstrapToken({ pool_id: poolId, ttl_hours: ttlHours });
-      setResult(res);
-    } catch (e: unknown) {
-      const detail =
-        (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
-      toast.error(detail || "Failed to generate bootstrap token");
+      const data = await mintBootstrapToken({ pool_id: poolId, ttl_hours: Number(hours) });
+      const { compose_snippet, worker_image } = data;
+      if (data.pool_id !== poolId || !compose_snippet?.trim() || !worker_image?.trim() ||
+          !data.env_snippet?.trim() || !Number.isFinite(data.expires_at)) {
+        setError("Incomplete setup files. Check the gateway and controller versions, then try again.");
+        return;
+      }
+      setResult({ ...data, compose_snippet, worker_image });
+    } catch (e) {
+      setError(issueError((e as { response?: { status?: number } })?.response?.status));
     } finally {
       setLoading(false);
     }
-  };
-
-  const handleCopy = async (text: string, label: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      toast.success(`${label} copied to clipboard`);
-    } catch {
-      toast.error("Clipboard unavailable; select and copy manually");
-    }
-  };
+  }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
-      <div className="w-full max-w-2xl rounded-xl border bg-background shadow-xl p-6 max-h-[90vh] overflow-y-auto">
-        {/* Header */}
-        <div className="flex items-start justify-between gap-3 mb-4">
-          <div className="flex items-start gap-3">
-            <div className="mt-0.5 rounded-full bg-ember-500/10 p-2">
-              <ServerCog className="h-5 w-5 text-ember-500" />
-            </div>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onKeyDown={e => {
+      if (e.key === "Escape") onClose();
+    }}>
+      <div role="dialog" aria-modal="true" aria-labelledby="add-worker-title"
+        className="max-h-[90dvh] w-full max-w-xl space-y-5 overflow-y-auto break-words border bg-background p-5 text-sm sm:p-6">
+        <header className="flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <h2 id="add-worker-title" className="text-lg font-semibold">Add worker</h2>
+            {poolName && <p className="break-all text-muted-foreground">{poolName}</p>}
+          </div>
+          <button type="button" aria-label="Close" className="p-1" onClick={onClose}><X size={18} /></button>
+        </header>
+        <p>Use a dedicated, trusted host running Linux and Docker Compose. The worker controls Docker through its socket.</p>
+        {!result ? (
+          <form className="space-y-5" onSubmit={event => { event.preventDefault(); void generate(); }}>
+            <p>The template reserves all NVIDIA GPUs. Install the driver and NVIDIA Container Toolkit. Verify the devices with <code>nvidia-smi -L</code> and check <code>docker compose version</code>.</p>
             <div>
-              <h3 className="text-lg font-semibold">Add worker to pool</h3>
-              <p className="mt-1 text-sm text-muted-foreground">
-                Generates a single-use bootstrap token that one fresh
-                inferia-worker host exchanges for a long-lived agent JWT on
-                first start.
-                {poolName && (
-                  <>
-                    {" "}Target pool: <span className="font-mono">{poolName}</span>
-                  </>
-                )}
+              <label htmlFor="worker-token-ttl" className="font-medium">Token lifetime (hours)</label>
+              <input id="worker-token-ttl" type="number" min={1} max={24} step={1} required autoFocus
+                aria-invalid={!valid} aria-describedby="worker-hours" value={hours} disabled={loading}
+                onChange={event => { setHours(event.target.value); setError(""); }}
+                className="my-2 block h-10 w-24 border bg-background px-3" />
+              <p id="worker-hours" className="text-muted-foreground">
+                {valid ? "One token registers one host. You’ll receive .env and compose.yaml." : issueError(422)}
               </p>
             </div>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="text-muted-foreground hover:text-foreground"
-          >
-            <X className="h-5 w-5" />
-          </button>
-        </div>
-
-        {/* Step 1: pick TTL + generate */}
-        {!result && (
-          <div className="space-y-4">
-            <div>
-              <label className="text-sm font-medium block mb-1.5">
-                Token TTL (hours)
-              </label>
-              <input
-                type="number"
-                min={1}
-                max={24}
-                value={ttlHours}
-                onChange={(e) => setTtlHours(Number(e.target.value))}
-                className="h-9 w-32 rounded-md border bg-card px-3 text-sm outline-none focus:ring-1 focus:ring-ember-500"
-              />
-              <p className="mt-1 text-xs text-muted-foreground">
-                1–24 hours. The token is single-pool scoped and expires after
-                this many hours regardless of use.
-              </p>
+            {error && <p role="alert">{error}</p>}
+            <div className="flex flex-wrap justify-end gap-2">
+              <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
+              <Button type="submit" disabled={loading || !valid}>{loading ? "Generating…" : "Generate token"}</Button>
             </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                onClick={onClose}
-                className="px-3 py-1.5 text-sm rounded-md border hover:bg-muted"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={handleGenerate}
-                disabled={loading || ttlHours < 1 || ttlHours > 24}
-                className={cn(
-                  "px-3 py-1.5 text-sm rounded-md text-white inline-flex items-center gap-2",
-                  loading
-                    ? "bg-ember-600/60 cursor-not-allowed"
-                    : "bg-ember-600 hover:bg-ember-700",
-                )}
-              >
-                {loading && <Loader2 className="h-4 w-4 animate-spin" />}
-                Generate token
-              </button>
+          </form>
+        ) : (
+          <>
+            <p role="status">Register one host before {new Date(result.expires_at * 1000).toLocaleString()}.</p>
+            <div className="border-t">
+              <SetupFile name=".env" contents={result.env_snippet} />
+              <SetupFile name="compose.yaml" contents={result.compose_snippet} />
             </div>
-          </div>
-        )}
-
-        {/* Step 2: show env snippet */}
-        {result && (
-          <div className="space-y-4">
-            <div className="flex items-center gap-2 text-sm text-emerald-600 dark:text-emerald-400">
-              <CheckCircle2 className="h-4 w-4" />
-              Token issued. Expires{" "}
-              <span className="font-mono">
-                {new Date(result.expires_at * 1000).toLocaleString()}
-              </span>
-              .
+            <ol className="list-decimal space-y-3 pl-5 leading-relaxed">
+              <li>Save both files together in a private directory on the host. Run <code>chmod 600 .env</code>. Keep <code>INFERENCE_TOKEN</code> private. Delete temporary copies.</li>
+              <li>{result.worker_image === "inferia-worker:local"
+                ? <>On that host, build from the InferiaLLM repository root with <code>docker build -t inferia-worker:local apps/worker</code>. Return to the setup directory.</>
+                : <>Make sure <code className="break-all">{result.worker_image}</code> is available locally or the host can access its registry.</>}</li>
+              <li>In <code>.env</code>, replace <code>NODE_NAME</code> with a unique host name.
+                Set <code>CONTROL_PLANE_URL</code> to the gateway reachable from the worker, usually ending in <code>/api</code>.
+                Set <code>WORKER_ADVERTISE_URL</code> to the host address reachable from the gateway on <code>INFERENCE_PORT</code> (default 8080). For a remote host use a routable address instead of localhost. Restrict this port to trusted networks.</li>
+              <li>From the setup directory, verify Compose and start the worker.
+                <pre className="mt-2 overflow-auto border p-3 text-xs">{`docker compose config --quiet
+docker compose up -d
+docker compose logs --tail=60 worker`}</pre>
+              </li>
+              <li>Check that the host is online and reports the expected GPUs in Workers. Keep the <code>worker-state</code> volume across restarts.</li>
+            </ol>
+            <details className="text-muted-foreground">
+              <summary className="cursor-pointer">Registration failed?</summary>
+              <p className="mt-2">Check both addresses, the pool’s node limit and the logs. If the token expired or was already used, generate another, replace <code>BOOTSTRAP_TOKEN</code> in the same file and run <code>docker compose up -d</code> again.</p>
+            </details>
+            <div className="flex flex-wrap justify-end gap-2">
+              <Button variant="outline" onClick={() => setResult(undefined)}>Generate another</Button>
+              <Button onClick={onClose}>Check workers</Button>
             </div>
-
-            <div>
-              <div className="flex items-center justify-between mb-1.5">
-                <label className="text-sm font-medium">Worker .env</label>
-                <button
-                  onClick={() => handleCopy(result.env_snippet, ".env snippet")}
-                  className="text-xs inline-flex items-center gap-1.5 text-ember-600 hover:text-ember-700"
-                >
-                  <Copy className="h-3.5 w-3.5" /> Copy
-                </button>
-              </div>
-              <pre className="rounded-md border bg-muted/30 p-3 text-xs font-mono whitespace-pre-wrap break-all max-h-64 overflow-y-auto">
-                {result.env_snippet}
-              </pre>
-            </div>
-
-            <div>
-              <div className="flex items-center justify-between mb-1.5">
-                <label className="text-sm font-medium">Next steps</label>
-                <button
-                  onClick={() => handleCopy(COMPOSE_INSTRUCTIONS, "Instructions")}
-                  className="text-xs inline-flex items-center gap-1.5 text-ember-600 hover:text-ember-700"
-                >
-                  <Copy className="h-3.5 w-3.5" /> Copy
-                </button>
-              </div>
-              <pre className="rounded-md border bg-muted/30 p-3 text-xs font-mono whitespace-pre-wrap">
-                {COMPOSE_INSTRUCTIONS}
-              </pre>
-            </div>
-
-            <div className="rounded-md border border-amber-500/30 bg-amber-500/5 p-3 text-xs text-amber-700 dark:text-amber-400">
-              Treat the bootstrap token as a secret. It lets the holder register
-              one worker into this pool, once, until it expires.
-              Anyone with the resulting worker JWT can serve inference on
-              behalf of this pool.
-            </div>
-
-            <div className="flex justify-end gap-2">
-              <button
-                onClick={() => {
-                  setResult(null);
-                }}
-                className="px-3 py-1.5 text-sm rounded-md border hover:bg-muted"
-              >
-                Generate another
-              </button>
-              <button
-                onClick={onClose}
-                className="px-3 py-1.5 text-sm rounded-md bg-ember-600 hover:bg-ember-700 text-white"
-              >
-                Done
-              </button>
-            </div>
-          </div>
+          </>
         )}
       </div>
     </div>

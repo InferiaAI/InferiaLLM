@@ -21,10 +21,13 @@ def get_redis_pool() -> redis.ConnectionPool:
     """Return the shared async Redis connection pool (lazy-init, singleton)."""
     global _pool
     if _pool is None:
-        _pool = redis.ConnectionPool.from_url(
+        # Wait asynchronously through short bursts. An immediate pool-exhaustion
+        # error would trip the shared quota breaker even when Redis is healthy.
+        _pool = redis.BlockingConnectionPool.from_url(
             settings.resolved_redis_url,
             decode_responses=True,
-            max_connections=int(getattr(settings, "redis_max_connections", 20)),
+            max_connections=settings.redis_max_connections,
+            timeout=settings.redis_pool_wait_seconds,
         )
         logger.info("Shared Redis connection pool created (max_connections=%d)", _pool.max_connections)
     return _pool

@@ -2,6 +2,7 @@
 -- ENUMS (Shared System Constraints)
 -- ------------------------------------------------
 
+-- Legacy type retained for historical migrations only.
 CREATE TYPE provider_type AS ENUM (
     'aws',
     'gcp',
@@ -52,7 +53,7 @@ CREATE TYPE pricing_model AS ENUM (
 CREATE TABLE IF NOT EXISTS public.provider_resources
 (
     id uuid NOT NULL DEFAULT gen_random_uuid(),
-    provider provider_type NOT NULL,
+    provider text NOT NULL CHECK (provider ~ '^[a-z][a-z0-9_-]{0,62}$'),
     provider_resource_id text COLLATE pg_catalog."default" NOT NULL,
     gpu_type text COLLATE pg_catalog."default",
     gpu_count integer DEFAULT 0,
@@ -101,7 +102,7 @@ CREATE TABLE IF NOT EXISTS public.compute_pools
     description text COLLATE pg_catalog."default",
     owner_type pool_owner_type NOT NULL,
     owner_id text COLLATE pg_catalog."default",
-    provider provider_type NOT NULL,
+    provider text NOT NULL CHECK (provider ~ '^[a-z][a-z0-9_-]{0,62}$'),
     allowed_gpu_types text[] COLLATE pg_catalog."default",
     min_gpu_count integer DEFAULT 0,
     max_gpu_count integer,
@@ -146,7 +147,7 @@ CREATE TABLE IF NOT EXISTS public.compute_inventory
 (
     id uuid NOT NULL DEFAULT gen_random_uuid(),
     pool_id uuid NOT NULL,
-    provider provider_type NOT NULL,
+    provider text NOT NULL CHECK (provider ~ '^[a-z][a-z0-9_-]{0,62}$'),
     provider_instance_id text COLLATE pg_catalog."default" NOT NULL,
     provider_resource_id text COLLATE pg_catalog."default",
     hostname text COLLATE pg_catalog."default",

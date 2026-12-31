@@ -9,7 +9,7 @@ interface InferenceLog {
     deployment_id: string
     user_id: string
     model: string
-    request_payload: Record<string, any> | null
+    request_payload: Record<string, unknown> | null
     latency_ms: number | null
     ttft_ms: number | null
     tokens_per_second: number | null

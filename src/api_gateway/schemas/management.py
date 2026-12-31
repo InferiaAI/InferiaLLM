@@ -6,16 +6,25 @@ from api_gateway.schemas.common import UTCDateTime
 # --- Organization ---
 class OrganizationCreate(BaseModel):
     name: str
-    log_payloads: bool = True
+    log_payloads: bool = False
 
 
 class OrganizationResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: str
     name: str
-    api_key: Optional[str] = None
-    log_payloads: bool = True
+    log_payloads: bool = False
     created_at: UTCDateTime
+
+    @field_validator("log_payloads", mode="before")
+    @classmethod
+    def _explicit_payload_opt_in(cls, value: Any) -> bool:
+        # Older schemas allow NULL. Never present it as consent.
+        return value is True
+
+
+class OrganizationCreated(OrganizationResponse):
+    api_key: str
 
 
 class OrganizationUpdate(BaseModel):

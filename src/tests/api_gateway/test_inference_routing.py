@@ -108,6 +108,36 @@ class TestModelsList:
     """models list endpoint auth enforcement."""
 
     @pytest.mark.asyncio
+    async def test_bound_catalog_and_health_are_scoped_by_deployment(self, monkeypatch):
+        from uuid import uuid4
+        from api_gateway.gateway import router as gw
+
+        gw.models_cache.clear()
+        key = self._key("org")
+        monkeypatch.setattr(gw.policy_engine, "verify_api_key", AsyncMock(return_value=key))
+        monkeypatch.setattr(gw.rate_limiter, "check_rate_limit", AsyncMock())
+        http = AsyncMock()
+        http.get.return_value = MagicMock(status_code=200, json=lambda: {"data": []})
+        monkeypatch.setattr(gw.gateway_http_client, "get_proxy_client", lambda: http)
+        request = MagicMock(headers={"Authorization": "Bearer sk-good"})
+        db = self._db_with_no_rows()
+        worker = gw.Deployment(id=uuid4(), org_id="org", pool_id=uuid4(), engine="vllm",
+                               model_name="worker", endpoint="http://worker.test")
+        external = gw.Deployment(id=uuid4(), org_id="org", engine="vllm", model_name="remote",
+                                 endpoint="https://remote.test/v1", configuration={"api_key": "token"})
+        for deployment in (worker, external):
+            key.deployment_id = deployment.id
+            db.execute.return_value.scalars.return_value.all.return_value = [deployment]
+            result = await gw.list_models(request, skip=0, limit=10, db=db)
+            assert [m.id for m in result.data] == [deployment.model_name]
+            sql = self._emitted_sql(db)
+            assert deployment.id.hex in sql.replace("-", "")
+            assert "auto_replica_parent_id IS NULL" in sql
+        http.get.assert_awaited_once_with(
+            "https://remote.test/v1/models", headers={"Authorization": "Bearer token"}, timeout=5.0
+        )
+
+    @pytest.mark.asyncio
     async def test_missing_bearer_token_returns_401(self):
         """Models list without Bearer token returns 401."""
         from api_gateway.gateway.router import list_models
@@ -152,6 +182,7 @@ class TestModelsList:
     def _key(org_id):
         record = MagicMock()
         record.org_id = org_id
+        record.deployment_id = None
         return record
 
     @staticmethod

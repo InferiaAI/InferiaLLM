@@ -1,7 +1,21 @@
 from datetime import datetime, timezone
 from typing import Annotated
 
-from pydantic import PlainSerializer, WithJsonSchema
+from pydantic import AfterValidator, PlainSerializer, WithJsonSchema
+
+
+def _path_name(value: str) -> str:
+    """New names must round-trip through a single decoded URL path segment."""
+    name = value.strip()
+    if not name.strip(".") or "/" in name or "\\" in name:
+        raise ValueError("Names cannot be empty, contain slashes or consist only of dots")
+    if any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in name):
+        raise ValueError("Names cannot contain control characters")
+    return name
+
+
+# Apply only to creates. Stored names must remain readable after an upgrade.
+NewPathName = Annotated[str, AfterValidator(_path_name)]
 
 
 def utcnow_naive():

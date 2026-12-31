@@ -95,10 +95,8 @@ async def check_database() -> DependencyHealth:
 async def check_redis() -> DependencyHealth:
     """Check connection to Redis."""
     try:
-        import redis.asyncio as redis
-        client = redis.from_url(settings.resolved_redis_url)
-        await client.ping()
-        await client.close()
+        from api_gateway.gateway.redis_pool import get_redis_client
+        await get_redis_client().ping()
         return DependencyHealth(name="Redis", status="online")
     except Exception as e:
         logger.error(f"Redis health check failed: {e}")

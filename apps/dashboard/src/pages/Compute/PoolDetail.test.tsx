@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import PoolDetail from "./PoolDetail";
 
 // Stub NodeDetail so clicking into a node route renders a recognisable marker
@@ -13,6 +14,18 @@ vi.mock("./NodeDetail", () => ({
 // ---------------------------------------------------------------------------
 // Mocks — factories must not reference top-level variables (hoisting)
 // ---------------------------------------------------------------------------
+
+vi.mock("@/hooks/useComputeProviders", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/hooks/useComputeProviders")>(),
+  useComputeProviders: () => ({
+    data: [
+      { id: "worker", pool_mode: "worker" },
+      { id: "azure", pool_mode: "cluster" },
+      { id: "aws", pool_mode: "aws" },
+      { id: "private-api", pool_mode: "direct", capabilities: { features: { existing_endpoint: true } } },
+    ],
+  }),
+}));
 
 vi.mock("@/services/poolService", () => ({
   getPool: vi.fn(),
@@ -95,11 +108,13 @@ const MOCK_POOL = {
   pool_type: "gpu",
   gpu_count: 1,
   allowed_gpu_types: ["A10G"],
-  lifecycle_state: "active",
+  lifecycle_state: "running",
   is_active: true,
   owner_type: "user",
   owner_id: "org-1",
   max_cost_per_hour: 2.0,
+  max_nodes: 17,
+  region_constraint: ["west-a", "west-b"],
   is_dedicated: false,
   scheduling_policy_json: "{}",
   provider_pool_id: "aws/g5.xlarge",
@@ -109,18 +124,21 @@ const MOCK_POOL = {
   updated_at: "2026-01-01T00:00:00Z",
 };
 
+const firstPage = {
+  total: 26,
+  deployments: Array.from({ length: 25 }, (_, index) => ({
+    deployment_id: "id-" + index,
+    model_name: "assistant-" + index,
+    state: "RUNNING",
+  })),
+};
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
 function renderPoolDetail() {
-  return render(
-    <MemoryRouter initialEntries={["/dashboard/compute/pools/pool-123"]}>
-      <Routes>
-        <Route path="/dashboard/compute/pools/:id/*" element={<PoolDetail />} />
-      </Routes>
-    </MemoryRouter>,
-  );
+  return renderAt("/dashboard/compute/pools/pool-123");
 }
 
 async function waitForPoolLoad() {
@@ -161,7 +179,7 @@ describe("PoolDetail", () => {
     (workerService.revokeWorker as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
 
     const api = await import("@/lib/api");
-    (api.computeApi.get as ReturnType<typeof vi.fn>).mockResolvedValue({ data: { deployments: [] } });
+    (api.computeApi.get as ReturnType<typeof vi.fn>).mockResolvedValue({ data: { deployments: [], total: 0 } });
   });
 
   it("renders pool name on load", async () => {
@@ -184,15 +202,133 @@ describe("PoolDetail", () => {
     await waitForPoolLoad();
     await user.click(screen.getByRole("button", { name: "Deployments" }));
     expect(
-      screen.getByText("No deployments on this pool."),
+      await screen.findByText("No deployments on this pool."),
     ).toBeInTheDocument();
+  });
+
+  it("shows the pool total and moves through the server pages", async () => {
+    const { computeApi } = await import("@/lib/api");
+    const get = vi.mocked(computeApi.get);
+    get.mockResolvedValueOnce({ data: firstPage })
+      .mockResolvedValueOnce({ data: { total: 26, deployments: [
+        { deployment_id: "id-25", model_name: "assistant-25", state: "RUNNING" },
+      ] } })
+      .mockResolvedValueOnce({ data: firstPage });
+    renderPoolDetail();
+    await screen.findByText("26");
+    expect(screen.getByText("Configured")).toBeInTheDocument();
+    expect(screen.queryByText(/^running$/i)).toBeNull();
+    expect(get).toHaveBeenLastCalledWith("/deployment/deployments", expect.objectContaining({
+      params: { pool_id: "pool-123", limit: 25, offset: 0 },
+    }));
+    await userEvent.click(screen.getByRole("button", { name: "Deployments" }));
+    expect(screen.getByText("1–25 of 26")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Previous" })).toBeDisabled();
+    await userEvent.click(screen.getByRole("button", { name: "Next" }));
+    await screen.findByText("26–26 of 26");
+    expect(get).toHaveBeenLastCalledWith("/deployment/deployments", expect.objectContaining({
+      params: { pool_id: "pool-123", limit: 25, offset: 25 },
+    }));
+    expect(screen.getByText("assistant-25")).toBeInTheDocument();
+    expect(screen.getByText("RUNNING")).toBeInTheDocument();
+    expect(screen.getByText("Configured")).toBeInTheDocument();
+    expect(screen.queryByText("assistant-0")).toBeNull();
+    expect(screen.getByRole("button", { name: "Next" })).toBeDisabled();
+    await userEvent.click(screen.getByRole("button", { name: "Previous" }));
+    await screen.findByText("assistant-0");
+  });
+
+  it("never reports a failed or incomplete deployment count as zero and supports retry", async () => {
+    const { computeApi } = await import("@/lib/api");
+    vi.mocked(computeApi.get).mockRejectedValueOnce(new Error("Unavailable"))
+      .mockResolvedValueOnce({ data: { deployments: [] } })
+      .mockResolvedValueOnce({ data: firstPage });
+    renderPoolDetail();
+    await screen.findByText("Unavailable");
+    expect(screen.getByText("Deployments", { selector: "div" }).nextElementSibling).toHaveTextContent("Unavailable");
+    await userEvent.click(screen.getByRole("button", { name: "Deployments" }));
+    expect(screen.queryByText("No deployments on this pool.")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await screen.findByText("Unavailable");
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await screen.findByText("1–25 of 26");
+  });
+
+  it("aborts old pages and resets the offset when changing pools", async () => {
+    const { computeApi } = await import("@/lib/api");
+    const { getPool } = await import("@/services/poolService");
+    vi.mocked(getPool).mockImplementation(async id => ({ ...MOCK_POOL, pool_id: id, pool_name: id + " pool" }));
+    let finish!: () => void;
+    const get = vi.mocked(computeApi.get);
+    get.mockResolvedValueOnce({ data: firstPage }).mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ data: { total: 26, deployments: [{ deployment_id: "stale", model_name: "old model" }] } });
+    })).mockResolvedValueOnce({ data: {
+      total: 1, deployments: [{ deployment_id: "fresh", model_name: "new model" }],
+    } });
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter initialEntries={["/dashboard/compute/pools/pool-123/deployments"]}>
+          <Link to="/dashboard/compute/pools/pool-456/deployments">Other pool</Link>
+          <Routes><Route path="/dashboard/compute/pools/:id/*" element={<PoolDetail />} /></Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await userEvent.click(await screen.findByRole("button", { name: "Next" }));
+    await screen.findByText("Loading…");
+    const signal = get.mock.calls[1][1]?.signal;
+    await userEvent.click(screen.getByText("Other pool"));
+    await screen.findByText("new model");
+    expect(signal?.aborted).toBe(true);
+    expect(get).toHaveBeenLastCalledWith("/deployment/deployments", expect.objectContaining({
+      params: { pool_id: "pool-456", limit: 25, offset: 0 },
+    }));
+    await act(async () => { finish(); });
+    expect(screen.queryByText("old model")).toBeNull();
+    expect(screen.getByText("new model")).toBeInTheDocument();
+  });
+
+  it("rejects unfiltered responses from a gateway that ignores the pool ID", async () => {
+    const { computeApi } = await import("@/lib/api");
+    vi.mocked(computeApi.get).mockResolvedValueOnce({ data: {
+      total: 1, deployments: [{ deployment_id: "other", pool_id: "pool-456", model_name: "other model" }],
+    } });
+    renderAt("/dashboard/compute/pools/pool-123/deployments");
+    await screen.findByText("Unavailable");
+    expect(screen.queryByText("other model")).toBeNull();
+    expect(screen.queryByText("No deployments on this pool.")).toBeNull();
+  });
+
+  it("shows resource IDs instead of nominal hardware or prices for existing services", async () => {
+    const { getPool } = await import("@/services/poolService");
+    vi.mocked(getPool).mockResolvedValue({
+      ...MOCK_POOL, provider: "private-api", provider_pool_id: "rack-west", allowed_gpu_types: ["nominal"],
+    });
+    renderPoolDetail();
+    await screen.findByText("Existing service");
+    expect(screen.getByText("Resource ID")).toBeInTheDocument();
+    expect(screen.getByText("rack-west")).toBeInTheDocument();
+    expect(screen.queryByText(/GPU|nominal|Max Cost|\$2\.00/i)).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Settings" }));
+    expect(screen.queryByText(/\$\/hr cap|\$2\.00/)).toBeNull();
+  });
+
+  it("retains hardware counts on providers without the optional endpoint capability", async () => {
+    renderPoolDetail();
+    await screen.findByText("GPU Free / Total");
+    expect(screen.getByText("GPU Count")).toBeInTheDocument();
+    expect(screen.getByText("A10G")).toBeInTheDocument();
+    expect(screen.getByText("$2.00")).toBeInTheDocument();
   });
 
   it("clicking Settings tab shows settings and danger zone", async () => {
     const user = userEvent.setup();
     renderPoolDetail();
     await waitForPoolLoad();
+    expect(screen.getByText("west-a, west-b")).toBeInTheDocument();
+    expect(screen.getByText("17")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Settings" }));
+    expect(screen.getByText("west-a, west-b")).toBeInTheDocument();
+    expect(screen.getByText("17")).toBeInTheDocument();
     expect(screen.getByText("Delete Pool")).toBeInTheDocument();
   });
 
@@ -484,11 +620,13 @@ const MOCK_WORKER: import("@/services/workerService").WorkerView = {
 
 function renderAt(path: string) {
   return render(
-    <MemoryRouter initialEntries={[path]}>
-      <Routes>
-        <Route path="/dashboard/compute/pools/:id/*" element={<PoolDetail />} />
-      </Routes>
-    </MemoryRouter>,
+    <QueryClientProvider client={new QueryClient()}>
+      <MemoryRouter initialEntries={[path]}>
+        <Routes>
+          <Route path="/dashboard/compute/pools/:id/*" element={<PoolDetail />} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
   );
 }
 
@@ -522,8 +660,15 @@ describe("PoolDetail — Workers tab", () => {
 
     const api = await import("@/lib/api");
     (api.computeApi.get as ReturnType<typeof vi.fn>).mockResolvedValue({
-      data: { deployments: [] },
+      data: { deployments: [], total: 0 },
     });
+  });
+
+  it("allows worker registration on an operator-owned cluster", async () => {
+    const { getPool } = await import("@/services/poolService");
+    vi.mocked(getPool).mockResolvedValue({ ...MOCK_POOL, provider: "azure" });
+    renderAt("/dashboard/compute/pools/pool-123/workers");
+    expect(await screen.findByRole("button", { name: "Add worker" })).toBeInTheDocument();
   });
 
   it("is hidden on a pool whose provider creates its own nodes", async () => {
@@ -556,10 +701,37 @@ describe("PoolDetail — Workers tab", () => {
   it("tells you how to get a worker when the pool is empty", async () => {
     await useWorkerPool();
     renderPoolDetail();
-    await waitForPoolLoad();
-
-    await userEvent.click(await screen.findByRole("button", { name: "Workers" }));
+    expect(await screen.findByText("Awaiting worker")).toBeInTheDocument();
+    expect(screen.queryByText(/^running$/i)).toBeNull();
+    expect(screen.getByRole("button", { name: "About Pool status" })).toBeInTheDocument();
+    expect(screen.getByText(/Connect a GPU host before deploying/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Set up a worker" }));
     expect(await screen.findByText(/No workers yet/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add worker" })).toBeInTheDocument();
+  });
+
+  it.each(["Failed", "Stopping", "Stopped", "Terminating", "Terminated", "Inactive"])("gives %s priority over worker availability", async label => {
+    const { getPool } = await import("@/services/poolService");
+    vi.mocked(getPool).mockResolvedValue({
+      ...WORKER_POOL, is_active: false, lifecycle_state: label === "Inactive" ? "running" : label.toLowerCase(),
+    });
+    renderPoolDetail();
+    expect(await screen.findByText(label)).toBeInTheDocument();
+    expect(screen.queryByText("Set up a worker")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Workers" }));
+    expect(await screen.findByText("This pool cannot accept new workers.")).toBeInTheDocument();
+    expect(screen.queryByText("Add worker")).toBeNull();
+  });
+
+  it("distinguishes disconnected workers from an empty pool", async () => {
+    await useWorkerPool();
+    const { listWorkers } = await import("@/services/workerService");
+    vi.mocked(listWorkers).mockResolvedValue([{ ...MOCK_WORKER, connected: false }]);
+    renderPoolDetail();
+    expect(await screen.findByText("Disconnected")).toBeInTheDocument();
+    expect(screen.getByText(/Check the worker logs/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "View workers" }));
+    expect(screen.getByText("offline")).toBeInTheDocument();
   });
 
   it("lists a registered worker", async () => {
@@ -568,12 +740,71 @@ describe("PoolDetail — Workers tab", () => {
     (listWorkers as ReturnType<typeof vi.fn>).mockResolvedValue([MOCK_WORKER]);
 
     renderPoolDetail();
-    await waitForPoolLoad();
+    expect(await screen.findByText("1 worker connected")).toBeInTheDocument();
+    expect(screen.getByText(/No connected worker has reported GPUs/)).toBeInTheDocument();
+    expect(screen.queryByText("Deploy a recipe")).toBeNull();
     await userEvent.click(await screen.findByRole("button", { name: "Workers" }));
 
     expect(await screen.findByText("gpu-host-1")).toBeInTheDocument();
     expect(screen.getByText("online")).toBeInTheDocument();
     expect(screen.getByText("qwen3:4b")).toBeInTheDocument();
+  });
+
+  it("counts only reported capacity on live hosts and separates system RAM from GPU memory", async () => {
+    await useWorkerPool();
+    const { listWorkers } = await import("@/services/workerService");
+    vi.mocked(listWorkers).mockResolvedValue([
+      { ...MOCK_WORKER, allocatable: { gpu: "8", memory_gb: "256" }, used: { gpu: "6" } },
+      { ...MOCK_WORKER, node_id: "offline", connected: false, allocatable: { gpu: "4" } },
+      { ...MOCK_WORKER, node_id: "revoked", state: "terminated", allocatable: { gpu: "2" } },
+    ]);
+    renderPoolDetail();
+    expect(await screen.findByText("8")).toBeInTheDocument();
+    expect(screen.getByText("1 of 2 workers connected")).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: "Deploy a recipe" })).toHaveAttribute("href", "/dashboard/deployments/new");
+    expect(screen.queryByText(/GPU Free|GPU Count|A10G/)).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Workers" }));
+    expect(screen.getByText("8 GPUs")).toBeInTheDocument();
+    expect(screen.getByText("256 GiB host RAM")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Metrics" })).toHaveAttribute("href", "/dashboard/compute/pools/pool-123/nodes/worker-node-1/metrics");
+    expect(screen.getByRole("link", { name: "Deploy a recipe" })).toHaveAttribute("href", "/dashboard/deployments/new");
+  });
+
+  it("marks an incomplete capacity total and explains missing GPUs", async () => {
+    await useWorkerPool();
+    const { listWorkers } = await import("@/services/workerService");
+    vi.mocked(listWorkers).mockResolvedValue([
+      { ...MOCK_WORKER, allocatable: { gpu: "4" } },
+      { ...MOCK_WORKER, node_id: "unknown", allocatable: { gpu: "0" } },
+    ]);
+    renderPoolDetail();
+    expect(await screen.findByText("≥ 4")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Workers" }));
+    expect(screen.getByText("No GPUs reported")).toBeInTheDocument();
+    expect(screen.getByText(/NVIDIA driver/)).toBeInTheDocument();
+  });
+
+  it("distinguishes a list error from an empty pool and retries", async () => {
+    await useWorkerPool();
+    const { listWorkers } = await import("@/services/workerService");
+    vi.mocked(listWorkers).mockRejectedValueOnce(new Error("unavailable")).mockResolvedValueOnce([MOCK_WORKER]);
+    renderAt("/dashboard/compute/pools/pool-123/workers");
+    await screen.findByText("Could not load workers.");
+    expect(screen.getByText("Worker status unavailable")).toBeInTheDocument();
+    expect(screen.queryByText("Awaiting worker")).toBeNull();
+    expect(screen.queryByText(/No workers yet|0 connected/)).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("gpu-host-1")).toBeInTheDocument();
+    expect(screen.getByText(/GPU count unavailable/)).toBeInTheDocument();
+  });
+
+  it("does not offer a token to read-only members", async () => {
+    await useWorkerPool();
+    const auth = await import("@/context/AuthContext");
+    (auth.useAuth as ReturnType<typeof vi.fn>).mockReturnValue({ hasPermission: () => false });
+    renderAt("/dashboard/compute/pools/pool-123/workers");
+    await screen.findByText(/Ask a deployment administrator/);
+    expect(screen.queryByRole("button", { name: "Add worker" })).toBeNull();
   });
 
   it("opens the mint modal from Add worker", async () => {
@@ -588,6 +819,7 @@ describe("PoolDetail — Workers tab", () => {
   });
 
   it("revokes a worker and refetches", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     await useWorkerPool();
     const { listWorkers, revokeWorker } = await import("@/services/workerService");
     (listWorkers as ReturnType<typeof vi.fn>).mockResolvedValue([MOCK_WORKER]);
@@ -598,6 +830,8 @@ describe("PoolDetail — Workers tab", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Revoke" }));
 
     await waitFor(() => expect(revokeWorker).toHaveBeenCalledWith("worker-node-1"));
+    expect(confirm).toHaveBeenCalled();
+    confirm.mockRestore();
   });
 
   it("offers no Revoke on an already-revoked worker", async () => {

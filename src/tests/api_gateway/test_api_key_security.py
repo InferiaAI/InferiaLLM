@@ -1,6 +1,8 @@
 """Tests for API key creation and verification security."""
 
 import asyncio
+import threading
+from types import SimpleNamespace
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 import cachetools
@@ -117,6 +119,50 @@ class TestRevokedKeys:
         await policy_engine.verify_api_key(mock_db, "sk-abc123")
 
         assert "is_active IS true" in _sql(mock_db.execute.call_args)
+
+    @pytest.mark.asyncio
+    async def test_bcrypt_is_bounded_coalesced_and_cancellation_safe(self, policy_engine, monkeypatch):
+        from api_gateway.policy import engine
+
+        monkeypatch.setattr(engine.settings, "api_key_verify_concurrency", 1)
+        loop = asyncio.get_running_loop()
+        started, release = asyncio.Event(), threading.Event()
+        threads = []
+
+        def verify(raw, stored):
+            threads.append(threading.get_ident())
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(3)
+            return raw == "sk-good"
+
+        monkeypatch.setattr(engine.auth_service, "verify_password", verify)
+        db = AsyncMock()
+        result = MagicMock()
+        row = SimpleNamespace(key_hash="hash")
+        result.scalars.return_value.all.return_value = [row]
+        db.execute.return_value = result
+
+        owner = asyncio.create_task(policy_engine.verify_api_key(db, "sk-good"))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=1)
+            owner.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await owner
+            others = [
+                asyncio.create_task(policy_engine.verify_api_key(db, key))
+                for key in ["sk-good"] * 8 + [f"sk-other{i}" for i in range(7)]
+            ]
+            await asyncio.sleep(0)
+            with pytest.raises(engine.HTTPException) as e:
+                await policy_engine.verify_api_key(db, "sk-busy")
+            assert e.value.status_code == 503
+            assert len(threads) == 1 and threads[0] != threading.get_ident()
+        finally:
+            release.set()
+        assert await asyncio.gather(*others) == [row] * 8 + [None] * 7
+        assert len(threads) == 8
+        result.scalars.return_value.all.return_value = []
+        assert await policy_engine.verify_api_key(db, "sk-good") is None
 
 
 class TestBoundKeys:

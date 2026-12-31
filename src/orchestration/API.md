@@ -1,622 +1,81 @@
-# Compute Abstraction Layer - API Reference
+# Operator API
 
-## Overview
+Use the private HTTPS origin of the [unified web service](../unified_web/app.py). Local development defaults to `http://127.0.0.1:8000` with the port set by `APP_PORT`. Keep the controller's HTTP and gRPC listeners private. Operators use the gateway for authentication, permissions and organization scope.
 
-This document describes the REST API endpoints for the Compute Abstraction Layer following the refactoring to support standardized, provider-agnostic compute provisioning.
+Check `GET /livez` for process health and `GET /readyz` before sending traffic. A 503 on readiness can indicate maintenance or an unavailable dependency. Test each model separately.
 
-## Base URL
+## Open a session
 
-```
-http://localhost:8080  # HTTP API
-```
+For local access, send JSON fields `username` (email) and `password` to `POST /api/auth/login`. If the server returns 403 with `TOTP_REQUIRED`, submit again with `totp_code`. For single sign-on, use the [dashboard sign-in flow](../../docs/operations/auth.md).
 
-## Authentication
+Send `Authorization: Bearer <access_token>` on operator requests. Check `GET /api/auth/me` for the active `org_id` and `GET /api/auth/permissions` for access. The gateway supplies the organization. An owner ID in a URL or request body cannot switch tenants.
 
-All endpoints require appropriate authentication via API keys or session tokens (implementation-specific).
+## Find capacity
 
-## Endpoints
+Paths in this table are relative to **`/api/v1`**. Reads require `deployment:list`. Pool creation, worker enrollment and deployment creation require `deployment:create`. Use the [adapter guide](ADAPTERS.md) to enable a site before creating its pool.
 
-### Provider Management
+| Method and path | Purpose |
+| --- | --- |
+| `GET /inventory/providers` | Read enabled provider IDs, modes and capabilities. |
+| `GET /deployment/provider/resources` | Filter discovery with `provider`. Check for partial errors when querying all providers. |
+| `POST /deployment/createpool` | Register a pool and save the returned `pool_id`. Creation records metadata. Provisioning happens at deployment time. |
+| `GET /deployment/listPools/{owner_id}` | Pass the active organization ID. Search with `q` and page through `pools` using `limit`, `offset` and the returned `total`. |
+| `GET /deployment/pool/{pool_id}` | Check provider, lifecycle, GPU constraints and node cap. |
+| `POST /admin/workers/tokens` | For [worker pools](../../apps/worker/README.md), send `pool_id` and optionally `ttl_hours` from 1 to 24. Treat the full response as secret. |
+| `GET /admin/workers/pool/{pool_id}` | Check connected workers and available capacity. |
 
-#### List Provider Resources
+## Deploy and verify
 
-```http
-GET /provider/resources?provider={provider}
-```
+The [GPU-free lab](../../docs/operations/simulation.md#existing-private-lab) uses an existing service. Configure the managed endpoint catalog first. In the following request, replace the organization ID and save the returned pool UUID. The managed adapter looks up `provider_pool_id` in that catalog. Direct pools also require a nonempty `allowed_gpu_types` list.
 
-Returns available compute resources from registered providers.
-
-**Query Parameters:**
-- `provider` (optional): Filter by specific provider (e.g., "nosana", "akash", "k8s")
-  - If omitted, returns resources from all registered providers
-
-**Response:**
-```json
-{
-  "resources": [
-    {
-      "provider": "nosana",
-      "provider_resource_id": "nosana-rtx3090",
-      "gpu_type": "rtx3090",
-      "gpu_count": 1,
-      "gpu_memory_gb": 24,
-      "vcpu": 8,
-      "ram_gb": 32,
-      "region": "global",
-      "pricing_model": "fixed",
-      "price_per_hour": 0.50,
-      "metadata": {
-        "market_address": "..."
-      },
-      "_provider": "nosana"
-    }
-  ],
-  "errors": [
-    {
-      "provider": "akash",
-      "error": "Connection timeout"
-    }
-  ]
-}
-```
-
-**Status Codes:**
-- `200`: Success
-- `400`: Invalid provider specified
-- `500`: Internal server error
-
----
-
-### Inventory Management
-
-#### Heartbeat
-
-```http
-POST /inventory/heartbeat
-```
-
-Updates node status and triggers deployment state synchronization.
-
-**Request Body:**
-```json
-{
-  "provider": "nosana",
-  "provider_instance_id": "job-address-123",
-  "gpu_allocated": 1,
-  "vcpu_allocated": 8,
-  "ram_gb_allocated": 32,
-  "health_score": 100,
-  "state": "READY",
-  "expose_url": "https://node-123.nosana.io"
-}
-```
-
-**States:**
-- `READY`: Node is operational
-- `BUSY`: Node is running workloads
-- `UNHEALTHY`: Node has issues
-- `TERMINATED`: Node is stopped
-- `FAILED`: Node failed (ephemeral providers only)
-
-**Response:**
-```json
-{
-  "status": "ok"
-}
-```
-
-**Status Codes:**
-- `200`: Success
-- `404`: Node not found
-- `500`: Internal server error
-
----
-
-#### List Nodes by Provider
-
-```http
-GET /inventory/nodes/{provider}
-```
-
-Returns all nodes registered for a specific provider.
-
-**Path Parameters:**
-- `provider` (required): Provider name (e.g., "nosana", "akash", "k8s")
-
-**Response:**
-```json
-{
-  "nodes": [
-    {
-      "id": "uuid",
-      "pool_id": "uuid",
-      "provider": "nosana",
-      "provider_instance_id": "job-address-123",
-      "hostname": "nosana-abc123",
-      "gpu_total": 1,
-      "gpu_allocated": 1,
-      "vcpu_total": 8,
-      "vcpu_allocated": 8,
-      "ram_gb_total": 32,
-      "ram_gb_allocated": 32,
-      "state": "ready",
-      "health_score": 100,
-      "expose_url": "https://node-123.nosana.io",
-      "last_heartbeat": "2026-02-18T12:00:00Z",
-      "created_at": "2026-02-18T10:00:00Z",
-      "updated_at": "2026-02-18T12:00:00Z"
-    }
-  ]
-}
-```
-
-**Status Codes:**
-- `200`: Success
-- `500`: Internal server error
-
----
-
-#### List Registered Providers
-
-```http
-GET /inventory/providers
-```
-
-Returns all registered providers and their capabilities.
-
-**Response:**
-```json
-{
-  "providers": {
-    "nosana": {
-      "adapter_type": "depin",
-      "capabilities": {
-        "supports_log_streaming": true,
-        "supports_confidential_compute": true,
-        "supports_spot_instances": false,
-        "supports_multi_gpu": true,
-        "is_ephemeral": true,
-        "requires_readiness_poll": true,
-        "readiness_timeout_seconds": 300,
-        "polling_interval_seconds": 20,
-        "requires_sidecar": true,
-        "supports_direct_provisioning": true,
-        "pricing_model": "fixed",
-        "features": {
-          "job_based": true,
-          "market_based_pricing": true,
-          "blockchain_backed": true
-        }
-      }
-    },
-    "akash": {
-      "adapter_type": "depin",
-      "capabilities": {
-        "supports_log_streaming": false,
-        "is_ephemeral": true,
-        "pricing_model": "auction",
-        "features": {
-          "sdl_based": true,
-          "auction_based_pricing": true
-        }
-      }
-    },
-    "k8s": {
-      "adapter_type": "on_prem",
-      "capabilities": {
-        "is_ephemeral": false,
-        "pricing_model": "fixed",
-        "features": {
-          "native_k8s": true,
-          "pod_based": true
-        }
-      }
-    }
-  }
-}
-```
-
-**Status Codes:**
-- `200`: Success
-- `500`: Internal server error
-
----
-
-### Compute Pool Management
-
-#### Create Pool
-
-```http
-POST /createpool
-```
-
-Creates a new compute pool for resource allocation.
-
-**Request Body:**
-```json
-{
-  "pool_name": "my-gpu-pool",
-  "owner_type": "user",
-  "owner_id": "user-123",
-  "provider": "nosana",
-  "allowed_gpu_types": ["rtx3090", "rtx4090"],
-  "max_cost_per_hour": 1.00,
-  "is_dedicated": false,
-  "provider_pool_id": "market-address-123",
-  "scheduling_policy_json": "{}"
-}
-```
-
-**Validation:**
-- Provider must be registered in the adapter system
-- Provider_pool_id format validated based on provider type
-
-**Response:**
-```json
-{
-  "pool_id": "uuid",
-  "status": "CREATED"
-}
-```
-
-**Status Codes:**
-- `200`: Success
-- `400`: Invalid provider or validation error
-- `409`: Pool already exists
-- `500`: Internal server error
-
----
-
-#### List Pools
-
-```http
-GET /listPools/{owner_id}
-```
-
-Returns all compute pools for an owner.
-
-**Path Parameters:**
-- `owner_id` (required): Owner identifier
-
-**Response:**
-```json
-{
-  "pools": [
-    {
-      "pool_id": "uuid",
-      "pool_name": "my-gpu-pool",
-      "provider": "nosana",
-      "state": "ACTIVE",
-      "allowed_gpu_types": ["rtx3090"],
-      "created_at": "2026-02-18T10:00:00Z"
-    }
-  ]
-}
-```
-
----
-
-#### Delete Pool
-
-```http
-POST /deletepool/{pool_id}
-```
-
-Deletes a compute pool.
-
-**Path Parameters:**
-- `pool_id` (required): Pool identifier
-
-**Response:**
-```json
-{
-  "pool_id": "uuid",
-  "status": "DELETED"
-}
-```
-
----
-
-### Deployment Management
-
-#### Deploy Model
-
-```http
-POST /deploy
-```
-
-Creates a new model deployment.
-
-**Request Body:**
-```json
-{
-  "pool_id": "uuid",
-  "model_id": "optional-model-uuid",
-  "model_name": "llama-2-7b",
-  "model_version": "v1.0",
-  "replicas": 1,
-  "gpu_per_replica": 1,
-  "configuration": {
-    "image": "vllm/vllm-openai:latest",
-    "engine": "vllm",
-    "workload_type": "inference"
-  }
-}
-```
-
-**Response:**
-```json
-{
-  "deployment_id": "uuid",
-  "status": "PENDING"
-}
-```
-
----
-
-#### Get Deployment Status
-
-```http
-GET /status/{deployment_id}
-```
-
-Returns deployment status and details.
-
-**Path Parameters:**
-- `deployment_id` (required): Deployment identifier
-
-**Response:**
-```json
-{
-  "deployment_id": "uuid",
-  "state": "RUNNING",
-  "model_name": "llama-2-7b",
-  "endpoint": "https://node-123.nosana.io",
-  "pool_id": "uuid",
-  "replicas": 1,
-  "created_at": "2026-02-18T10:00:00Z"
-}
-```
-
----
-
-#### Terminate Deployment
-
-```http
-POST /terminate
-```
-
-Terminates a running deployment.
-
-**Request Body:**
-```json
-{
-  "deployment_id": "uuid"
-}
-```
-
-**Response:**
-```json
-{
-  "deployment_id": "uuid",
-  "status": "TERMINATING"
-}
-```
-
----
-
-#### List Deployments
-
-```http
-GET /listDeployments/{pool_id}
-```
-
-Returns all deployments for a pool.
-
-**Path Parameters:**
-- `pool_id` (required): Pool identifier
-
-**Response:**
-```json
-{
-  "deployments": [
-    {
-      "deployment_id": "uuid",
-      "model_name": "llama-2-7b",
-      "state": "RUNNING",
-      "replicas": 1,
-      "endpoint": "https://node-123.nosana.io",
-      "created_at": "2026-02-18T10:00:00Z"
-    }
-  ]
-}
-```
-
----
-
-### Logs
-
-#### Get Deployment Logs
-
-```http
-GET /logs/{deployment_id}
-```
-
-Returns logs for a deployment.
-
-**Path Parameters:**
-- `deployment_id` (required): Deployment identifier
-
-**Query Parameters:**
-- `tail` (optional): Number of lines to return (default: 100)
-
-**Response:**
-```json
-{
-  "logs": [
-    "2026-02-18 12:00:00 INFO: Server starting...",
-    "2026-02-18 12:00:01 INFO: Model loaded successfully",
-    "2026-02-18 12:00:02 INFO: Listening on port 8000"
-  ],
-  "provider": "nosana"
-}
-```
-
-**Status Codes:**
-- `200`: Success
-- `404`: Deployment not found
-- `500`: Failed to fetch logs
-
----
-
-#### Stream Deployment Logs (WebSocket)
-
-```http
-GET /logs/{deployment_id}/stream
-```
-
-Returns WebSocket connection details for real-time log streaming.
-
-**Path Parameters:**
-- `deployment_id` (required): Deployment identifier
-
-**Response:**
-```json
-{
-  "ws_url": "ws://localhost:3000/nosana",
-  "provider": "nosana",
-  "subscription": {
-    "type": "subscribe_logs",
-    "jobId": "job-address-123",
-    "nodeAddress": "node-address-456"
-  },
-  "supported": true
-}
-```
-
-**Note:** If provider doesn't support streaming:
-```json
-{
-  "ws_url": null,
-  "supported": false,
-  "message": "Log streaming not yet implemented for {provider}"
-}
-```
-
----
-
-## Error Handling
-
-All endpoints follow standard HTTP status codes:
-
-- `200 OK`: Request successful
-- `400 Bad Request`: Invalid request parameters
-- `404 Not Found`: Resource not found
-- `409 Conflict`: Resource already exists
-- `500 Internal Server Error`: Server-side error
-
-Error responses include descriptive messages:
+`POST /api/v1/deployment/createpool`
 
 ```json
 {
-  "detail": "No adapter registered for provider 'unknown'. Available providers: ['nosana', 'akash', 'k8s']"
+  "pool_name": "lab-model", "owner_type": "organization", "owner_id": "<org_id>",
+  "provider": "managed", "provider_pool_id": "rack-1", "allowed_gpu_types": ["rack-1"],
+  "gpu_count": 1, "max_nodes": 1, "is_dedicated": true,
+  "max_cost_per_hour": 0, "scheduling_policy_json": "{}"
 }
 ```
 
-## Provider-Agnostic Design
+An infrastructure administrator publishes a [recipe](../../docs/operations/recipes.md) for that pool. For the lab, use recipe ID `echo`, provider `managed`, source `endpoint`, engine `vllm`, model `lab-model`, revision `sim-1` and one GPU per replica.
 
-The API has been refactored to be provider-agnostic:
+Call `GET /api/v1/deployment/recipes?pool_id=<pool_id>`. Review a matching entry from `recipes`. If the list is empty, check the pool UUID, provider, GPU count and catalog. Submit only the pool UUID, reviewed `id` and `digest`, and a unique deployment name. Use up to 63 lowercase letters and digits with optional internal hyphens.
 
-1. **No hardcoded provider names**: All provider-specific logic uses the capabilities system
-2. **Standardized responses**: All providers return resources in the same format
-3. **Capability discovery**: `/inventory/providers` exposes what each provider supports
-4. **Unified error handling**: Consistent error messages across all providers
+`POST /api/v1/deployment/deploy-recipe`
 
-## Migration Notes
-
-### Before (Provider-Specific)
-```
-GET /provider/resources  # Always defaulted to nosana
+```json
+{
+  "pool_id": "<pool_id>", "recipe_id": "echo",
+  "digest": "<digest_from_reviewed_recipe>", "model_name": "lab-model"
+}
 ```
 
-### After (Provider-Agnostic)
-```
-GET /provider/resources              # Returns all providers
-GET /provider/resources?provider=X   # Returns specific provider
-```
+The controller rechecks the selected recipe and supplies the model, engine and resource settings. A changed recipe or duplicate active name can return 409. Refresh the list and review the current version before retrying. A 422 can indicate invalid input or failed model checks. A 503 can indicate a catalog, adapter or capacity problem.
 
-### Before (Hardcoded Logic)
-```python
-if provider == "nosana":
-    timeout = 300
-```
+1. Save `deployment_id`. Poll `GET /api/v1/deployment/status/{deployment_id}` until `RUNNING` with a bounded timeout. On failure, check `GET /api/v1/deployment/logs/{deployment_id}/persisted` for a captured snapshot. After a timeout, reconcile the deployment list before retrying creation.
+2. With `api_key:create`, send `name` and `deployment_id` to `POST /api/management/api-keys`. Save the returned `id` and one-time `secret_key` securely.
+3. Use the scoped key as the bearer credential for `POST /inf/v1/chat/completions`. Set `model` to the deployment's `model_name`. The engine receives `inference_model`. Test ordinary and streamed responses.
 
-### After (Capability-Based)
-```python
-adapter = get_adapter(provider)
-timeout = adapter.get_capabilities().readiness_timeout_seconds
-```
+The [disposable lab](../../scripts/smoke/lab.py) calls the [simulator helper](../../scripts/smoke/simulator.py) with a temporary recipe file. It verifies rejection of an incorrect digest and compares `configuration.approved_recipe` with the reviewed entry.
 
-## Testing Examples
+## Other deployment paths
 
-### cURL Examples
+For a separately operated [external service](../../docs/operations/gateway-routing.md), `POST /api/v1/deployment/deploy` accepts `workload_type=external` without a pool. This registers an endpoint. Confirm serving with an actual request. Restrict outbound network access independently of recipe approval.
 
-**List all provider resources:**
-```bash
-curl http://localhost:8080/provider/resources
-```
+Raw pool launches through that route are for legacy installations with `INFERIA_DEPLOYMENT_RECIPES_FILE` unset. With a configured file, an empty catalog authorizes no pool launches. A superadmin can inspect shared copies under **Administration → Model cache**. The [cache API](models/model_cache/api.py) retains separate permissions for listing, staging and removal. A cached file grants no launch approval.
 
-**List specific provider:**
-```bash
-curl http://localhost:8080/provider/resources?provider=nosana
-```
+## Change or retire a deployment
 
-**Get provider capabilities:**
-```bash
-curl http://localhost:8080/inventory/providers
-```
+| Method and path | Operation |
+| --- | --- |
+| `GET /api/v1/deployment/deployments` | List deployments across the active organization. Pass `pool_id=<UUID>` to filter both rows and total to one pool. Both this and the pool list default to `limit=100` with a maximum of 500 and a zero-based `offset`. |
+| `PATCH /api/v1/deployment/update/{deployment_id}` | Use `deployment:update` for external or legacy deployments. Configured pool recipes require a new deployment to change settings. |
+| `POST /api/v1/deployment/terminate` | Stop a deployment with `deployment:update`. Send `deployment_id` in the JSON body. |
+| `POST /api/v1/deployment/start` | Resume with the same body and permission. Check status and test serving again. |
+| `DELETE /api/management/api-keys/{key_id}` | Revoke the key with `api_key:revoke`. Verify denial across replicas after cache expiry. |
+| `DELETE /api/v1/deployment/delete/{deployment_id}` | Permanently remove a stopped deployment with `deployment:delete`. |
+| `DELETE /api/v1/deployment/pool/{pool_id}` | **Destructive**. Removes the pool's deployments and can tear down provisioned resources. Requires `deployment:delete`. Confirm cleanup at the provider before disabling its adapter. |
 
-**Create pool:**
-```bash
-curl -X POST http://localhost:8080/createpool \
-  -H "Content-Type: application/json" \
-  -d '{
-    "pool_name": "test-pool",
-    "owner_type": "user",
-    "owner_id": "user-123",
-    "provider": "nosana",
-    "allowed_gpu_types": ["rtx3090"],
-    "max_cost_per_hour": 0.50,
-    "is_dedicated": false,
-    "provider_pool_id": "market-123",
-    "scheduling_policy_json": "{}"
-  }'
-```
-
-**Send heartbeat:**
-```bash
-curl -X POST http://localhost:8080/inventory/heartbeat \
-  -H "Content-Type: application/json" \
-  -d '{
-    "provider": "nosana",
-    "provider_instance_id": "job-123",
-    "state": "READY",
-    "expose_url": "https://node-123.nosana.io"
-  }'
-```
-
-## Rate Limiting
-
-Rate limits may apply to certain endpoints depending on your deployment configuration.
-
-## Changelog
-
-### v2.0.0 (Refactored)
-- Added `/inventory/providers` endpoint for capability discovery
-- Modified `/provider/resources` to support all providers
-- Added provider validation to pool creation
-- Removed hardcoded Nosana defaults
-- Implemented capability-based ephemeral detection
-
-### v1.0.0 (Legacy)
-- Initial API with Nosana-specific implementation
+See [gateway permissions](../api_gateway/gateway/proxy_routes.py), [request schemas and handlers](models/model_deployment/deployment_server.py) and [key management](../api_gateway/management/api_keys.py) for the implementation.

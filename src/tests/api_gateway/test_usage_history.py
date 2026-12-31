@@ -96,6 +96,13 @@ async def test_history_is_per_key_and_model_in_the_callers_org_only():
                     MagicMock(), start=day - timedelta(days=7), end=day, db=db,
                 )
 
+            stats = await configuration.usage_stats_rows(db, org, day, None, 0)
+            assert sorted((s.requests, s.tokens) for s in stats) == [(2, 22), (4, 50)]
+            assert await configuration.usage_stats_rows(db, org, day, 1, 1) == stats[1:]
+            assert await configuration.usage_stats_rows(db, org, day, 1, 2) == []
+            empty = await configuration.usage_stats_rows(db, org, day + timedelta(days=1), 25, 0)
+            assert [(s.requests, s.tokens) for s in empty] == [(0, 0), (0, 0)]
+
         got = {(r.key_id, r.model): (r.requests, r.total_tokens, r.key_active) for r in result}
         assert got == {
             (live, "qwen"): (3, 40, True),

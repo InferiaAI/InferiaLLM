@@ -37,7 +37,7 @@ describe("SIDECAR_URL", () => {
     });
 });
 
-// ── COMPUTE_URL ends with /v1, not /api/v1 ─────────────────────────────────
+// The default routes match the single-port server. Split services may override them.
 
 describe("COMPUTE_URL", () => {
     afterEach(() => {
@@ -45,12 +45,12 @@ describe("COMPUTE_URL", () => {
         clearRuntimeConfig();
     });
 
-    it("ends with /v1 (not /api/v1) for default localhost base", async () => {
+    it("uses the same-origin gateway mounts by default", async () => {
         vi.resetModules();
         clearRuntimeConfig();
         const mod = await importApi();
-        expect(mod.COMPUTE_URL).toMatch(/\/v1$/);
-        expect(mod.COMPUTE_URL).not.toContain("/api/v1");
+        expect(mod.COMPUTE_URL).toBe("/api/v1");
+        expect(mod.INFERENCE_URL).toBe("/inf");
     });
 
     it("ends with /v1 when API_GATEWAY_URL is relative /api", async () => {
@@ -259,7 +259,7 @@ describe("toWsUrl — absolute http base with trailing slash", () => {
     });
 });
 
-describe("toWsUrl — default localhost:8000 base (no runtime config)", () => {
+describe("toWsUrl — default same-origin base (no runtime config)", () => {
     beforeEach(() => {
         vi.resetModules();
         clearRuntimeConfig();
@@ -270,9 +270,107 @@ describe("toWsUrl — default localhost:8000 base (no runtime config)", () => {
         clearRuntimeConfig();
     });
 
-    it("uses ws://localhost:8000 when no runtime config set", async () => {
+    it("targets the gateway mount on the page origin when no runtime config is set", async () => {
         const mod = await importApi();
         const result = mod.toWsUrl("/v1/workers/n1/logs");
-        expect(result).toBe("ws://localhost:8000/v1/workers/n1/logs");
+        expect(result).toBe("ws://localhost/api/v1/workers/n1/logs");
+    });
+});
+
+describe("shared session refresh", () => {
+    let location: Location;
+    beforeEach(() => {
+        vi.resetModules();
+        location = window.location;
+        Object.defineProperty(window, "location", {
+            configurable: true,
+            value: { ...location, pathname: "/dashboard", href: "http://localhost/dashboard" },
+        });
+        setRuntimeConfig({ API_GATEWAY_URL: "/api", AUTH_PROVIDER: "local" });
+    });
+
+    afterEach(async () => {
+        (await import("./tokenStore")).clearToken();
+        Object.defineProperty(window, "location", { configurable: true, value: location });
+        vi.restoreAllMocks();
+        clearRuntimeConfig();
+        vi.resetModules();
+    });
+
+    async function concurrentRequests() {
+        const { api, computeApi } = await importApi();
+        const store = await import("./tokenStore");
+        const { default: axios } = await import("axios");
+        store.setToken("expired");
+        store.setRefreshToken("refresh-only");
+        let complete!: (success: boolean) => void;
+        const post = vi.spyOn(axios, "post").mockImplementation(() => new Promise((resolve, reject) => {
+            complete = success => {
+                if (success) resolve({ data: { access_token: "renewed", refresh_token: "next" } });
+                else reject(new Error("private refresh error"));
+            };
+        }));
+        const calls: string[] = [];
+        const adapter: import("axios").AxiosAdapter = async config => {
+            calls.push(String(config.headers.Authorization));
+            if (config.headers.Authorization === "Bearer expired") {
+                throw { config, response: { status: 401 }, message: config.url };
+            }
+            return { config, data: config.url, headers: {}, status: 200, statusText: "OK" };
+        };
+        const results = Promise.allSettled([api.get("/one", { adapter }), computeApi.get("/two", { adapter })]);
+        await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(1));
+        expect(post).toHaveBeenCalledWith("/api/auth/refresh", null, {
+            timeout: 15_000, headers: { Authorization: "Bearer refresh-only" },
+        });
+        expect(calls).toEqual(["Bearer expired", "Bearer expired"]);
+        return { complete, results, calls, store, post };
+    }
+
+    it("rejects every waiter with its own original 401 on refresh failure", async () => {
+        const { complete, results, store, calls } = await concurrentRequests();
+        complete(false);
+        expect(await results).toMatchObject([
+            { status: "rejected", reason: { message: "/one", response: { status: 401 } } },
+            { status: "rejected", reason: { message: "/two", response: { status: 401 } } },
+        ]);
+        expect(calls).toHaveLength(2);
+        expect(store.getToken()).toBeNull();
+        expect(store.getRefreshToken()).toBeNull();
+        expect(window.location.href).toBe("/auth/login");
+    });
+
+    it("retries both clients with one renewed access token", async () => {
+        const { complete, results, store, calls, post } = await concurrentRequests();
+        complete(true);
+        expect(await results).toMatchObject([
+            { status: "fulfilled", value: { data: "/one" } },
+            { status: "fulfilled", value: { data: "/two" } },
+        ]);
+        expect(calls.slice(2)).toEqual(["Bearer renewed", "Bearer renewed"]);
+        expect(post).toHaveBeenCalledTimes(1);
+        expect(store.getRefreshToken()).toBe("next");
+    });
+
+    it("does not restore a session after signing out during refresh", async () => {
+        const { complete, results, store } = await concurrentRequests();
+        store.clearToken();
+        complete(true);
+        expect((await results).map(r => r.status)).toEqual(["rejected", "rejected"]);
+        expect(store.getToken()).toBeNull();
+        expect(store.getRefreshToken()).toBeNull();
+    });
+
+    it("bounds initial session restoration and keeps its explicit authorization", async () => {
+        const { api } = await importApi();
+        (await import("./tokenStore")).setToken("expired");
+        await api.post("/auth/refresh", null, {
+            headers: { Authorization: "Bearer restore" },
+            adapter: async config => {
+                expect(config.timeout).toBe(15_000);
+                expect(config.headers.Authorization).toBe("Bearer restore");
+                return { config, data: {}, headers: {}, status: 200, statusText: "OK" };
+            },
+        });
     });
 });

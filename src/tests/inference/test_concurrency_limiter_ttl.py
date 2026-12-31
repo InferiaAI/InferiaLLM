@@ -3,8 +3,80 @@
 import asyncio
 import pytest
 from cachetools import TTLCache
+from fastapi import HTTPException
 
 from inference.core.concurrency_limiter import UpstreamConcurrencyLimiter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("evict", ["ttl", "lru"])
+async def test_active_deployment_survives_cache_eviction(evict):
+    now = [0]
+    limiter = UpstreamConcurrencyLimiter()
+    limiter._deployment_semaphores = TTLCache(maxsize=1, ttl=10, timer=lambda: now[0])
+    limiter._per_deployment_limit = 1
+    limiter._acquire_timeout_seconds = 0.01
+    async with limiter.limit("pinned"):
+        if evict == "ttl":
+            now[0] += 11
+        else:
+            async with limiter.limit("other"):
+                pass
+        assert "pinned" not in limiter._deployment_semaphores
+        with pytest.raises(HTTPException) as e:
+            async with limiter.limit("pinned"):
+                pytest.fail("cache eviction reset a live slot")
+        assert e.value.status_code == 429
+    async with limiter.limit("pinned"):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_saturated_model_cannot_reserve_global_slots_and_queue_is_bounded():
+    limiter = UpstreamConcurrencyLimiter()
+    limiter._global_limit = 2
+    limiter._per_deployment_limit = 1
+    limiter._max_queued = 2
+    limiter._max_queued_per_deployment = 1
+    limiter._acquire_timeout_seconds = 3
+
+    async def attempt(key):
+        async with limiter.limit(key):
+            pass
+
+    async with limiter.limit("hot"):
+        blocked = asyncio.create_task(attempt("hot"))
+        await asyncio.sleep(0)
+        assert limiter._queued == 1
+        with pytest.raises(HTTPException) as exc:
+            await asyncio.wait_for(attempt("hot"), 0.5)
+        assert exc.value.status_code == 429 and exc.value.headers["Retry-After"] == "1"
+        await asyncio.wait_for(attempt("cold"), 0.5)
+        async with limiter.limit("cold"):
+            busy = asyncio.create_task(attempt("third"))
+            await asyncio.sleep(0)
+            assert limiter._queued == 2
+            with pytest.raises(HTTPException):
+                await asyncio.wait_for(attempt("fourth"), 0.5)
+            busy.cancel()
+            blocked.cancel()
+            await asyncio.gather(busy, blocked, return_exceptions=True)
+            assert limiter._queued == 0 and not limiter._waiting
+        await attempt("third")
+    assert limiter._global_semaphore._value == 2
+
+
+@pytest.mark.asyncio
+async def test_zero_queue_rejects_only_when_busy():
+    limiter = UpstreamConcurrencyLimiter()
+    limiter._per_deployment_limit = 1
+    limiter._max_queued = 0
+    async with limiter.limit("busy"):
+        with pytest.raises(HTTPException):
+            async with limiter.limit("busy"):
+                pytest.fail("wait disabled")
+        async with limiter.limit("idle"):
+            pass
 
 
 class TestConcurrencyLimiterTTLCache:

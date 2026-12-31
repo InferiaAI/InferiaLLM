@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "inferia-hosted"
+version = "0.1.0"
+description = "Optional hosted inference accounts, distribution and prepaid usage for InferiaLLM"
+requires-python = ">=3.11,<3.13"
+dependencies = ["inferiallm", "asyncpg>=0.30", "bcrypt>=4", "httpx>=0.27", "pydantic[email]>=2", "PyYAML>=6"]
+
+[project.entry-points."inferia.extensions"]
+hosted = "inferia_hosted:HostedExtension"
+
+[tool.setuptools]
+packages = ["inferia_hosted"]
+
+[tool.setuptools.package-data]
+inferia_hosted = ["migrations/*.sql", "static/*"]
+
+[tool.uv.sources]
+inferiallm = { workspace = true }

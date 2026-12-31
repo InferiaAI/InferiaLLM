@@ -1,238 +1,116 @@
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { Trash2, Plus, Database, AlertCircle } from "lucide-react";
-import { Link } from "react-router-dom";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Navigate } from "react-router-dom";
+import { RefreshCw, Trash2 } from "lucide-react";
 import { toast } from "sonner";
-import { cn } from "@/lib/utils";
-import { useAuth } from "@/context/AuthContext";
-import {
-  listModels,
-  deleteModel,
-  type CachedModel,
-} from "@/services/modelService";
 import type { AxiosError } from "axios";
+import { Button } from "@/components/ui/button";
+import { useAuth } from "@/context/AuthContext";
+import { listModels, deleteModel, type CachedModel } from "@/services/modelService";
 
-type ApiErrorResponse = { detail?: string };
-
-function formatBytes(bytes: number): string {
+function formatBytes(bytes: number) {
   if (bytes <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  const i = Math.floor(Math.log(bytes) / Math.log(1024));
-  const idx = Math.min(i, units.length - 1);
-  return `${(bytes / Math.pow(1024, idx)).toFixed(1)} ${units[idx]}`;
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  return `${(bytes / 1024 ** index).toFixed(1)} ${units[index]}`;
 }
 
-function getStatusStyles(status: string) {
-  if (status === "cached") {
-    return "border-green-200 bg-green-50 text-green-700 dark:bg-green-900/20 dark:text-green-400 dark:border-green-800";
-  }
-  if (status === "error") {
-    return "border-red-200 bg-red-50 text-red-700 dark:bg-red-900/20 dark:text-red-400 dark:border-red-800";
-  }
-  if (status === "downloading") {
-    return "border-blue-200 bg-blue-50 text-blue-700 dark:bg-blue-900/20 dark:text-blue-400 dark:border-blue-800";
-  }
-  // pending
-  return "border-yellow-200 bg-yellow-50 text-yellow-700 dark:bg-yellow-900/20 dark:text-yellow-400 dark:border-yellow-800";
-}
-
-function getStatusDot(status: string) {
-  if (status === "cached") return "bg-green-500";
-  if (status === "error") return "bg-red-500";
-  if (status === "downloading") return "bg-blue-500 animate-pulse";
-  return "bg-yellow-500";
-}
-
-function hasActiveDownload(models: CachedModel[]): boolean {
-  return models.some(
-    (m) => m.status === "downloading" || m.status === "pending"
-  );
+function inProgress(model: CachedModel) {
+  return model.status === "downloading" || model.status === "pending";
 }
 
 export default function Models() {
-  const queryClient = useQueryClient();
   const { hasPermission, isSuperadmin } = useAuth();
-  const canAdd = hasPermission("model:add");
-  // The cache is shared: deleting a model removes it for every organization.
-  const canDelete = isSuperadmin && hasPermission("model:delete");
-
-  const {
-    data: models = [],
-    isLoading: modelsLoading,
-  } = useQuery<CachedModel[]>({
-    queryKey: ["models"],
-    queryFn: listModels,
-    refetchInterval: (query) => {
-      const data = query.state.data ?? [];
-      return hasActiveDownload(data) ? 3000 : false;
-    },
-  });
-
-  const deleteMutation = useMutation({
-    mutationFn: (id: string) => deleteModel(id),
-    onSuccess: () => {
-      toast.success("Model deleted");
-      queryClient.invalidateQueries({ queryKey: ["models"] });
-    },
-    onError: (err: AxiosError<ApiErrorResponse>) => {
-      toast.error(err.response?.data?.detail || "Failed to delete model");
-    },
-  });
-
-  return (
-    <div className="space-y-5 font-sans text-foreground dark:text-cream">
-      {/* Header */}
-      <div className="rounded-xl border bg-card p-5 shadow-sm">
-        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-          <div>
-            <h1 className="text-2xl font-semibold tracking-tight">Models</h1>
-            <p className="mt-1 text-sm text-muted-foreground">
-              Search Hugging Face models and manage your cached model library.
-            </p>
-          </div>
-          {canAdd && (
-            <Link
-              to="/dashboard/models/new"
-              className="h-9 px-4 inline-flex items-center gap-2 bg-ember-600 text-white rounded-md text-sm font-medium hover:bg-ember-700 transition-colors shadow-sm shrink-0"
-            >
-              <Plus className="w-4 h-4" /> Add Model
-            </Link>
-          )}
-        </div>
-      </div>
-
-      {/* Cached Models List */}
-      <div className="rounded-xl border bg-card overflow-hidden shadow-sm">
-        <div className="px-5 py-4 border-b border-border/70 flex items-center justify-between">
-          <h2 className="text-base font-semibold">Cached Models</h2>
-          <span className="text-xs text-muted-foreground">{models.length} model{models.length !== 1 ? "s" : ""}</span>
-        </div>
-
-        {modelsLoading ? (
-          <div className="p-8">
-            {Array.from({ length: 3 }).map((_, i) => (
-              <div key={i} className="h-14 w-full bg-muted dark:bg-card animate-pulse rounded mb-2" />
-            ))}
-          </div>
-        ) : models.length === 0 ? (
-          <div className="px-4 py-16 text-center text-muted-foreground">
-            <Database className="h-8 w-8 mx-auto mb-2 opacity-25" />
-            <p className="text-sm">No cached models yet.</p>
-            {canAdd && (
-              <p className="text-xs mt-1">Click "Add Model" to search Hugging Face.</p>
-            )}
-          </div>
-        ) : (
-          <div className="divide-y">
-            {models.map((model) => (
-              <ModelRow
-                key={model.id}
-                model={model}
-                canDelete={canDelete}
-                isDeleting={deleteMutation.isPending}
-                onDelete={(id) => {
-                  if (confirm("Permanently delete this cached model?")) {
-                    deleteMutation.mutate(id);
-                  }
-                }}
-              />
-            ))}
-          </div>
-        )}
-      </div>
-    </div>
-  );
+  // The installation shares a single cache across organizations.
+  if (!isSuperadmin || !hasPermission("model:list")) return <Navigate to="/dashboard" replace />;
+  return <ModelCache canDelete={hasPermission("model:delete")} />;
 }
 
-function ModelRow({
-  model,
-  canDelete,
-  isDeleting,
-  onDelete,
-}: {
-  model: CachedModel;
-  canDelete: boolean;
-  isDeleting: boolean;
-  onDelete: (id: string) => void;
-}) {
-  const progressPct =
-    model.bytes_total > 0
-      ? Math.min(100, Math.round((model.bytes_done / model.bytes_total) * 100))
-      : 0;
+function ModelCache({ canDelete }: { canDelete: boolean }) {
+  const client = useQueryClient();
+  const cache = useQuery({
+    queryKey: ["model-cache"],
+    queryFn: listModels,
+    refetchInterval: query => query.state.data?.some(inProgress) ? 3000 : false,
+  });
+  const removal = useMutation({
+    mutationFn: (id: string) => deleteModel(id),
+    onSuccess: () => {
+      toast.success("Removed from the model cache");
+      return client.invalidateQueries({ queryKey: ["model-cache"] });
+    },
+    onError: (err: AxiosError<{ detail?: string }>) => {
+      toast.error(err.response?.data?.detail || "Could not delete the cached model.");
+    },
+  });
 
   return (
-    <div className="px-5 py-4 bg-background hover:bg-muted/50 dark:hover:bg-muted/10 transition-colors">
-      <div className="flex items-start justify-between gap-4">
-        <div className="min-w-0 flex-1 space-y-1.5">
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="font-medium text-sm truncate">{model.model_id}</span>
-            <span
-              className={cn(
-                "inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium border",
-                getStatusStyles(model.status)
-              )}
-            >
-              <span className={cn("h-1.5 w-1.5 rounded-full", getStatusDot(model.status))} />
-              {model.status}
-            </span>
-          </div>
-
-          <div className="flex flex-wrap gap-3 text-xs text-muted-foreground">
-            <span>
-              <span className="uppercase tracking-wide">source:</span> {model.source}
-            </span>
-            {model.engine_hint && (
-              <span>
-                <span className="uppercase tracking-wide">engine:</span> {model.engine_hint}
-              </span>
-            )}
-            {model.revision && (
-              <span className="font-mono">{model.revision.slice(0, 8)}</span>
-            )}
-            {model.status === "cached" && (model.bytes_done > 0 || model.bytes_total > 0) ? (
-              <span className="font-medium text-foreground/80">
-                {formatBytes(model.bytes_done || model.bytes_total)} on disk
-              </span>
-            ) : model.bytes_total > 0 ? (
-              <span>
-                {formatBytes(model.bytes_done)} / {formatBytes(model.bytes_total)}
-              </span>
-            ) : null}
-          </div>
-
-          {(model.status === "downloading" || model.status === "pending") && model.bytes_total > 0 && (
-            <div className="mt-1 flex items-center gap-2 max-w-xs">
-              <div className="h-1.5 flex-1 rounded-full bg-muted overflow-hidden">
-                <div
-                  className="h-full rounded-full bg-blue-500 transition-all duration-500"
-                  style={{ width: `${progressPct}%` }}
-                />
-              </div>
-              <span className="text-[11px] text-muted-foreground tabular-nums shrink-0">
-                {progressPct}%
-              </span>
-            </div>
-          )}
-
-          {model.status === "error" && model.error && (
-            <div className="flex items-start gap-1 text-[11px] text-red-600 dark:text-red-400 mt-1">
-              <AlertCircle className="mt-0.5 h-3 w-3 shrink-0" />
-              <span className="line-clamp-2">{model.error}</span>
-            </div>
-          )}
+    <section className="space-y-5">
+      <header className="flex items-start justify-between gap-3">
+        <div className="space-y-1">
+          <h1 className="text-[27px] font-semibold tracking-[-.04em]">Model cache</h1>
+          <p className="text-sm text-muted-foreground">Local copies shared by all organizations.</p>
         </div>
-
-        {canDelete && (
-          <button
-            type="button"
-            disabled={isDeleting}
-            onClick={() => onDelete(model.id)}
-            className="inline-flex items-center gap-1.5 rounded-md border border-red-500/20 bg-red-500/10 px-2.5 py-1.5 text-xs text-red-600 dark:text-red-400 hover:bg-red-500/20 font-medium disabled:opacity-50 transition-colors shrink-0"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-            Delete
-          </button>
-        )}
-      </div>
-    </div>
+        <Button variant="outline" size="icon" aria-label="Refresh cache" disabled={cache.isFetching}
+          onClick={() => void cache.refetch()}>
+          <RefreshCw aria-hidden size={15} />
+        </Button>
+      </header>
+      {cache.isError ? (
+        <div role="alert" className="flex items-center gap-3 border-y py-5 text-sm">
+          Could not load the model cache.
+          <Button variant="outline" disabled={cache.isFetching} onClick={() => void cache.refetch()}>Retry</Button>
+        </div>
+      ) : cache.isPending ? (
+        <p role="status" className="border-y py-10 text-center text-sm text-muted-foreground">Loading model cache…</p>
+      ) : !cache.data.length ? (
+        <p className="border-y py-12 text-center text-sm text-muted-foreground">No cached models yet.</p>
+      ) : (
+        <ul className="divide-y border-y text-sm">
+          {cache.data.map(model => {
+            const progress = inProgress(model) && model.bytes_total > 0
+              ? Math.min(100, Math.round(100 * model.bytes_done / model.bytes_total))
+              : null;
+            const name = [model.model_id, model.revision].filter(Boolean).join(" @ ");
+            return (
+              <li key={model.id} className="flex items-start justify-between gap-4 py-4">
+                <div className="min-w-0 flex-1 space-y-1.5 [overflow-wrap:anywhere]">
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                    <span className="font-semibold">{model.model_id}</span>
+                    <span className="text-xs capitalize text-muted-foreground">{model.status}</span>
+                  </div>
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+                    <span>{model.source}</span>
+                    {model.engine_hint && <span>{model.engine_hint}</span>}
+                    {model.revision && <span className="font-mono" title={model.revision}>{model.revision.slice(0, 12)}</span>}
+                    {model.status === "cached" ? (
+                      <span>{formatBytes(model.bytes_done || model.bytes_total)} on disk</span>
+                    ) : model.bytes_total > 0 && (
+                      <span>{formatBytes(model.bytes_done)} / {formatBytes(model.bytes_total)}</span>
+                    )}
+                  </div>
+                  {progress !== null && (
+                    <div className="flex max-w-xs items-center gap-2 text-xs tabular-nums">
+                      <progress className="h-1 flex-1 accent-foreground" aria-label={name} value={progress} max={100} />
+                      {progress}%
+                    </div>
+                  )}
+                  {model.status === "error" && model.error && <p className="text-xs">{model.error}</p>}
+                </div>
+                {canDelete && (
+                  <Button variant="outline" size="sm" disabled={removal.isPending} aria-label={`Delete ${name}`}
+                    onClick={() => {
+                      if (window.confirm(`Delete ${name} from the shared cache for all organizations?`)) {
+                        removal.mutate(model.id);
+                      }
+                    }}>
+                    <Trash2 size={14} aria-hidden />Delete
+                  </Button>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
   );
 }

@@ -10,6 +10,7 @@ def start_api():
         reload=settings.reload,
         workers=settings.workers,
         log_level=settings.log_level.lower(),
+        access_log=False,
         proxy_headers=settings.proxy_headers,
     )
     if settings.forwarded_allow_ips is not None:

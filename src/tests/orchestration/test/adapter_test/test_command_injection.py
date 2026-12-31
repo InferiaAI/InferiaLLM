@@ -22,11 +22,6 @@ with patch(
         create_infinity_job,
     )
 
-from providers.akash.sdl_builder import (
-    build_training_sdl,
-)
-
-
 # -- Injection payloads to test against --
 
 INJECTION_PAYLOADS = [
@@ -225,89 +220,3 @@ class TestCreateInfinityJobInjection:
         )
         assert "op" in result
         assert "meta" in result
-
-
-# ============================================================
-# Akash build_training_sdl
-# ============================================================
-
-
-class TestBuildTrainingSdlInjection:
-    """Test that build_training_sdl sanitizes env vars and shell commands."""
-
-    def _parse_sdl_env(self, sdl_yaml: str, var_name: str) -> str:
-        """Extract an env var value from the SDL YAML string."""
-        import yaml
-        sdl = yaml.safe_load(sdl_yaml)
-        envs = sdl["services"]["training-node"]["env"]
-        for entry in envs:
-            if entry.startswith(f"{var_name}="):
-                return entry[len(f"{var_name}="):]
-        return ""
-
-    def _parse_sdl_command(self, sdl_yaml: str) -> str:
-        """Extract the shell command from the SDL YAML string."""
-        import yaml
-        sdl = yaml.safe_load(sdl_yaml)
-        cmd = sdl["services"]["training-node"]["command"]
-        # cmd is ["bash", "-c", "<script>"]
-        return cmd[2] if len(cmd) > 2 else ""
-
-    def test_git_repo_env_sanitized(self):
-        for payload in INJECTION_PAYLOADS:
-            sdl = build_training_sdl(
-                image="pytorch/pytorch:latest",
-                training_script="train.py",
-                git_repo=payload,
-            )
-            env_val = self._parse_sdl_env(sdl, "GIT_REPO")
-            # The env value should be shlex.quoted
-            assert env_val == shlex.quote(payload), (
-                f"GIT_REPO env not sanitized for payload: {payload!r}"
-            )
-
-    def test_dataset_url_env_sanitized(self):
-        for payload in INJECTION_PAYLOADS:
-            sdl = build_training_sdl(
-                image="pytorch/pytorch:latest",
-                training_script="train.py",
-                dataset_url=payload,
-            )
-            env_val = self._parse_sdl_env(sdl, "DATASET_URL")
-            assert env_val == shlex.quote(payload)
-
-    def test_training_script_env_sanitized(self):
-        for payload in INJECTION_PAYLOADS:
-            sdl = build_training_sdl(
-                image="pytorch/pytorch:latest",
-                training_script=payload,
-            )
-            env_val = self._parse_sdl_env(sdl, "TRAINING_SCRIPT")
-            assert env_val == shlex.quote(payload)
-
-    def test_shell_command_uses_double_quotes(self):
-        """Verify the shell command double-quotes variable expansions."""
-        sdl = build_training_sdl(
-            image="pytorch/pytorch:latest",
-            training_script="train.py",
-            git_repo="https://github.com/user/repo.git",
-            dataset_url="https://data.example.com/data.tar.gz",
-        )
-        cmd = self._parse_sdl_command(sdl)
-        # Variables should be double-quoted in the shell script
-        assert '"$GIT_REPO"' in cmd, "GIT_REPO expansion should be double-quoted"
-        assert '"$DATASET_URL"' in cmd, "DATASET_URL expansion should be double-quoted"
-        assert '"$TRAINING_SCRIPT"' in cmd, "TRAINING_SCRIPT expansion should be double-quoted"
-
-    def test_normal_inputs_produce_valid_sdl(self):
-        """Verify normal inputs produce parseable SDL YAML."""
-        import yaml
-        sdl_str = build_training_sdl(
-            image="pytorch/pytorch:latest",
-            training_script="train.py",
-            git_repo="https://github.com/user/repo.git",
-        )
-        sdl = yaml.safe_load(sdl_str)
-        assert sdl["version"] == "2.0"
-        assert "training-node" in sdl["services"]
-        assert sdl["services"]["training-node"]["image"] == "pytorch/pytorch:latest"

@@ -35,7 +35,7 @@ async def _load_hf_config():
             return None
 
 
-async def resolve_hf_token(name: Optional[str]) -> Optional[str]:
+async def resolve_hf_token(name: Optional[str], *, require_named: bool = False) -> Optional[str]:
     """Return the HuggingFace token value for *name*.
 
     Resolution order:
@@ -75,6 +75,8 @@ async def resolve_hf_token(name: Optional[str]) -> Optional[str]:
             if ename == name and eact and etok:
                 return etok
 
+    if require_named:
+        return None
     if legacy:
         return legacy
 

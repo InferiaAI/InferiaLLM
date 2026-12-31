@@ -13,14 +13,10 @@ export default defineConfig({
   },
   server: {
     proxy: {
-      "/deployment": {
-        target: "http://localhost:8080",
-        changeOrigin: true,
-      },
-      "/inventory": {
-        target: "http://localhost:8080",
-        changeOrigin: true,
-      },
+      // Keep the browser on the Vite origin and pass the same paths to
+      // the unified backend that the packaged dashboard uses.
+      "/api": { target: "http://127.0.0.1:8000", ws: true },
+      "/inf": { target: "http://127.0.0.1:8000" },
     },
   },
   build: {

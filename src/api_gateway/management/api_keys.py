@@ -1,4 +1,5 @@
-from fastapi import APIRouter, Depends, HTTPException, Request, Query
+from fastapi import APIRouter, Depends, HTTPException, Request, Query, Response
+from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from typing import List
@@ -100,26 +101,46 @@ async def create_api_key(
 @router.get("/api-keys", response_model=List[ApiKeyResponse])
 async def list_api_keys(
     request: Request,
+    response: Response,
     skip: int = Query(0, ge=0, description="Number of API keys to skip"),
     limit: int = Query(
         50, ge=1, le=100, description="Maximum number of API keys to return"
     ),
     db: AsyncSession = Depends(get_db),
 ):
-    """List API keys with pagination."""
+    """Return key metadata, newest first, with the organization total in X-Total-Count."""
     user_ctx = get_current_user_context(request)
     authz_service.require_permission(user_ctx, PermissionEnum.API_KEY_LIST)
 
+    response.headers["Access-Control-Expose-Headers"] = "X-Total-Count"
     if not user_ctx.org_id:
+        response.headers["X-Total-Count"] = "0"
         return []
 
-    keys_result = await db.execute(
-        select(DBApiKey)
-        .where(DBApiKey.org_id == user_ctx.org_id)
+    owned = DBApiKey.org_id == user_ctx.org_id
+    # Count and page the same snapshot without reading stored key hashes.
+    result = await db.execute(
+        select(
+            DBApiKey.id,
+            DBApiKey.name,
+            DBApiKey.prefix,
+            DBApiKey.is_active,
+            DBApiKey.created_at,
+            DBApiKey.last_used_at,
+            func.count().over().label("total"),
+        )
+        .where(owned)
+        .order_by(DBApiKey.created_at.desc(), DBApiKey.id)
         .offset(skip)
         .limit(limit)
     )
-    return keys_result.scalars().all()
+    rows = result.mappings().all()
+    total = rows[0]["total"] if rows else 0
+    if skip and not rows:
+        # An out-of-range page has no row to carry the window count.
+        total = await db.scalar(select(func.count()).select_from(DBApiKey).where(owned))
+    response.headers["X-Total-Count"] = str(total)
+    return rows
 
 
 @router.delete("/api-keys/{key_id}", status_code=204)

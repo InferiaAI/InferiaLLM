@@ -185,7 +185,7 @@ def _build_app(db_pool, *, reconciler) -> FastAPI:
 
 
 @pytest_asyncio.fixture
-async def app_with_real_db(test_database_url) -> AsyncIterator[tuple]:
+async def app_with_real_db(test_database_url, monkeypatch) -> AsyncIterator[tuple]:
     """Boot the orchestration FastAPI surface against a real test DB
     with a tick-driven ProvisioningReconciler attached to
     ``app.state.reconciler``.
@@ -199,6 +199,9 @@ async def app_with_real_db(test_database_url) -> AsyncIterator[tuple]:
     via ``await app.state.reconciler.tick_once()`` for deterministic
     state-machine progression.
     """
+    # The mocked cloud host requires a published image before token creation.
+    monkeypatch.setattr("orchestration.config.settings.worker_image", "registry.example.com/worker")
+    monkeypatch.setattr("orchestration.config.settings.worker_image_tag", "123")
     from orchestration.state_machine.events import (
         emit_event as _emit_event_to_db,
     )

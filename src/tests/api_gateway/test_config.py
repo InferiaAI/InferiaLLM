@@ -172,3 +172,16 @@ def test_external_service_id_can_be_set(monkeypatch):
     _clean_env(monkeypatch, EXTERNAL_SERVICE_ID="18796444-5076-4a29-832a-dba5f876cb56")
     s = Settings(_env_file=None)
     assert s.external_service_id == "18796444-5076-4a29-832a-dba5f876cb56"
+
+
+def test_quota_with_no_recorded_timestamp_is_readable():
+    from api_gateway.db.models.policy import Policy
+    from api_gateway.schemas.config import ConfigResponse
+
+    imported = Policy(policy_type="quota", config_json={"request_limit": 300}, updated_at=None)
+    response = ConfigResponse.model_validate(imported).model_dump(mode="json")
+    assert response == {
+        "policy_type": "quota",
+        "config_json": {"request_limit": 300},
+        "updated_at": None,
+    }

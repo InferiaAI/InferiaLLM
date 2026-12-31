@@ -2,13 +2,10 @@
 Adapter for InferaDiffusion video generation.
 """
 
-import logging
 from typing import Dict, Any
 
 from ..base import ProviderAdapter
 from .image import _DiffusionBaseMixin
-
-logger = logging.getLogger(__name__)
 
 
 class InferaDiffusionVideoAdapter(_DiffusionBaseMixin, ProviderAdapter):
@@ -23,7 +20,6 @@ class InferaDiffusionVideoAdapter(_DiffusionBaseMixin, ProviderAdapter):
 
     def transform_response(self, response: Dict[str, Any]) -> Dict[str, Any]:
         """Returns OpenAI-compatible video response format."""
-        logger.debug(f"InferaDiffusionVideo raw response: {response}")
 
         # Handle video status response - convert to OpenAI format
         if response.get("status") == "completed":

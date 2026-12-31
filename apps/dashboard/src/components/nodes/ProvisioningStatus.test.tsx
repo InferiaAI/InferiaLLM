@@ -26,6 +26,12 @@ describe("ProvisioningStatus", () => {
     });
   });
 
+  it("does not invent a successful rollout for a registered worker", () => {
+    render(<ProvisioningStatus summary={{ phases: [], terminal: true, current_phase: null }} />);
+    expect(screen.getByText("No provisioning events recorded.")).toBeInTheDocument();
+    expect(screen.queryByTestId("phase-row-ready")).toBeNull();
+  });
+
   it("running phase shows spinner icon", () => {
     render(<ProvisioningStatus summary={baseSummary} />);
     const row = screen.getByTestId("phase-row-provisioning");
@@ -44,22 +50,21 @@ describe("ProvisioningStatus", () => {
     expect(row.querySelector('[data-icon="pending"]')).not.toBeNull();
   });
 
-  it("renders the Nosana phase skeleton (scheduling/loading/serving) for DePIN phases", () => {
-    const nosana: ProvisioningSummary = {
+  it("renders custom phases in the order provided by the adapter", () => {
+    const custom: ProvisioningSummary = {
       current_phase: "loading",
       terminal: false,
       phases: [
-        { phase: "scheduling", status: "succeeded", started_at: null, ended_at: null, last_message: "Scheduled on a Nosana node" },
+        { phase: "request_slot", status: "succeeded", started_at: null, ended_at: null, last_message: "Scheduled" },
         { phase: "loading", status: "running", started_at: null, ended_at: null, last_message: "Pulling image & loading the model…" },
         { phase: "serving", status: "pending", started_at: null, ended_at: null, last_message: "Waiting for the endpoint to serve…" },
       ],
     };
-    render(<ProvisioningStatus summary={nosana} />);
+    render(<ProvisioningStatus summary={custom} />);
     const rows = screen.getAllByTestId(/^phase-row-/);
     expect(rows.map((r) => r.getAttribute("data-testid"))).toEqual([
-      "phase-row-scheduling", "phase-row-loading", "phase-row-serving",
+      "phase-row-request_slot", "phase-row-loading", "phase-row-serving",
     ]);
-    // no AWS phases leak in
     expect(screen.queryByTestId("phase-row-preflight")).toBeNull();
     expect(screen.queryByTestId("phase-row-bootstrapping")).toBeNull();
   });

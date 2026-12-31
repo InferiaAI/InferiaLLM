@@ -208,3 +208,58 @@ async def test_place_uses_external_tx_when_provided(pool):
             # so it falls through to ColdStart.
             d_b = await placer.place(pool_id=pool_id, gpu_required=1)
             assert isinstance(d_b, ColdStart)
+
+
+async def test_simultaneous_cold_starts_respect_pool_maximum(pool):
+    import asyncio
+
+    placer = PoolPlacer(pool)
+    pool_id = await _seed_pool_row(pool, max_nodes=1, gpu_count=1)
+
+    async def request():
+        async with pool.acquire() as conn, conn.transaction():
+            try:
+                result = await placer.place(pool_id=pool_id, gpu_required=1, tx=conn)
+            except PoolAtCapacity:
+                return "full"
+            assert isinstance(result, ColdStart)
+            await asyncio.sleep(0.025)
+            await conn.execute(
+                """INSERT INTO compute_inventory(id,pool_id,provider,provider_instance_id,
+                   hostname,node_name,agent_kind,gpu_total,gpu_allocated,vcpu_total,
+                   vcpu_allocated,ram_gb_total,ram_gb_allocated,state)
+                   VALUES ($1,$2,'aws',$3,'host',$3,'worker',1,1,0,0,0,0,'provisioning')""",
+                uuid4(), pool_id, str(uuid4()),
+            )
+            return "created"
+
+    results = await asyncio.wait_for(asyncio.gather(*(request() for _ in range(12))), 5)
+    assert results.count("created") == 1
+    assert results.count("full") == 11
+
+
+async def test_direct_services_cannot_be_reused_as_empty_workers(pool):
+    pool_id = await _seed_pool_row(pool, provider="k8s", max_nodes=1)
+    node_id = await _seed_node(pool, pool_id)
+    await pool.execute("UPDATE compute_inventory SET provider='k8s' WHERE id=$1", node_id)
+    with pytest.raises(PoolAtCapacity):
+        await PoolPlacer(pool).place(pool_id=pool_id, gpu_required=0)
+
+
+async def test_registration_cap_allows_only_the_same_host_to_reconnect(pool):
+    import asyncio
+    from orchestration.repositories.inventory_repo import DuplicateNodeError, InventoryRepository
+
+    pool_id = await _seed_pool_row(pool, provider="on_prem", max_nodes=1)
+    repo = InventoryRepository(pool)
+
+    async def register(name):
+        return await repo.upsert_worker(
+            pool_id=pool_id, node_name=name, advertise_url="https://worker",
+            allocatable={"gpu": "1"},
+        )
+
+    results = await asyncio.gather(*(register(f"machine-{i}") for i in range(10)), return_exceptions=True)
+    assert sum(isinstance(r, DuplicateNodeError) for r in results) == 9, results
+    winner, = [r for r in results if isinstance(r, dict)]
+    assert (await register(winner["node_name"]))["id"] == winner["id"]

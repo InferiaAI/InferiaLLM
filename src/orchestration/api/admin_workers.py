@@ -32,7 +32,10 @@ from fastapi import (
 )
 from pydantic import BaseModel, Field
 
+from common.worker_compose import compose_template
+from orchestration.config import settings
 from orchestration.ownership import owns_node, owns_pool, owns_pool_id
+from orchestration.workers.worker_controller.gpu_inventory import ReportedGPU, reported_cards
 from orchestration.workers.worker_controller.auth import (
     WorkerAuth,
     mint_bootstrap_token as _db_mint_bootstrap_token,
@@ -173,6 +176,8 @@ class MintResponse(BaseModel):
     control_plane_url: str
     inference_token: str
     env_snippet: str
+    worker_image: str
+    compose_snippet: str
 
 
 class WorkerView(BaseModel):
@@ -186,6 +191,7 @@ class WorkerView(BaseModel):
     used: dict[str, str] = Field(default_factory=dict)
     loaded_models: list[str] = Field(default_factory=list)
     allocatable: dict[str, str] = Field(default_factory=dict)
+    last_reported_gpus: list[ReportedGPU] = Field(default_factory=list)
 
 
 class ListResponse(BaseModel):
@@ -218,6 +224,13 @@ async def mint_bootstrap_token(
             detail="pool is terminating, cannot add workers",
         )
 
+    if pool.get("provider"):
+        from orchestration.provisioning.engine.registry import ADAPTER_REGISTRY
+
+        adapter = ADAPTER_REGISTRY.get(pool["provider"])
+        if not adapter or adapter.POOL_MODE == "direct":
+            raise HTTPException(409, "Pool does not accept worker registrations")
+
     inference_token = await pool_repo.get_or_generate_inference_token(
         pool_id=body.pool_id,
     )
@@ -240,13 +253,16 @@ async def mint_bootstrap_token(
         inference_token=inference_token,
         ttl_hours=body.ttl_hours,
     )
+    image = f"{settings.worker_image}:{settings.worker_image_tag}"
     return MintResponse(
+        worker_image=image,
+        compose_snippet=compose_template(image),
         bootstrap_token=bootstrap_token,
         expires_at=expires_at,
         pool_id=body.pool_id,
         control_plane_url=control_plane_url,
         inference_token=inference_token,
-        env_snippet=env_snippet,
+        env_snippet=env_snippet + f"INFERIA_WORKER_IMAGE={image}\nINFERENCE_PORT=8080\n",
     )
 
 
@@ -329,7 +345,7 @@ async def revoke_worker(
                 status_code=status.HTTP_202_ACCEPTED,
             )
 
-    # Direct-provision (DePIN: nosana/akash/k8s) path. These nodes record a
+    # Direct-provision (DePIN: nosana/k8s) path. These nodes record a
     # provider_instance_id (e.g. the Nosana job address) that keeps an
     # EXTERNAL PAID job running until the adapter stops it. The legacy branch
     # below only marks the inventory row terminated — leaking the job. Stop the
@@ -576,7 +592,7 @@ async def proxy_worker_shell(ws: WebSocket, node_id: str):
         return
     await ws.accept()
 
-    # DePIN nodes (Nosana/Akash) run the model in a confidential, externally
+    # DePIN nodes (Nosana) run the model in a confidential, externally
     # managed job — there is no worker control channel and no exec, so an
     # interactive shell is impossible. Degrade with a CLEAR message + a normal
     # close (1000, not an error) instead of the misleading "worker offline"
@@ -779,7 +795,7 @@ def _render_env_snippet(
         "# NODE_NAME: change to a unique name for this GPU host.\n"
         "NODE_NAME=my-gpu-node\n"
         "# WORKER_ADVERTISE_URL: URL the CONTROL PLANE reaches this worker at.\n"
-        "# The default works when both run on one Docker host. From another\n"
+        "# The default requires a shared Docker network. From another\n"
         "# machine use an address the control plane can route to; localhost\n"
         "# would resolve to the control plane itself.\n"
         "WORKER_ADVERTISE_URL=http://inferia-worker:8080\n"
@@ -813,6 +829,10 @@ def _row_to_view(row: dict, *, connected: bool) -> WorkerView:
         ),
         used=used if isinstance(used, dict) else {},
         loaded_models=loaded if isinstance(loaded, list) else [],
+        last_reported_gpus=reported_cards(
+            metadata.get("gpu_inventory") if isinstance(metadata, dict) else None,
+            row.get("gpu_total") or 0,
+        ),
         allocatable={
             "gpu": str(row.get("gpu_total") or 0),
             "cpu": str(row.get("vcpu_total") or 0),

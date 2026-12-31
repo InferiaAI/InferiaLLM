@@ -13,6 +13,8 @@ class ProviderAdapter(ABC):
     #: the stream passes through untouched, including SSE comments, which are
     #: keepalives an idle connection depends on.
     stream_is_openai_format: bool = True
+    # Some providers use newline-delimited JSON instead of SSE framing.
+    stream_json_lines: bool = False
 
     @abstractmethod
     def get_chat_path(self) -> str:
@@ -37,7 +39,7 @@ class ProviderAdapter(ABC):
     def transform_stream_event(
         self, event: Dict[str, Any], state: Dict[str, Any]
     ) -> List[Dict[str, Any]]:
-        """Translate one SSE event from the provider into OpenAI chunks.
+        """Translate one decoded provider event into OpenAI chunks.
 
         The streaming counterpart to `transform_response`. That one takes a
         whole response body, which a stream never has, so each event is

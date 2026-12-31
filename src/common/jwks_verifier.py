@@ -4,8 +4,7 @@ Implements the inferia-auth side of the OAuth2 SSO integration: pulls
 `/.well-known/jwks.json` once per ``cache_ttl`` seconds, then verifies
 every incoming bearer token locally with PyJWT.
 
-python-jose 3.5 does NOT support EdDSA, so we use PyJWT[crypto] +
-cryptography's Ed25519PublicKey to parse the OKP/Ed25519 JWK manually.
+The verifier uses PyJWT and cryptography's Ed25519PublicKey.
 """
 
 from __future__ import annotations

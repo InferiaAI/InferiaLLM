@@ -42,6 +42,7 @@ from orchestration.models.model_cache import deps as _mc_deps
 from orchestration.models.model_deployment.vllm_settings import (
     VLLM_ENGINES,
     settings_for_dispatch,
+    settings_from,
 )
 
 logger = logging.getLogger(__name__)
@@ -82,6 +83,8 @@ def _spec_from_pending(deploy: dict, gpu_required: int) -> dict:
     """
     import json as _json
 
+    if deploy.get("configuration_error"):
+        raise ValueError(deploy["configuration_error"])
     cfg = deploy.get("configuration") or {}
     if isinstance(cfg, str):
         try:
@@ -98,11 +101,11 @@ def _spec_from_pending(deploy: dict, gpu_required: int) -> dict:
         inference_model=deploy.get("inference_model"),
         model_name=deploy.get("model_name"),
     ) or ""
-    recipe = deploy.get("engine") or "vllm"
+    engine = deploy.get("engine") or "vllm"
     gpu_indices = list(range(gpu_required))
     prefill_replicas = cfg.get("prefill_replicas", 0)
     decode_replicas = cfg.get("decode_replicas", 0)
-    recipe = _resolve_recipe(deploy.get("engine") or "vllm", prefill_replicas, decode_replicas)
+    recipe = _resolve_recipe(engine, prefill_replicas, decode_replicas)
 
     spec: dict = {
         "deployment_id": str(deploy["id"]),
@@ -117,7 +120,8 @@ def _spec_from_pending(deploy: dict, gpu_required: int) -> dict:
                 or "vllm"
             ),
         },
-        "config": cfg.get("config") or {},
+        # Reload calls this helper directly, without the linker's async preflight.
+        "config": settings_from(cfg) if engine.lower() in VLLM_ENGINES else cfg.get("config") or {},
         "gpu_indices": gpu_indices,
         "port": 0,
         "env": dict(cfg.get("env") or {}),
@@ -179,8 +183,9 @@ class DeploymentLinker:
                             node_id, gpu_required, tx=conn,
                         )
                         if not ok:
-                            # node full; remaining unbound deploys stay PENDING
-                            break
+                            # A later request may already own capacity here or
+                            # require fewer GPUs than this one.
+                            continue
                         await self._deploys.bind_to_node(
                             deploy["id"], node_id, tx=conn,
                         )

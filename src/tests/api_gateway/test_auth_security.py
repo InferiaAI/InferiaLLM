@@ -3,7 +3,7 @@
 import pytest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
-from jose import jwt
+import jwt
 
 import bcrypt
 

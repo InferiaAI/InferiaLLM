@@ -637,10 +637,10 @@ class InventoryRepository:
         query = """
             SELECT i.id, i.pool_id, i.advertise_url, i.expose_url,
                    i.state, i.health_score, i.last_heartbeat,
-                   d.engine, d.model, d.endpoint
+                   d.engine, d.model, d.endpoint, d.deployment_id, d.deployment_state
               FROM compute_inventory i
               INNER JOIN LATERAL (
-                SELECT DISTINCT md.engine,
+                SELECT md.engine, md.deployment_id, md.state AS deployment_state,
                        COALESCE(NULLIF(md.inference_model, ''),
                                 NULLIF(md.model_name, ''),
                                 '__default__') AS model,
@@ -653,7 +653,7 @@ class InventoryRepository:
                AND (i.advertise_url IS NOT NULL OR i.expose_url IS NOT NULL)
                AND i.last_heartbeat IS NOT NULL
                AND i.last_heartbeat > now() - INTERVAL '5 minutes'
-             ORDER BY i.id, d.engine, d.model
+             ORDER BY i.id, d.engine, d.model, d.deployment_id
         """
         async with self.db.acquire() as conn:
             rows = await conn.fetch(query)
@@ -669,6 +669,8 @@ class InventoryRepository:
                 "engine": r["engine"],
                 "model": r["model"] or "__default__",
                 "endpoint": r.get("endpoint"),
+                "deployment_id": str(r["deployment_id"]),
+                "deployment_state": r["deployment_state"],
                 "healthy": healthy,
                 "last_heartbeat": r["last_heartbeat"].isoformat() if r["last_heartbeat"] else None,
             })
@@ -968,8 +970,15 @@ async def _upsert_worker_impl(
     Stored in the `labels` jsonb column for filterable queries.
     """
     labels_json = __import__("json").dumps(labels or {})
-    # 1. Probe — does a row already exist for this (pool_id, node_name)?
-    async with self.db.acquire() as conn:
+    # Share the placer's pool lock for first registrations. Two boots with
+    # different names must not both claim the last available slot.
+    async with self.db.acquire() as conn, conn.transaction():
+        pool = await conn.fetchrow(
+            "SELECT max_nodes FROM compute_pools WHERE id=$1 AND is_active "
+            "AND lifecycle_state='running' FOR NO KEY UPDATE", pool_id,
+        )
+        if not pool:
+            raise DuplicateNodeError("Pool is unavailable for registration")
         existing = await conn.fetchrow(
             """
             SELECT id, pool_id, node_name, agent_kind, state, advertise_url
@@ -983,6 +992,15 @@ async def _upsert_worker_impl(
             raise DuplicateNodeError(
                 f"{pool_id}/{node_name} is held by a non-worker node"
             )
+
+        if pool["max_nodes"] is not None and (not existing or existing["state"] == "terminated"):
+            count = await conn.fetchval(
+                "SELECT count(*) FROM compute_inventory WHERE pool_id=$1 "
+                "AND state IN ('ready','provisioning') "
+                "AND (metadata->>'terminating') IS DISTINCT FROM 'true'", pool_id,
+            )
+            if count >= pool["max_nodes"]:
+                raise DuplicateNodeError("Pool node limit reached")
 
         # 2. Upsert. Use INSERT ON CONFLICT (pool_id, node_name) WHERE
         #    agent_kind='worker' — the migration created a matching partial
@@ -998,7 +1016,7 @@ async def _upsert_worker_impl(
                     COALESCE(($4::jsonb ->> 'gpu')::int, 0),
                     COALESCE(($4::jsonb ->> 'cpu')::int, 0),
                     COALESCE(($4::jsonb ->> 'memory_gb')::int, 0),
-                    'on_prem', $5, $4, $6::jsonb)
+                    (SELECT provider FROM compute_pools WHERE id=$1), $5, $4, $6::jsonb)
             ON CONFLICT (pool_id, node_name)
                 WHERE agent_kind = 'worker' AND node_name IS NOT NULL
             DO UPDATE SET
@@ -1055,12 +1073,13 @@ async def _list_workers_impl(self, *, pool_id):
 
 
 async def _update_heartbeat_with_telemetry_impl(
-    self, *, node_id, used, loaded_models, deploy_metrics=None,
+    self, *, node_id, used, loaded_models, deploy_metrics=None, gpu_inventory=None,
 ):
     """Persist heartbeat fields specific to the worker protocol."""
     payload = __import__("json").dumps({
         "used": used,
         "loaded_models": loaded_models,
+        "gpu_inventory": gpu_inventory or [],
     })
     # Per-deployment metrics stored separately under "deploy_metrics" key,
     # indexed by deployment_id so the getter can extract one deployment's data.
@@ -1193,7 +1212,7 @@ InventoryRepository.mark_deprovision_failed_worker = (
 
 
 # ---------------------------------------------------------------------------
-# Node-centric extensions (see docs/specs/2026-05-14-node-centric-refactor.md).
+# Node-centric extensions.
 # ---------------------------------------------------------------------------
 
 

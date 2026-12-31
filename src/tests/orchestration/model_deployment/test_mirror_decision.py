@@ -1,8 +1,31 @@
+from unittest.mock import AsyncMock
+
 import pytest
+from orchestration.models.model_cache import deps as cache_deps
 from orchestration.models.model_deployment.mirror_decision import (
     derive_cache_key, choose_fetch_source, apply_mirror_to_spec,
-    resolve_and_apply_mirror,
+    resolve_and_apply_mirror, blocking_uncached_model,
 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("worker", [True, False])
+@pytest.mark.parametrize("cached", [None, "b" * 40, "a" * 40])
+async def test_only_the_pinned_commit_can_supply_an_offline_deployment(monkeypatch, worker, cached):
+    monkeypatch.setattr(cache_deps, "egress_allowed", lambda: False)
+    sha = "a" * 40
+    spec = {"config": {"revision": sha}} if worker else {"revision": sha}
+    repo = AsyncMock()
+    repo.get_by_key.return_value = {"status": "cached", "commit_sha": cached}
+    request = dict(recipe="vllm", artifact_uri="hf://org/m", cache_repo=repo)
+    assert derive_cache_key("vllm", "hf://org/m", sha) == ("hf", "org/m", sha)
+    blocked = await blocking_uncached_model(**request, revision=sha)
+    assert blocked == (None if cached == sha else "org/m")
+    await resolve_and_apply_mirror(spec, **request, mirror_base="https://cp")
+    assert ("HF_ENDPOINT" in spec.get("env", {})) is (cached == sha)
+    assert repo.get_by_key.await_count == 2
+    for call in repo.get_by_key.await_args_list:
+        assert call.kwargs == {"source": "hf", "model_id": "org/m", "revision": sha}
 
 
 def test_derive_cache_key_hf():

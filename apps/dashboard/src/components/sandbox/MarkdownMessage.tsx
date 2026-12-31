@@ -18,7 +18,7 @@ const components: Components = {
       title={title}
       target="_blank"
       rel="noopener noreferrer"
-      className="text-ember-600 underline underline-offset-2 hover:text-ember-700"
+      className="text-foreground underline underline-offset-2"
     >
       {children}
     </a>
@@ -30,7 +30,7 @@ const components: Components = {
   },
   // Anything reaching `code` directly is inline code (block code → `pre`).
   code: ({ children }) => (
-    <code className="rounded bg-muted px-1 py-0.5 font-mono text-[0.85em]">{children}</code>
+    <code className="bg-muted px-1 py-0.5 font-mono text-[0.85em]">{children}</code>
   ),
   h1: ({ children }) => <h1 className="mt-1 mb-1.5 text-base font-semibold">{children}</h1>,
   h2: ({ children }) => <h2 className="mt-1 mb-1.5 text-[0.95rem] font-semibold">{children}</h2>,

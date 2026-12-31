@@ -17,7 +17,7 @@ const deployment = (configuration: Record<string, unknown>) => ({
   configuration,
 }) as never;
 
-async function saved(): Promise<Record<string, any>> {
+async function saved(): Promise<Record<string, unknown>> {
   fireEvent.click(screen.getByRole("button", { name: /save changes/i }));
   await waitFor(() => expect(patch).toHaveBeenCalled());
   return patch.mock.calls[0][1].configuration;

@@ -7,11 +7,13 @@ import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
+from api_gateway.management.deployments import get_all_inference_logs, get_deployment_logs
 from api_gateway.management.insights import (
     get_insights_filters,
     get_insights_logs,
     get_insights_summary,
     get_insights_timeseries,
+    get_insights_top_ips,
 )
 from api_gateway.schemas.auth import UserContext
 
@@ -108,7 +110,8 @@ async def test_insights_summary_requires_permission(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_summary_query_includes_org_scope_and_status_filter():
+async def test_summary_query_includes_org_scope_and_status_filter(monkeypatch):
+    monkeypatch.setenv("INFERIA_LOG_CLIENT_IPS", "true")
     request = _make_request()
     db = AsyncMock()
     result = MagicMock()
@@ -197,7 +200,8 @@ async def test_summary_handles_mixed_latency_and_zero_defaults():
 
 
 @pytest.mark.asyncio
-async def test_timeseries_bucket_ordering_and_granularity():
+async def test_timeseries_bucket_ordering_and_granularity(monkeypatch):
+    monkeypatch.setenv("INFERIA_LOG_CLIENT_IPS", "true")
     request = _make_request()
     db = AsyncMock()
     result = MagicMock()
@@ -248,7 +252,8 @@ async def test_timeseries_bucket_ordering_and_granularity():
 
 
 @pytest.mark.asyncio
-async def test_logs_pagination_and_limit_clamping():
+async def test_logs_pagination_and_limit_clamping(monkeypatch):
+    monkeypatch.setenv("INFERIA_LOG_CLIENT_IPS", "true")
     request = _make_request()
     db = AsyncMock()
 
@@ -282,6 +287,7 @@ async def test_logs_pagination_and_limit_clamping():
     assert response.pagination.offset == 10
     assert response.pagination.total == 2
     assert len(response.items) == 2
+    assert response.items[0].ip_address == "203.0.113.10"
 
 
 @pytest.mark.asyncio
@@ -380,7 +386,9 @@ async def test_empty_dataset_returns_zeroed_shapes():
 
 
 @pytest.mark.asyncio
-async def test_filters_endpoint_returns_deployments_and_models():
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_filters_endpoint_returns_deployments_and_models(monkeypatch, enabled):
+    monkeypatch.setenv("INFERIA_LOG_CLIENT_IPS", str(enabled).lower())
     request = _make_request()
     db = AsyncMock()
 
@@ -410,5 +418,78 @@ async def test_filters_endpoint_returns_deployments_and_models():
 
     assert len(response.deployments) == 2
     assert response.models == ["llama3", "mixtral"]
-    assert response.ip_addresses == ["203.0.113.10", "203.0.113.11"]
+    assert response.client_ip_logging is enabled
+    assert response.ip_addresses == (["203.0.113.10", "203.0.113.11"] if enabled else [])
+    assert db.execute.await_count == (3 if enabled else 2)
     assert response.status_options == ["all", "success", "error"]
+
+
+@pytest.mark.asyncio
+async def test_disabled_ip_queries_cannot_reveal_historical_activity(monkeypatch):
+    monkeypatch.delenv("INFERIA_LOG_CLIENT_IPS", raising=False)
+    db = AsyncMock()
+    log = _make_log("past")
+    params = dict(
+        request=_make_request(), db=db, start_time=_now() - timedelta(hours=1),
+        end_time=_now(), ip_address=log.ip_address, deployment_id=None,
+        model=None, status="all", deployment_type="all", limit=20,
+    )
+    assert (await get_insights_top_ips(**params)).items == []
+    db.execute.assert_not_awaited()
+    with pytest.raises(HTTPException) as exc:
+        await get_insights_top_ips(**{**params, "request": _make_request(False)})
+    assert exc.value.status_code == 401
+
+    count = MagicMock()
+    count.scalar.return_value = 1
+    rows = MagicMock()
+    rows.scalars.return_value.all.return_value = [log]
+    db.execute.side_effect = [count, rows]
+    response = await get_insights_logs(**params, request_id=None, offset=0)
+    assert response.items[0].ip_address is None
+    assert log.ip_address == "203.0.113.10"
+    for call in db.execute.await_args_list:
+        stmt = call.args[0]
+        assert "inference_logs.ip_address" not in str(stmt)
+        assert log.ip_address not in stmt.compile().params.values()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_deployment_log_views_respect_ip_visibility(monkeypatch, enabled):
+    monkeypatch.setenv("INFERIA_LOG_CLIENT_IPS", str(enabled).lower())
+    db = AsyncMock()
+    log = _make_log("past")
+    rows = MagicMock()
+    rows.scalars.return_value.all.return_value = [log]
+    db.execute.return_value = rows
+    params = dict(request=_make_request(), db=db, limit=20, offset=0)
+    recent = await get_all_inference_logs(**params)
+    specific = await get_deployment_logs(**params, deployment_id=log.deployment_id)
+    assert log.ip_address == "203.0.113.10"
+    assert recent[0].ip_address == specific[0].ip_address == (log.ip_address if enabled else None)
+    for call in (db.execute.await_args_list[0], db.execute.await_args_list[-1]):
+        assert ("inference_logs.ip_address" in str(call.args[0])) is enabled
+
+
+@pytest.mark.asyncio
+async def test_overview_chart_selects_only_bounded_scoped_timings():
+    db = AsyncMock()
+    db.execute.return_value = MagicMock()
+    db.execute.return_value.first.return_value = SimpleNamespace(
+        requests=3, successful_requests=3, failed_requests=0, prompt_tokens=9,
+        completion_tokens=6, total_tokens=15, avg_latency_ms=20, latency_samples=3,
+    )
+    db.scalars.return_value = MagicMock()
+    db.scalars.return_value.all.return_value = [30, 20, 10]
+    args = dict(request=_make_request(), start_time=_now()-timedelta(hours=1),
+                end_time=_now(), deployment_id=None, model=None, ip_address=None,
+                status="all", deployment_type="all", db=db)
+    assert (await get_insights_summary(**args)).recent_latency_ms == []
+    db.scalars.assert_not_awaited()
+    result = await get_insights_summary(**args, include_samples=True)
+    assert result.recent_latency_ms == [10, 20, 30]
+    sql = str(db.scalars.call_args.args[0].compile(compile_kwargs={"literal_binds": True}))
+    assert "model_deployments.org_id = 'org-123'" in sql and "LIMIT 48" in sql
+    assert "inference_logs.created_at DESC" in sql
+    assert "payload" not in sql and "ip_address" not in sql

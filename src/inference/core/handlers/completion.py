@@ -3,7 +3,10 @@
 import asyncio
 import logging
 import time
+from contextlib import aclosing, nullcontext
 from typing import Dict, Optional, Set
+
+from anyio import move_on_after
 
 # Prevent fire-and-forget log tasks from being GC'd before completion
 _background_log_tasks: Set[asyncio.Task] = set()
@@ -15,7 +18,7 @@ from common import extensions
 from common.http_client import request_id_ctx
 from inference.client import api_gateway_client
 from inference.config import settings
-from ..providers import resolve_upstream
+from ..providers import is_external_engine, resolve_upstream
 from ..worker_routing import (
     echo_requested_model,
     envoy_route_headers,
@@ -23,11 +26,28 @@ from ..worker_routing import (
     upstream_model,
 )
 from ..rate_limiter import rate_limiter
+from ..replica_routing import replica_router
 from ..request_logger import RequestLogger
 from ..service import GatewayService
 from ..stream_processor import StreamProcessor
 
 logger = logging.getLogger(__name__)
+
+
+async def drain_stream_accounting():
+    if _background_log_tasks:
+        await asyncio.gather(*tuple(_background_log_tasks), return_exceptions=True)
+
+
+class _CompletionStream(StreamingResponse):
+    async def stream_response(self, send):
+        try:
+            await super().stream_response(send)
+        finally:
+            # The client can disconnect during ASGI send, while both the
+            # worker and admission lease are suspended at a generator yield.
+            with move_on_after(2, shield=True):
+                await self.body_iterator.aclose()
 
 
 class CompletionHandler:
@@ -59,7 +79,7 @@ class CompletionHandler:
         user_context_id = context["user_id_context"]
         org_id = context.get("org_id")
         rate_limit_config = context.get("rate_limit_config")
-        log_payloads = context.get("log_payloads", True)
+        log_payloads = context.get("log_payloads") is True
 
         # 2. Rate Limit
         if rate_limit_config and rate_limit_config.get("enabled", True):
@@ -103,9 +123,14 @@ class CompletionHandler:
         endpoint_url = endpoint_url.strip()
 
         engine = deployment.get("engine", "vllm")
+        proxy_url = None if deployment.get("inference_token") else settings.external_proxy_url
         adapter, endpoint_url = resolve_upstream(
-            engine, endpoint_url, settings.external_proxy_url,
+            engine, endpoint_url, proxy_url,
         )
+        # GatewayService transforms the wire payload using this engine.
+        # External proxies speak OpenAI even for native provider adapters.
+        if proxy_url and is_external_engine(engine):
+            engine = "openai"
 
         # Resolve upstream auth + routing. Worker-hosted deploys (a pool
         # inference_token is present in the resolved context) auth to the
@@ -137,6 +162,13 @@ class CompletionHandler:
         if resolved_model:
             provider_payload["model"] = resolved_model
 
+        worker = None
+        selection = await replica_router.route(
+            deployment, org_id, provider_payload, provider_headers, _envoy_url,
+        )
+        if selection:
+            endpoint_url, worker = selection
+
         # 7. Execute Request
         if body.get("stream"):
             return CompletionHandler._handle_streaming(
@@ -157,6 +189,7 @@ class CompletionHandler:
                 concurrency_key,
                 org_id=org_id,
                 resolve_names=GatewayService.resolves_names_for(deployment),
+                worker=worker,
             )
         else:
             return await CompletionHandler._handle_standard(
@@ -176,6 +209,7 @@ class CompletionHandler:
                 concurrency_key,
                 org_id=org_id,
                 resolve_names=GatewayService.resolves_names_for(deployment),
+                worker=worker,
             )
 
     @staticmethod
@@ -197,6 +231,7 @@ class CompletionHandler:
         concurrency_key,
         org_id=None,
         resolve_names=True,
+        worker=None,
     ):
         tokenizer_model = provider_payload.get("model") or model
         messages = provider_payload.get("messages", [])
@@ -213,12 +248,10 @@ class CompletionHandler:
 
         # Without this the counts are an estimate over the message text, which
         # misses the chat template. Quota reads these numbers.
-        asked_for_usage = False
-        if provider_payload.get("stream") and not provider_payload.get(
-            "stream_options"
-        ):
+        options = provider_payload.get("stream_options")
+        client_wants_usage = isinstance(options, dict) and options.get("include_usage") is True
+        if provider_payload.get("stream") and not options:
             provider_payload["stream_options"] = {"include_usage": True}
-            asked_for_usage = True
 
         upstream_error: Dict = {}
         stream_gen = GatewayService.stream_upstream(
@@ -229,6 +262,7 @@ class CompletionHandler:
             concurrency_key=concurrency_key,
             error_sink=upstream_error,
             resolve_names=resolve_names,
+            breaker=worker.breaker if worker else None,
         )
 
         processed_stream = StreamProcessor.process_stream(
@@ -237,15 +271,23 @@ class CompletionHandler:
             tracker,
             rewrite_model=model,
             adapter=adapter,
-            drop_usage_chunk=asked_for_usage,
+            drop_usage_chunk=not client_wants_usage,
+            error_sink=upstream_error,
         )
 
         async def logging_generator_wrapper():
             status_code = 200
             error_message = None
             try:
-                async for chunk in processed_stream:
-                    yield chunk
+                # Count the selected worker until the stream closes.
+                with worker.track() if worker else nullcontext():
+                    async with aclosing(stream_gen), aclosing(processed_stream):
+                        async for chunk in processed_stream:
+                            yield chunk
+            except (asyncio.CancelledError, GeneratorExit):
+                status_code = 499
+                error_message = "Client disconnected"
+                raise
             except HTTPException as e:
                 status_code = e.status_code
                 error_message = str(e.detail) if hasattr(e, "detail") else str(e)
@@ -283,12 +325,15 @@ class CompletionHandler:
                     # Hold a strong reference so the task isn't GC'd before completion
                     _background_log_tasks.add(task)
                     task.add_done_callback(_background_log_tasks.discard)
+                    if len(_background_log_tasks) >= settings.gateway_http_max_connections:
+                        with move_on_after(5, shield=True):
+                            await asyncio.shield(task)
                 except RuntimeError:
                     logger.error(
                         "Failed to schedule streaming log task: no running event loop"
                     )
 
-        return StreamingResponse(
+        return _CompletionStream(
             logging_generator_wrapper(),
             media_type="text/event-stream",
             headers={
@@ -316,6 +361,7 @@ class CompletionHandler:
         concurrency_key,
         org_id=None,
         resolve_names=True,
+        worker=None,
     ):
         status_code = 200
         error_message = None
@@ -323,14 +369,16 @@ class CompletionHandler:
         completion_tokens = 0
 
         try:
-            response_data = await GatewayService.call_upstream(
-                endpoint_url,
-                provider_payload,
-                provider_headers,
-                engine,
-                concurrency_key=concurrency_key,
-                resolve_names=resolve_names,
-            )
+            with worker.track() if worker else nullcontext():
+                response_data = await GatewayService.call_upstream(
+                    endpoint_url,
+                    provider_payload,
+                    provider_headers,
+                    engine,
+                    concurrency_key=concurrency_key,
+                    resolve_names=resolve_names,
+                    breaker=worker.breaker if worker else None,
+                )
 
             usage = response_data.get("usage", {})
             prompt_tokens = usage.get("prompt_tokens", 0)

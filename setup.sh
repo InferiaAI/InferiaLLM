@@ -23,7 +23,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" && pwd)"
 HELPER="$SCRIPT_DIR/scripts/setup/inferia_setup.py"
-COMPOSE_FILE="$SCRIPT_DIR/docker-compose.yml"
+BASE_COMPOSE_FILE="$SCRIPT_DIR/docker-compose.yml"
+KIND_OVERRIDE="deploy/compose.kind.yaml"
 PYTHON="${PYTHON:-python3}"
 
 # ---- defaults / state -------------------------------------------------------
@@ -36,7 +37,8 @@ SUPERADMIN_EMAIL=""
 PASSWORD=""
 EXTERNAL_AUTH_URL=""
 OAUTH_CLIENT_ID=""
-WORKER_IMAGE_TAG="0.2.11"
+WORKER_IMAGE="${INFERIA_WORKER_IMAGE:-}"
+WORKER_IMAGE_TAG="${INFERIA_WORKER_IMAGE_TAG:-}"
 HF_TOKEN=""
 DO_BUILD=0
 FORCE=0
@@ -116,7 +118,8 @@ Generation (used when .env is missing, or with --force):
   --superadmin-password PW  Superadmin password (blank => strong random generated)
   --external-auth-url URL   IdP base URL (required for inferiaauth/oidc)
   --oauth-client-id ID      OAuth client id (required for inferiaauth/oidc)
-  --worker-image-tag TAG    inferia-worker image tag (default 0.2.11)
+  --worker-image REPO       Worker repository without tag (default inferia-worker)
+  --worker-image-tag TAG    Worker image tag (default local)
   --hf-token TOKEN          Default HuggingFace token (optional)
   --force                   Regenerate .env (preserves secret key + DB password)
   --env-file PATH           Target .env path (default ./.env)
@@ -130,13 +133,13 @@ Lifecycle:
   --logs                    Follow app logs after a successful start
 
 Kubernetes (optional):
-  --k8s                     Give the control plane access to a local kind
-                            cluster, so it can deploy models to Kubernetes
+  --k8s                     Enable the Kubernetes adapter, rebuild the app
+                            and connect it to a local kind cluster
   --k8s-cluster NAME        Which kind cluster to use (implies --k8s).
                             Only needed when more than one exists
 
 Verification:
-  --timeout N               Seconds to wait for local /api/health (default 180)
+  --timeout N               Seconds to wait for local /readyz (default 180)
   --require-public          Fail if any public route check fails
   --skip-public-check       Skip the public route checks entirely
 
@@ -157,6 +160,7 @@ parse_args() {
       --superadmin-password) PASSWORD="$2"; shift 2 ;;
       --external-auth-url) EXTERNAL_AUTH_URL="$2"; shift 2 ;;
       --oauth-client-id) OAUTH_CLIENT_ID="$2"; shift 2 ;;
+      --worker-image) WORKER_IMAGE="$2"; shift 2 ;;
       --worker-image-tag) WORKER_IMAGE_TAG="$2"; shift 2 ;;
       --hf-token) HF_TOKEN="$2"; shift 2 ;;
       --env-file) ENV_FILE="$2"; shift 2 ;;
@@ -289,8 +293,9 @@ generate_env() {
     --public-url "$PUBLIC_URL"
     --app-port "$APP_PORT"
     --auth-mode "$AUTH_MODE"
-    --email "$SUPERADMIN_EMAIL"
-    --worker-image-tag "$WORKER_IMAGE_TAG")
+    --email "$SUPERADMIN_EMAIL")
+  [[ -n "$WORKER_IMAGE" ]]     && args+=(--worker-image "$WORKER_IMAGE")
+  [[ -n "$WORKER_IMAGE_TAG" ]] && args+=(--worker-image-tag "$WORKER_IMAGE_TAG")
   # Mirror the repo's .env.example line-for-line (comments + blanks preserved)
   # when it is present, so the generated .env stays readable and hand-editable.
   [[ -f "$SCRIPT_DIR/.env.example" ]] && args+=(--template "$SCRIPT_DIR/.env.example")
@@ -325,7 +330,35 @@ generate_env() {
 }
 
 # ---- docker helpers ---------------------------------------------------------
-compose() { "${DOCKER[@]}" compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" "$@"; }
+compose() {
+  local files=(-f "$BASE_COMPOSE_FILE")
+  local providers ssh_file
+  # Explicit -f arguments take precedence over the COMPOSE_FILE in .env.
+  # Honor the same kind override on later setup --build and --down calls.
+  if [[ ":$(_env_get COMPOSE_FILE):" == *":$KIND_OVERRIDE:"* ]]; then
+    files+=(-f "$SCRIPT_DIR/$KIND_OVERRIDE")
+    if [[ "${SEED_KIND_CONFIG:-0}" == 1 ]]; then
+      files+=(-f "$SCRIPT_DIR/deploy/compose.kind-init.yaml")
+    fi
+  fi
+  providers="$(_env_get INFERIA_COMPUTE_PROVIDERS)"
+  if [[ ",${providers// /}," == *,aws,* ]]; then
+    ssh_file="$(_env_get INFERIA_SSH_AUTHORIZED_KEYS_FILE)"
+    ssh_file="${ssh_file:-./.ssh/authorized_keys}"
+    [[ "$ssh_file" = /* ]] || ssh_file="$SCRIPT_DIR/$ssh_file"
+    if [[ -f "$ssh_file" ]]; then
+      files+=(-f "$SCRIPT_DIR/deploy/compose.aws.yaml")
+    elif [[ "$ssh_file" != "$SCRIPT_DIR/./.ssh/authorized_keys" ]]; then
+      die "SSH public key file missing: $ssh_file"
+    fi
+  fi
+  # --env-file controls interpolation. Point the app service at the same file.
+  if [[ "${DOCKER[0]}" == sudo ]]; then
+    sudo INFERIA_ENV_FILE="$ENV_FILE" docker compose "${files[@]}" --env-file "$ENV_FILE" "$@"
+  else
+    INFERIA_ENV_FILE="$ENV_FILE" "${DOCKER[@]}" compose "${files[@]}" --env-file "$ENV_FILE" "$@"
+  fi
+}
 
 need_tool() { command -v "$1" >/dev/null 2>&1 || die "required tool not found: $1"; }
 
@@ -519,31 +552,6 @@ preflight() {
   need_tool "$PYTHON"
   ensure_docker
   ok "docker, docker compose, curl, $PYTHON available"
-  ensure_network
-  ensure_ssh_file
-}
-
-ensure_network() {
-  if "${DOCKER[@]}" network inspect inferia-net >/dev/null 2>&1; then
-    ok "Docker network 'inferia-net' present"
-  else
-    step "Creating external Docker network 'inferia-net'"
-    "${DOCKER[@]}" network create inferia-net >/dev/null
-    ok "Created 'inferia-net'"
-  fi
-}
-
-ensure_ssh_file() {
-  # The compose bind-mounts ./.ssh/authorized_keys; if it doesn't exist Docker
-  # silently creates a *directory* there. Make sure it's a regular file.
-  local f="$SCRIPT_DIR/.ssh/authorized_keys"
-  mkdir -p "$SCRIPT_DIR/.ssh"
-  if [[ -e "$f" ]]; then
-    ok "SSH keys file present"
-  else
-    : >"$f"
-    ok "Created empty .ssh/authorized_keys for the worker bind-mount"
-  fi
 }
 
 stale_volume_guard() {
@@ -560,11 +568,17 @@ compose_up() {
   section "Docker stack"
   stale_volume_guard
   if [[ $RESET_DB -eq 1 ]]; then
-    warn "--reset-db: removing volumes (postgres data, model cache, pulumi state)"
+    warn "--reset-db: removing volumes (PostgreSQL, Redis streams, model cache, Pulumi state)"
     compose down -v --remove-orphans || true
   fi
   local up=(up -d)
-  [[ $DO_BUILD -eq 1 ]] && up+=(--build)
+  if [[ $SETUP_K8S -eq 1 ]]; then
+    # Seed after a volume reset but before starting any Kubernetes clients.
+    compose build app
+    seed_kind_config
+  elif [[ $DO_BUILD -eq 1 ]]; then
+    up+=(--build)
+  fi
   step "docker compose ${up[*]}"
   compose "${up[@]}"
   ok "Containers started (app, postgres, redis)"
@@ -582,6 +596,23 @@ _env_put() {
   )
   mv -f "$tmp" "$ENV_FILE"
   chmod 600 "$ENV_FILE"
+}
+
+# Keep the operator's provider selection when adding local Kubernetes support.
+# This also runs for --no-up, so the rendered environment is ready for a build.
+enable_k8s_image() {
+  [[ $SETUP_K8S -eq 1 ]] || return 0
+  local extras providers
+  extras="$(_env_get INFERIA_BUILD_EXTRAS)"
+  providers="$(_env_get INFERIA_COMPUTE_PROVIDERS)"
+  extras="${extras// /}"
+  providers="${providers// /}"
+  [[ ",$extras," == *,k8s,* || ",$extras," == *,all-providers,* ]] || extras="${extras:+$extras,}k8s"
+  [[ ",$providers," == *,worker,* ]] || providers="worker${providers:+,$providers}"
+  [[ ",$providers," == *,k8s,* ]] || providers="$providers,k8s"
+  _env_put INFERIA_BUILD_EXTRAS "$extras"
+  _env_put INFERIA_COMPUTE_PROVIDERS "$providers"
+  DO_BUILD=1
 }
 
 # Runs before the stack starts: env_file is read when a container is created,
@@ -612,7 +643,7 @@ k8s_prepare() {
       return 1
     fi
     cluster="$clusters"
-  elif ! grep -qx "$cluster" <<<"$clusters"; then
+  elif ! grep -Fxq -- "$cluster" <<<"$clusters"; then
     err "No kind cluster named '$cluster'. Found:"
     while IFS= read -r c; do err "  $c"; done <<<"$clusters"
     return 1
@@ -631,85 +662,73 @@ k8s_prepare() {
     warn "K8S_SERVICE_TYPE is $svc_type; from outside the cluster only NodePort is reachable"
   fi
 
-  # Node addresses are private, and the router refuses those unless listed.
-  local node ip ips=""
-  for node in $(docker ps --filter "label=io.x-k8s.kind.cluster=$cluster" --format '{{.Names}}'); do
-    ip="$(docker inspect -f "{{with index .NetworkSettings.Networks \"$K8S_NETWORK\"}}{{.IPAddress}}{{end}}" "$node" 2>/dev/null)"
-    [[ -n "$ip" ]] && ips="$ips $ip"
-  done
-  if [[ -z "$ips" ]]; then
-    err "No running nodes for cluster '$cluster'. Start them with: docker start ${cluster}-control-plane"
+  # The app joins kind's Docker network. Its DNS survives node address
+  # changes, so this route needs no global private-IP allowlist exceptions.
+  local node="${cluster}-control-plane" previous host
+  if ! "${DOCKER[@]}" ps --filter "label=io.x-k8s.kind.cluster=$cluster" --format '{{.Names}}' \
+      | grep -Fx -- "$node" >/dev/null; then
+    err "Missing kind control-plane node. Check docker ps or start $node."
     return 1
   fi
+  previous="$(_env_get INFERIA_KIND_CLUSTER)"
+  host="$(_env_get K8S_NODEPORT_HOST)"
+  if [[ -z "$host" || ( -n "$previous" && "$host" == "${previous}-control-plane" ) ]]; then
+    if [[ -z "$host" && -n "$previous" && -n "$(_env_get UPSTREAM_ALLOWED_INTERNAL_HOSTS)" ]]; then
+      warn "Review UPSTREAM_ALLOWED_INTERNAL_HOSTS and remove obsolete kind node IPs."
+    fi
+    _env_put K8S_NODEPORT_HOST "$node"
+    ok "Using kind DNS name $node for NodePort"
+  fi
 
-  # Addresses from this network are replaced, not added to: they move when
-  # Docker restarts, and a stale one allows whatever holds it next.
-  local subnet octets prefix="" current kept merged
-  # The IPv4 one: kind networks list an IPv6 subnet first.
-  subnet="$(docker network inspect "$K8S_NETWORK" \
-    -f '{{range .IPAM.Config}}{{.Subnet}}{{"\n"}}{{end}}' 2>/dev/null \
-    | grep -m1 '\.' || true)"
-  octets=$(( ${subnet#*/} / 8 ))
-  if [[ "$subnet" == */* && $octets -ge 1 && $octets -le 3 ]]; then
-    prefix="$(cut -d. -f"1-$octets" <<<"${subnet%/*}")."
+  # Plain docker compose up --build must reuse the network and credentials too.
+  local files
+  files="$(_env_get COMPOSE_FILE)"
+  files="${files:-docker-compose.yml}"
+  if [[ ":$files:" != *":$KIND_OVERRIDE:"* ]]; then
+    _env_put COMPOSE_FILE "$files:$KIND_OVERRIDE"
   fi
-  current="$(_env_get UPSTREAM_ALLOWED_INTERNAL_HOSTS)"
-  # shellcheck disable=SC2086
-  kept="$(printf '%s\n' ${current//,/ } \
-    | awk -v p="$prefix" 'NF && (p == "" || index($0, p) != 1)')"
-  # shellcheck disable=SC2086
-  merged="$(printf '%s\n' $kept $ips | awk 'NF && !seen[$0]++' | paste -sd, -)"
-  if [[ "$merged" != "$current" ]]; then
-    _env_put UPSTREAM_ALLOWED_INTERNAL_HOSTS "$merged"
-    ok "Allowed the node addresses:$ips"
-  else
-    ok "Node addresses already allowed"
-  fi
+  _env_put INFERIA_KIND_CLUSTER "$cluster"
 }
 
-# Without the network and an internal kubeconfig, every Kubernetes deployment
-# fails with "Service host/port is not set".
+# Keep credentials out of the repository, image, environment and logs.
+seed_kind_config() (
+  umask 077
+  local tmp revision
+  tmp="$(mktemp)"
+  trap 'rm -f "$tmp"' EXIT
+  if ! kind get kubeconfig --internal --name "$K8S_CLUSTER" >"$tmp" || [[ ! -s "$tmp" ]]; then
+    die "Could not read the internal kubeconfig for '$K8S_CLUSTER'."
+  fi
+  # A new certificate on an otherwise identical cluster must recreate the app.
+  revision="$("$PYTHON" -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())' <"$tmp")"
+  SEED_KIND_CONFIG=1 compose run --rm --no-deps -T --entrypoint sh app -ec '
+    umask 077
+    cfg="$(mktemp "$KUBECONFIG.XXXXXX")"
+    cleanup() { rm -f "$cfg"; }
+    trap cleanup EXIT
+    cat > "$cfg"
+    test -s "$cfg"
+    mv -f "$cfg" "$KUBECONFIG"
+  ' <"$tmp" || die "Could not install the internal kubeconfig."
+  _env_put INFERIA_KIND_CONFIG_REVISION "$revision"
+)
+
 k8s_setup() {
   [[ $SETUP_K8S -eq 1 ]] || return 0
   section "Kubernetes access"
   local cluster="$K8S_CLUSTER"
 
-  if ! docker inspect "$APP_CONTAINER" >/dev/null 2>&1; then
+  if ! "${DOCKER[@]}" inspect "$APP_CONTAINER" >/dev/null 2>&1; then
     err "Container '$APP_CONTAINER' is not running; bring the stack up first."
     return 1
   fi
 
-  # Already-connected is an error we do not care about: this is re-runnable.
-  step "Connecting $APP_CONTAINER to the '$K8S_NETWORK' network"
-  docker network connect "$K8S_NETWORK" "$APP_CONTAINER" >/dev/null 2>&1 || true
-  ok "Connected"
-
-  step "Installing a kubeconfig the container can use"
-  local tmp
-  tmp="$(mktemp)"
-  if ! kind get kubeconfig --internal --name "$cluster" >"$tmp" 2>/dev/null; then
-    rm -f "$tmp"
-    err "Could not read the kubeconfig for cluster '$cluster'."
-    return 1
-  fi
-  # sh -c stops Git Bash rewriting /root/.kube into a Windows path.
-  docker exec "$APP_CONTAINER" sh -c 'mkdir -p /root/.kube' \
-    || { rm -f "$tmp"; err "Could not write to the container."; return 1; }
-  docker cp "$tmp" "$APP_CONTAINER:/root/.kube/config" >/dev/null \
-    || { rm -f "$tmp"; err "Could not copy the kubeconfig in."; return 1; }
-  rm -f "$tmp"
-  ok "Installed at /root/.kube/config"
-
-  # The adapter reads the kubeconfig only at startup.
-  step "Restarting $APP_CONTAINER"
-  docker restart "$APP_CONTAINER" >/dev/null
-  wait_local_health || return 1
-
   step "Checking the control plane can reach the cluster"
-  if docker exec "$APP_CONTAINER" python -c "
+  if "${DOCKER[@]}" exec "$APP_CONTAINER" python -c "
+import os
 from kubernetes import client, config
-config.load_kube_config()
-client.CoreV1Api().list_node()
+api = config.new_client_from_config(config_file=os.environ['K8S_CONFIG_PATH'], context=os.environ['K8S_CONTEXT'], persist_config=False)
+client.CoreV1Api(api).list_node(_request_timeout=10)
 " >/dev/null 2>&1; then
     ok "Control plane can reach '$cluster'"
   else
@@ -721,19 +740,32 @@ client.CoreV1Api().list_node()
 }
 
 # ---- health + routing -------------------------------------------------------
+app_probe_origin() {
+  local host="${APP_BIND_ADDRESS:-$(_env_get APP_BIND_ADDRESS)}"
+  # Follow the published interface. Wildcard addresses need a concrete target.
+  case "$host" in
+    ""|0.0.0.0) host=127.0.0.1 ;;
+    ::) host='[::1]' ;;
+    *:*) host="[$host]" ;;
+  esac
+  printf 'http://%s:%s' "$host" "$APP_PORT"
+}
+
 wait_local_health() {
-  section "Health check"
-  local url="http://127.0.0.1:${APP_PORT}/api/health"
+  section "Readiness check"
+  local url code
+  url="$(app_probe_origin)/readyz"
   local deadline=$(( SECONDS + HEALTH_TIMEOUT ))
   step "Waiting for ${url} (timeout ${HEALTH_TIMEOUT}s)"
   while (( SECONDS < deadline )); do
-    if curl -fsS -o /dev/null "$url" 2>/dev/null; then
-      ok "Local /api/health → 200"
+    if code="$(curl --noproxy '*' --max-time 5 -s -o /dev/null -w '%{http_code}' "$url")" \
+      && [[ "$code" == 200 ]]; then
+      ok "Local /readyz → 200"
       return 0
     fi
     sleep 3
   done
-  err "Local health check timed out after ${HEALTH_TIMEOUT}s. Recent app logs:"
+  err "Readiness check timed out after ${HEALTH_TIMEOUT}s. Recent app logs:"
   compose logs --tail=80 app >&2 || true
   return 1
 }
@@ -803,6 +835,7 @@ summary() {
   printf '  %s%s✓ InferiaLLM is up%s\n' "$C_BOLD" "$C_GREEN" "$C_RESET"
   echo
   kv "Dashboard"  "${base}/"
+  kv "Readiness"  "$(app_probe_origin)/readyz"
   kv "API health" "${base}/api/health"
   kv "Superadmin" "${SUPERADMIN_EMAIL}"
   [[ -n "$GEN_PW" ]] && kv "Password" "${GEN_PW}  ${C_DIM}(generated — change after login)${C_RESET}"
@@ -818,6 +851,7 @@ summary() {
 # ---- main -------------------------------------------------------------------
 main() {
   parse_args "$@"
+  [[ "$ENV_FILE" = /* ]] || ENV_FILE="$PWD/$ENV_FILE"
   [[ -f "$HELPER" ]] || die "helper not found: $HELPER"
 
   banner
@@ -832,6 +866,7 @@ main() {
   fi
 
   generate_env
+  enable_k8s_image
   # If .env already existed (generation skipped), recover the verification
   # targets (public URL, app port, superadmin) from it.
   load_env_settings

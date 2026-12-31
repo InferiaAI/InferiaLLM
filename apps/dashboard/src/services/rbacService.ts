@@ -1,4 +1,5 @@
 import api from "@/lib/api";
+import { encodePathName } from "@/lib/pathName";
 
 export interface Role {
     name: string;
@@ -51,11 +52,11 @@ export const rbacService = {
         return data;
     },
     updateRole: async (name: string, role: Partial<RoleCreate>) => {
-        const { data } = await api.put<Role>(`/admin/roles/${name}`, role);
+        const { data } = await api.put<Role>(`/admin/roles/${encodePathName(name)}`, role);
         return data;
     },
     deleteRole: async (name: string) => {
-        const { data } = await api.delete(`/admin/roles/${name}`);
+        const { data } = await api.delete(`/admin/roles/${encodePathName(name)}`);
         return data;
     },
     getPermissions: async () => {

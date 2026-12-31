@@ -9,6 +9,8 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 from common.http_client import request_id_ctx
+from common.inference_privacy import inference_client_ip
+from common.singleflight import SingleFlight
 from inference.config import settings
 from fastapi import HTTPException
 from fastapi import status as http_status
@@ -21,6 +23,8 @@ class ApiGatewayClient:
 
     def __init__(self):
         self.base_url = settings.api_gateway_url
+        self.accounting = None
+        self._pending_logs = set()
         self.internal_key = settings.api_gateway_internal_key
         self.timeout = settings.request_timeout
         self._client: Optional[httpx.AsyncClient] = httpx.AsyncClient(
@@ -42,13 +46,11 @@ class ApiGatewayClient:
             maxsize=settings.quota_check_cache_maxsize,
             ttl=max(self.quota_cache_ttl, 0.0),
         )
-        self._context_inflight: Dict[tuple[str, str, str], asyncio.Task] = {}
-        self._quota_inflight: Dict[tuple[str, str], asyncio.Task] = {}
-        self._context_lock = asyncio.Lock()
-        self._quota_lock = asyncio.Lock()
+        self._context_inflight = SingleFlight()
+        self._quota_inflight = SingleFlight()
         # Negative cache: short-circuits repeated connection failures to prevent
         # thundering herd when the gateway is down.
-        self._negative_cache: Dict[str, float] = {}
+        self._negative_cache = cachetools.LRUCache(maxsize=settings.context_cache_maxsize)
         self._negative_cache_ttl = 5.0
 
     def _get_client(self) -> httpx.AsyncClient:
@@ -66,6 +68,8 @@ class ApiGatewayClient:
 
     async def close_client(self):
         """Close the shared client."""
+        if self._pending_logs:
+            await asyncio.gather(*self._pending_logs, return_exceptions=True)
         if self._client:
             await self._client.aclose()
             self._client = None
@@ -110,22 +114,12 @@ class ApiGatewayClient:
         if self.quota_cache_ttl > 0 and cache_key in self.quota_check_cache:
             return
 
-        async with self._quota_lock:
-            task = self._quota_inflight.get(cache_key)
-            is_owner = task is None
-            if is_owner:
-                task = asyncio.create_task(self._check_quota_uncached(user_id, model))
-                self._quota_inflight[cache_key] = task
-
-        try:
-            await task
+        async def check():
+            await self._check_quota_uncached(user_id, model)
             if self.quota_cache_ttl > 0:
                 self.quota_check_cache[cache_key] = time.monotonic()
-        finally:
-            if is_owner:
-                async with self._quota_lock:
-                    if self._quota_inflight.get(cache_key) is task:
-                        self._quota_inflight.pop(cache_key, None)
+
+        await self._quota_inflight.run(cache_key, check)
 
     async def _check_quota_uncached(self, user_id: str, model: str) -> None:
         cache_key = (user_id, model)
@@ -161,6 +155,9 @@ class ApiGatewayClient:
         """
         client = self._get_client()
         try:
+            if self.accounting is not None:
+                await self.accounting.track_usage(user_id, model, usage)
+                return
             # We don't await the result strictly or raise specific errors for usage tracking failures
             # to avoid failing the user request if stats service is down, unless critical.
             # ideally this is a background task.
@@ -202,7 +199,9 @@ class ApiGatewayClient:
         """
         client = self._get_client()
 
-        # Define the task function
+        # Strip before scheduling so the task cannot retain a disabled address.
+        ip_address = inference_client_ip(ip_address)
+
         async def _send_log():
             try:
                 log_data = {
@@ -230,6 +229,9 @@ class ApiGatewayClient:
                 if request_type == "embedding" and input_count is not None:
                     log_data["input_count"] = input_count
 
+                if self.accounting is not None:
+                    await self.accounting.log_inference(log_data)
+                    return
                 await client.post(
                     "/internal/logs/create",
                     json=log_data,
@@ -238,10 +240,14 @@ class ApiGatewayClient:
             except Exception as e:
                 logger.error(f"Failed to log inference (background): {e}")
 
-        # Fire and forget
-        import asyncio
-
-        asyncio.create_task(_send_log())
+        # Preserve a strong reference through shutdown. Apply backpressure
+        # instead of growing a second unlimited queue during a database stall.
+        if len(self._pending_logs) >= settings.gateway_http_max_connections:
+            await _send_log()
+        else:
+            task = asyncio.create_task(_send_log())
+            self._pending_logs.add(task)
+            task.add_done_callback(self._pending_logs.discard)
 
     async def login(self, username: str, password: str) -> Dict[str, Any]:
         """Proxy login request to API Gateway."""
@@ -367,34 +373,20 @@ class ApiGatewayClient:
     ) -> Dict[str, Any]:
         """
         Resolve deployment context and config from API Gateway.
-        Cached locally for 60s.
+        Cached for the configured context TTL, separately for sandbox tokens.
         """
-        cache_key = (api_key, model, model_type)
+        cache_key = (api_key, model, model_type, sandbox)
         if cache_key in self.context_cache:
             return self.context_cache[cache_key]
 
-        async with self._context_lock:
-            task = self._context_inflight.get(cache_key)
-            is_owner = task is None
-            if is_owner:
-                task = asyncio.create_task(
-                    self._resolve_context_uncached(api_key, model, model_type, sandbox)
-                )
-                self._context_inflight[cache_key] = task
-
-        try:
-            data = await task
-            return data
-        finally:
-            if is_owner:
-                async with self._context_lock:
-                    if self._context_inflight.get(cache_key) is task:
-                        self._context_inflight.pop(cache_key, None)
+        return await self._context_inflight.run(
+            cache_key, lambda: self._resolve_context_uncached(api_key, model, model_type, sandbox)
+        )
 
     async def _resolve_context_uncached(
         self, api_key: str, model: str, model_type: str, sandbox: bool = False
     ) -> Dict[str, Any]:
-        cache_key = (api_key, model, model_type)
+        cache_key = (api_key, model, model_type, sandbox)
         neg_key = f"ctx:{cache_key}"
         self._check_negative_cache(neg_key)
 
@@ -415,7 +407,7 @@ class ApiGatewayClient:
             data = response.json()
 
             # Cache success checks
-            if data.get("valid"):
+            if data.get("valid") and (data.get("deployment") or {}).get("worker_replicas") != []:
                 self.context_cache[cache_key] = data
 
             return data

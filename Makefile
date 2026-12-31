@@ -51,7 +51,7 @@ docker-clean:
 
 smoke-local-up:    ## bring up unified stack and build worker image (no worker container yet)
 	docker compose -f docker-compose.yml up -d
-	docker build -t inferia-worker:smoke ../inferia-worker
+	docker build -t inferia-worker:smoke apps/worker
 
 smoke-local-down:  ## tear down the smoke worker container + unified stack
 	-docker rm -f inferia-worker

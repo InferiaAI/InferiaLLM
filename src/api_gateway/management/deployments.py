@@ -2,7 +2,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import delete, update
 from sqlalchemy.future import select
-from typing import List
+from typing import List, Literal
+from uuid import UUID
 
 from api_gateway.db.database import get_db
 from api_gateway.db.models import (
@@ -22,6 +23,44 @@ from api_gateway.rbac.authorization import authz_service
 from api_gateway.schemas.inference import ModelInfo, ModelsListResponse
 
 router = APIRouter(tags=["Deployments"])
+
+
+@router.get("/deployment-options")
+async def deployment_options(
+    request: Request,
+    kind: Literal["inference", "audio_generation"],
+    q: str = Query("", max_length=128),
+    selected: list[UUID] = Query(default=[], max_length=3),
+    db: AsyncSession = Depends(get_db),
+):
+    """Ready, routable deployments for one slot, including any current choices."""
+    user = get_current_user_context(request)
+    authz_service.require_permission(user, PermissionEnum.DEPLOYMENT_LIST)
+    if not user.org_id:
+        return {"items": [], "more": False}
+
+    ready = select(
+        DBDeployment.id.label("id"),
+        DBDeployment.model_name.label("name"),
+        DBDeployment.model_type,
+        DBDeployment.state.label("status"),
+    ).where(
+        DBDeployment.org_id == user.org_id,
+        DBDeployment.auto_replica_parent_id.is_(None),
+        DBDeployment.model_type == kind,
+        DBDeployment.state.in_(("RUNNING", "READY", "ready")),
+    )
+    # An earlier choice can be beyond the first page or outside the search.
+    # A removed or inaccessible deployment must never turn into a different one.
+    selection = DBDeployment.id.in_(selected)
+    match = DBDeployment.model_name.icontains(q.strip(), autoescape=True)
+    stmt = ready.where(selection | match).order_by(
+        selection.desc(), DBDeployment.model_name, DBDeployment.id
+    )
+    limit = 50 + len(selected)
+    result = await db.execute(stmt.limit(limit + 1))
+    rows = result.mappings().all()
+    return {"items": rows[:limit], "more": len(rows) > limit}
 
 
 @router.post("/deployments", response_model=DeploymentResponse, status_code=201)
@@ -159,14 +198,14 @@ async def get_deployment_logs(
         raise HTTPException(status_code=404, detail="Deployment not found")
 
     logs_result = await db.execute(
-        select(DBInferenceLog)
+        DBInferenceLog.select_for_reporting()
         .where(DBInferenceLog.deployment_id == deployment_id)
         .order_by(DBInferenceLog.created_at.desc())
         .limit(limit)
         .offset(offset)
     )
 
-    return logs_result.scalars().all()
+    return [InferenceLogResponse.model_validate(row) for row in logs_result.scalars().all()]
 
 
 @router.get("/deployments/recent-logs", response_model=List[InferenceLogResponse])
@@ -188,7 +227,7 @@ async def get_all_inference_logs(
 
     # Join with deployments to filter by org_id
     logs_result = await db.execute(
-        select(DBInferenceLog)
+        DBInferenceLog.select_for_reporting()
         .join(DBDeployment, DBInferenceLog.deployment_id == DBDeployment.id)
         .where(DBDeployment.org_id == user_ctx.org_id)
         .order_by(DBInferenceLog.created_at.desc())
@@ -196,7 +235,7 @@ async def get_all_inference_logs(
         .offset(offset)
     )
 
-    return logs_result.scalars().all()
+    return [InferenceLogResponse.model_validate(row) for row in logs_result.scalars().all()]
 
 
 @router.delete("/deployments/{deployment_id}", status_code=204)

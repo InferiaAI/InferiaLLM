@@ -1,74 +1,63 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
-# Generate runtime config for the dashboard from DASHBOARD_* / AUTH_PROVIDER /
-# EXTERNAL_AUTH_URL env vars. Safe to call when no dashboard is bundled in the
-# image — exits 0 cleanly.
+TYPE=${SERVICE_TYPE:-unified}
+case "$TYPE" in
+  unified|api-gateway|inference|orchestration) ;;
+  *) echo "Unsupported SERVICE_TYPE: $TYPE" >&2; exit 64 ;;
+esac
+
 inferiallm write-dashboard-config
 
-# SERVICE_TYPE can be: filtration, inference, orchestration, unified
-TYPE=${SERVICE_TYPE:-unified}
+# Use the same credentials and DATABASE_URL fallback as init and migrate.
+# A missing schema is expected on first boot. A failed connection or a denied
+# query must stop startup instead of silently attempting a privileged init.
+python - <<'PY'
+import asyncio
+import os
+from importlib.metadata import entry_points
+from pathlib import Path
 
-# Probe the DB schema directly rather than trusting a file-based marker.
-# The previous `/data/.initialized` shortcut could de-sync from the actual
-# DB state (e.g. when the pgdata volume is recreated but appdata survives),
-# causing `inferiallm migrate` to run against an empty schema and fail with
-# 'relation "public.<table>" does not exist' on the first ALTER.
-SCHEMA_PRESENT=$(python3 - <<'PY' 2>/dev/null || echo "false"
-import asyncio, os, sys
-try:
-    import asyncpg
-except ImportError:
-    print("false"); sys.exit(0)
+import asyncpg
+from cli.init import _require_env
+from orchestration.provisioning.engine.registry import ADAPTER_REGISTRY
 
-async def check() -> str:
+if any(cls.CAPABILITIES.requires_sidecar for cls in ADAPTER_REGISTRY.values()):
+    import orchestration
+    sidecar = Path(orchestration.__file__).parent / "services/depin-sidecar/dist/server.js"
+    if not sidecar.is_file():
+        raise SystemExit("Rebuild the image with INFERIA_WITH_DEPIN=1 for the selected provider")
+extensions = os.getenv("INFERIA_EXTENSIONS")
+hosted = extensions is None or "hosted" in (name.strip() for name in extensions.split(","))
+if hosted and os.getenv("INFERIA_HOSTED_ENABLED", "").strip().lower() == "true":
+    if not entry_points(group="inferia.extensions", name="hosted"):
+        raise SystemExit("Include hosted in INFERIA_BUILD_PLUGINS and rebuild the image")
+
+async def schema_present():
     try:
         conn = await asyncpg.connect(
-            host=os.environ.get("PG_HOST", "localhost"),
-            port=int(os.environ.get("PG_PORT", "5432")),
-            user=os.environ.get("INFERIA_DB_USER", "inferia"),
-            password=os.environ.get("INFERIA_DB_PASSWORD", "inferia"),
-            database=os.environ.get("INFERIA_DB", "inferia"),
+            host=_require_env("PG_HOST"),
+            port=int(_require_env("PG_PORT")),
+            user=_require_env("INFERIA_DB_USER"),
+            password=_require_env("INFERIA_DB_PASSWORD"),
+            database=_require_env("INFERIA_DB", allow_empty=True) or "inferia",
+            timeout=15,
         )
-        result = await conn.fetchval("SELECT to_regclass('public.organizations')")
+    except asyncpg.InvalidCatalogNameError:
+        return False
+    try:
+        return await conn.fetchval(
+            "SELECT to_regclass('public.organizations') IS NOT NULL", timeout=15
+        )
+    finally:
         await conn.close()
-        return "true" if result is not None else "false"
-    except Exception:
-        return "false"
 
-print(asyncio.run(check()))
+# Keep provider log output separate from the decision about which CLI to call.
+action = "migrate" if asyncio.run(schema_present()) else "init"
+os.execlp("inferiallm", "inferiallm", action)
 PY
-)
 
-if [ "$SCHEMA_PRESENT" = "true" ]; then
-    echo "Schema present — running migrations..."
-    inferiallm migrate
-else
-    echo "Schema missing — running first-time init..."
-    inferiallm init
-fi
-# Keep the legacy marker for backward compatibility with any tooling that
-# checks for it; harmless if it already exists.
-mkdir -p /data && touch /data/.initialized
-
-echo "Starting Inferia service: $TYPE"
-
-case "$TYPE" in
-  filtration)
-    exec inferiallm start filtration
-    ;;
-  inference)
-    exec inferiallm start inference
-    ;;
-  orchestration)
-    echo "Starting Orchestration Stack..."
-    exec inferiallm start orchestration
-    ;;
-  unified)
+if [[ "$TYPE" == unified ]]; then
     exec inferiallm start
-    ;;
-  *)
-    echo "Unknown SERVICE_TYPE: $TYPE. Falling back to exec $@"
-    exec "$@"
-    ;;
-esac
+fi
+exec inferiallm start "$TYPE"

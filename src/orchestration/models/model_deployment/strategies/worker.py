@@ -19,6 +19,7 @@ from orchestration.models.model_deployment.deployment_linker import (
     _build_disagg_spec,
     _resolve_recipe,
 )
+from orchestration.models.model_deployment.vllm_settings import VLLM_ENGINES, revision_from
 
 
 class WorkerDeploymentStrategy:
@@ -75,6 +76,10 @@ class WorkerDeploymentStrategy:
 
             # Build the worker LoadModel spec.
             model_config = model.get("config") or {}
+            if str(model.get("backend") or "vllm").lower() in VLLM_ENGINES:
+                revision = revision_from(model)
+                if revision:
+                    model_config = {**model_config, "revision": revision}
             prefill_replicas = model_config.get("prefill_replicas", 0)
             decode_replicas = model_config.get("decode_replicas", 0)
 

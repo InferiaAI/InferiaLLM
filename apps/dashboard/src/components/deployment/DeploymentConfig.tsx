@@ -1,3 +1,6 @@
+import { RecipeDetails, validRecipe, type Recipe } from "./RecipeDetails";
+import { Select } from "@/components/ui/select";
+import { diffusionImage as defaultDiffusionImage } from "@/lib/engineImages";
 import { useEffect, useReducer, useState } from "react"
 import { buildVllmSettings } from "@/pages/newDeploymentSpec";
 import { computeApi } from "@/lib/api"
@@ -6,7 +9,6 @@ import {
     Save,
     RotateCcw,
     Settings2,
-    Cpu,
     Database,
     Layers,
     Server,
@@ -21,6 +23,42 @@ import {
 import { cn } from "@/lib/utils"
 import { LazyMotion, domAnimation, m, AnimatePresence } from "framer-motion"
 
+// Legacy deployments store some runtime settings at either level. Preserve
+// unknown adapter fields while giving the editor types for the fields it uses.
+interface RuntimeSettings {
+    [key: string]: unknown
+    max_model_len?: number
+    gpu_memory_utilization?: number
+    gpu_util?: number
+    mem_fraction_static?: number
+    dtype?: string
+    enforce_eager?: boolean
+    max_num_seqs?: number
+    kv_cache_dtype?: string
+    trust_remote_code?: boolean
+    quantization?: string | null
+}
+
+export interface DeploymentConfiguration extends RuntimeSettings {
+    approved_recipe?: Recipe
+    config?: RuntimeSettings
+    model_id?: string
+    image?: string
+    cmd?: string[]
+    env?: Record<string, string>
+    cuda_module_loading?: string | null
+    nvidia_disable_cuda_compat?: string | null
+    required_cuda?: string[] | null
+    pooling?: string
+    gpu?: boolean
+    git_repo?: string
+    training_script?: string
+    dataset_url?: string
+    hf_token?: string
+    model_offload?: boolean
+    group_offload?: boolean
+}
+
 interface DeploymentData {
     id?: string
     deployment_id?: string
@@ -31,7 +69,7 @@ interface DeploymentData {
     replicas?: number
     inference_model?: string
     endpoint?: string
-    configuration?: any
+    configuration?: DeploymentConfiguration
     auto_replica_enabled?: boolean
     tokens_per_second_threshold?: number | null
     autoscaling?: Record<string, number>
@@ -45,7 +83,7 @@ interface DeploymentConfigProps {
 
 type State = {
     loading: boolean;
-    config: any;
+    config: DeploymentConfiguration;
     replicas: number;
     inferenceModel: string;
     vllmImage: string;
@@ -91,7 +129,7 @@ type State = {
 
 type Action =
     | { type: 'SET_LOADING'; payload: boolean }
-    | { type: 'SET_FIELD'; field: keyof State; value: any }
+    | { [K in keyof State]: { type: 'SET_FIELD'; field: K; value: State[K] } }[keyof State]
     | { type: 'INIT_CONFIG'; payload: Partial<State> };
 
 const initialState = (deployment: DeploymentData): State => ({
@@ -125,7 +163,7 @@ const initialState = (deployment: DeploymentData): State => ({
     requiredRam: "4096",
     gpuEnabled: false,
     // Diffusion defaults
-    diffusionImage: "docker.io/inferiaai/inferiadiffusion:latest",
+    diffusionImage: defaultDiffusionImage,
     diffusionPort: "8080",
     diffusionMinVram: "8",
     diffusionTrustRemoteCode: true,
@@ -153,12 +191,33 @@ function reducer(state: State, action: Action): State {
     }
 }
 
-export default function DeploymentConfig({ deployment, onUpdate }: DeploymentConfigProps) {
+export default function DeploymentConfig(props: DeploymentConfigProps) {
+    const recipe = props.deployment.configuration?.approved_recipe;
+    if (!recipe) return <LegacyDeploymentConfig {...props} />;
+    if (!validRecipe(recipe)) return <p role="alert">Unable to read this deployment’s recipe.</p>;
+    return (
+        <div className="max-w-3xl space-y-4">
+            <header>
+                <h2 className="text-lg font-semibold">{recipe.name}</h2>
+                <p className="text-sm text-muted-foreground">To change these settings, deploy a new recipe.</p>
+            </header>
+            <RecipeDetails recipe={recipe} />
+            <details className="text-sm">
+                <summary className="cursor-pointer">Recipe identifier</summary>
+                <p className="mt-2 font-mono">{recipe.id}</p>
+                <p className="break-all font-mono">SHA-256 {recipe.digest}</p>
+            </details>
+        </div>
+    );
+}
+
+function LegacyDeploymentConfig({ deployment, onUpdate }: DeploymentConfigProps) {
     const [state, dispatch] = useReducer(reducer, deployment, initialState);
     const [isAdvancedOpen, setIsAdvancedOpen] = useState(false);
     const {
         loading, config, replicas, inferenceModel, vllmImage, maxModelLen, gpuUtil,
         gitRepo, trainingScript, datasetUrl, hfToken,
+        port, batchSize, maxBatchTokens, pooling, requiredCpu, requiredRam, gpuEnabled,
         dtype, enforceEager, maxNumSeqs, kvCacheDtype, trustRemoteCode, cudaModuleLoading, nvidiaDisableCudaCompat, quantization, cudaVersions
     } = state;
 
@@ -176,7 +235,7 @@ export default function DeploymentConfig({ deployment, onUpdate }: DeploymentCon
             const c = deployment.configuration
             const updates: Partial<State> = { config: c };
             if (isVllmFamily) {
-                updates.vllmImage = c.image || (isSglang ? "docker.io/sglang/sglang:latest" : "docker.io/vllm/vllm-openai:v0.22.1");
+                updates.vllmImage = c.image || (isSglang ? "" : "docker.io/vllm/vllm-openai:v0.22.1");
                 // The nested block is the older form, and the one the backend prefers.
                 const saved = { ...c, ...(c.config || {}) };
                 const savedGpuUtil = saved.gpu_memory_utilization ?? saved.gpu_util ?? saved.mem_fraction_static;
@@ -213,10 +272,10 @@ export default function DeploymentConfig({ deployment, onUpdate }: DeploymentCon
                 updates.gitRepo = c.git_repo || "";
                 updates.trainingScript = c.training_script || "";
                 updates.datasetUrl = c.dataset_url || "";
-                updates.hf_token = c.hf_token || "";
+                updates.hfToken = c.hf_token || "";
             }
             if (isDiffusion) {
-                updates.diffusionImage = c.image || "docker.io/inferiaai/inferiadiffusion:latest";
+                updates.diffusionImage = c.image || defaultDiffusionImage;
                 updates.diffusionPort = String(c.port || 8080);
                 updates.diffusionMinVram = String(c.min_vram || 8);
                 updates.diffusionTrustRemoteCode = c.trust_remote_code ?? true;
@@ -238,26 +297,28 @@ export default function DeploymentConfig({ deployment, onUpdate }: DeploymentCon
             if (keda.min_samples != null) updates.kedaMinSamples = String(keda.min_samples);
             dispatch({ type: 'INIT_CONFIG', payload: updates });
         }
-    }, [deployment, isVllmFamily, isTraining, isEmbedding, isDiffusion])
+    }, [deployment, isVllmFamily, isSglang, isTraining, isEmbedding, isDiffusion])
 
     const handleSave = async () => {
         dispatch({ type: 'SET_LOADING', payload: true });
         try {
-            let updatedConfig = { ...config }
+            const updatedConfig: DeploymentConfiguration = { ...config }
             if (isVllm) {
                 updatedConfig.image = vllmImage
                 if (updatedConfig.cmd) {
+                    const cmd = [...updatedConfig.cmd]
+                    updatedConfig.cmd = cmd
                     // Helper to update or append flag with value
                     const updateFlag = (flag: string, value: string) => {
-                        const idx = updatedConfig.cmd.indexOf(flag)
-                        if (idx !== -1) updatedConfig.cmd[idx + 1] = value
-                        else updatedConfig.cmd.push(flag, value)
+                        const idx = cmd.indexOf(flag)
+                        if (idx !== -1) cmd[idx + 1] = value
+                        else cmd.push(flag, value)
                     }
                     // Helper to toggle boolean flag
                     const toggleFlag = (flag: string, enabled: boolean) => {
-                        const idx = updatedConfig.cmd.indexOf(flag)
-                        if (enabled && idx === -1) updatedConfig.cmd.push(flag)
-                        else if (!enabled && idx !== -1) updatedConfig.cmd.splice(idx, 1)
+                        const idx = cmd.indexOf(flag)
+                        if (enabled && idx === -1) cmd.push(flag)
+                        else if (!enabled && idx !== -1) cmd.splice(idx, 1)
                     }
 
                     if (maxModelLen) updateFlag("--max-model-len", maxModelLen)
@@ -303,6 +364,8 @@ export default function DeploymentConfig({ deployment, onUpdate }: DeploymentCon
                 updatedConfig.required_cuda = cudaVersions.length > 0 ? cudaVersions : null;
             }
             if (isSglang) {
+                if (vllmImage.trim()) updatedConfig.image = vllmImage.trim();
+                else delete updatedConfig.image;
                 if (hfToken) {
                     updatedConfig.env = { ...updatedConfig.env, HF_TOKEN: hfToken }
                 }
@@ -328,7 +391,8 @@ export default function DeploymentConfig({ deployment, onUpdate }: DeploymentCon
                 updatedConfig.hf_token = hfToken
             }
             if (isDiffusion) {
-                updatedConfig.image = state.diffusionImage;
+                if (state.diffusionImage.trim()) updatedConfig.image = state.diffusionImage.trim();
+                else delete updatedConfig.image;
                 updatedConfig.port = parseInt(state.diffusionPort) || 8080;
                 updatedConfig.min_vram = parseInt(state.diffusionMinVram) || 8;
                 updatedConfig.trust_remote_code = state.diffusionTrustRemoteCode;
@@ -338,7 +402,7 @@ export default function DeploymentConfig({ deployment, onUpdate }: DeploymentCon
                     updatedConfig.env = { ...updatedConfig.env, HF_TOKEN: hfToken }
                 }
             }
-            const payload: any = { configuration: updatedConfig, replicas: replicas, inference_model: inferenceModel || undefined }
+            const payload: DeploymentData = { configuration: updatedConfig, replicas: replicas, inference_model: inferenceModel || undefined }
             if (isEmbedding) {
                 payload.inference_model = updatedConfig.model_id || inferenceModel;
             }
@@ -359,8 +423,8 @@ export default function DeploymentConfig({ deployment, onUpdate }: DeploymentCon
             await computeApi.patch(`/deployment/update/${deployment.id || deployment.deployment_id}`, payload)
             toast.success("Configuration updated successfully")
             if (onUpdate) onUpdate()
-        } catch (error: any) {
-            toast.error(error.response?.data?.detail || "Failed to update configuration")
+        } catch {
+            toast.error("Failed to update configuration")
         } finally {
             dispatch({ type: 'SET_LOADING', payload: false });
         }
@@ -532,22 +596,22 @@ function VllmSettings({
                         >
                             <div className="space-y-2">
                                 <label htmlFor="dtype" className="text-xs font-bold text-muted-foreground uppercase tracking-tighter ml-1">Data Type (dtype)</label>
-                                <select id="dtype" value={dtype} onChange={e => dispatch({ type: 'SET_FIELD', field: 'dtype', value: e.target.value })} className="w-full bg-card border border-border rounded-xl px-4 py-3 text-foreground focus:outline-none focus:ring-2 focus:ring-ember-500/40 font-mono text-sm">
+                                <Select id="dtype" value={dtype} onChange={e => dispatch({ type: 'SET_FIELD', field: 'dtype', value: e.target.value })} className="font-mono">
                                     <option value="auto">auto</option>
                                     <option value="float16">float16</option>
                                     <option value="bfloat16">bfloat16</option>
                                     <option value="float32">float32</option>
-                                </select>
+                                </Select>
                             </div>
 
                             <div className="space-y-2">
                                 <label htmlFor="kv-cache-dtype" className="text-xs font-bold text-muted-foreground uppercase tracking-tighter ml-1">KV Cache dtype</label>
-                                <select id="kv-cache-dtype" value={kvCacheDtype} onChange={e => dispatch({ type: 'SET_FIELD', field: 'kvCacheDtype', value: e.target.value })} className="w-full bg-card border border-border rounded-xl px-4 py-3 text-foreground focus:outline-none focus:ring-2 focus:ring-ember-500/40 font-mono text-sm">
+                                <Select id="kv-cache-dtype" value={kvCacheDtype} onChange={e => dispatch({ type: 'SET_FIELD', field: 'kvCacheDtype', value: e.target.value })} className="font-mono">
                                     <option value="auto">auto</option>
                                     <option value="fp8">fp8</option>
                                     <option value="fp8_e4m3">fp8_e4m3</option>
                                     <option value="fp8_e5m2">fp8_e5m2</option>
-                                </select>
+                                </Select>
                             </div>
 
                             <div className="space-y-2">
@@ -557,7 +621,7 @@ function VllmSettings({
 
                             <div className="space-y-2">
                                 <label htmlFor="quantization" className="text-xs font-bold text-muted-foreground uppercase tracking-tighter ml-1">Quantization</label>
-                                <select id="quantization" value={quantization} onChange={e => dispatch({ type: 'SET_FIELD', field: 'quantization', value: e.target.value })} className="w-full bg-card border border-border rounded-xl px-4 py-3 text-foreground focus:outline-none focus:ring-2 focus:ring-ember-500/40 font-mono text-sm">
+                                <Select id="quantization" value={quantization} onChange={e => dispatch({ type: 'SET_FIELD', field: 'quantization', value: e.target.value })} className="font-mono">
                                     <option value="">None</option>
                                     <option value="awq">AWQ</option>
                                     <option value="awq_marlin">AWQ Marlin</option>
@@ -568,7 +632,7 @@ function VllmSettings({
                                     <option value="gguf">GGUF</option>
                                     <option value="compressed-tensors">Compressed Tensors</option>
                                     <option value="experts_int8">Experts INT8</option>
-                                </select>
+                                </Select>
                             </div>
 
                             <div className="flex items-center gap-3">
@@ -687,11 +751,11 @@ function EmbeddingSettings({
                             {engine === "tei" && (
                                 <div className="space-y-2">
                                     <label htmlFor="pooling-strategy" className="text-xs font-bold text-muted-foreground uppercase tracking-tighter ml-1">Pooling Strategy</label>
-                                    <select id="pooling-strategy" value={pooling} onChange={e => dispatch({ type: 'SET_FIELD', field: 'pooling', value: e.target.value })} className="w-full bg-card border border-border rounded-xl px-4 py-3 text-foreground focus:outline-none focus:ring-2 focus:ring-ember-500/40 font-mono text-sm">
+                                    <Select id="pooling-strategy" value={pooling} onChange={e => dispatch({ type: 'SET_FIELD', field: 'pooling', value: e.target.value })} className="font-mono">
                                         <option value="cls">CLS</option>
                                         <option value="mean">Mean</option>
                                         <option value="last_token">Last Token</option>
-                                    </select>
+                                    </Select>
                                 </div>
                             )}
 
@@ -732,7 +796,7 @@ function DiffusionSettings({
         <m.div initial={{ opacity: 0, x: -20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: 20 }} className="bg-card border border-border rounded-2xl p-6 hover:border-ember-500/30 transition-colors duration-300">
             <div className="flex items-center gap-2 mb-6 text-foreground"><Image className="w-4 h-4 text-ember-500 dark:text-ember-400" /><h3 className="text-sm font-bold uppercase tracking-wider font-mono">{isVideoGen ? "Video Generation" : "Image Generation"} Settings</h3></div>
             <div className="space-y-6">
-                <div className="space-y-2"><label htmlFor="diffusion-image" className="text-xs font-bold text-muted-foreground uppercase tracking-tighter ml-1">Container Image</label><input id="diffusion-image" value={diffusionImage} onChange={e => dispatch({ type: 'SET_FIELD', field: 'diffusionImage', value: e.target.value })} className="w-full bg-card border border-border rounded-xl px-4 py-3 text-foreground focus:outline-none focus:ring-2 focus:ring-ember-500/40 font-mono text-sm" /></div>
+                <div className="space-y-2"><label htmlFor="diffusion-image" className="text-xs font-bold text-muted-foreground uppercase tracking-tighter ml-1">Container Image</label><input id="diffusion-image" placeholder="Use the site image" value={diffusionImage} onChange={e => dispatch({ type: 'SET_FIELD', field: 'diffusionImage', value: e.target.value })} className="w-full bg-card border border-border rounded-xl px-4 py-3 text-foreground focus:outline-none focus:ring-2 focus:ring-ember-500/40 font-mono text-sm" /></div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                     <div className="space-y-2"><label htmlFor="diffusion-port" className="text-xs font-bold text-muted-foreground uppercase tracking-tighter ml-1">Service Port</label><input id="diffusion-port" type="number" value={diffusionPort} onChange={e => dispatch({ type: 'SET_FIELD', field: 'diffusionPort', value: e.target.value })} className="w-full bg-card border border-border rounded-xl px-4 py-3 text-foreground focus:outline-none focus:ring-2 focus:ring-ember-500/40 font-mono" /></div>
                     <div className="space-y-2"><label htmlFor="diffusion-min-vram" className="text-xs font-bold text-muted-foreground uppercase tracking-tighter ml-1">Min VRAM (GB)</label><input id="diffusion-min-vram" type="number" min="1" value={diffusionMinVram} onChange={e => dispatch({ type: 'SET_FIELD', field: 'diffusionMinVram', value: e.target.value })} className="w-full bg-card border border-border rounded-xl px-4 py-3 text-foreground focus:outline-none focus:ring-2 focus:ring-ember-500/40 font-mono" /></div>
@@ -756,7 +820,7 @@ function DiffusionSettings({
     );
 }
 
-const KEDA_TARGETS: { field: keyof State; label: string; unit?: string; min: number; max: number; fallback: number; hint: string }[] = [
+const KEDA_TARGETS: { field: Extract<keyof State, `keda${string}`>; label: string; unit?: string; min: number; max: number; fallback: number; hint: string }[] = [
     { field: 'kedaP95Seconds', label: "P95 latency target", unit: "s", min: 1, max: 300, fallback: 10, hint: "Replicas are only added while P95 is above this." },
     { field: 'kedaMaxReplicas', label: "Max replicas", min: 1, max: 50, fallback: 3, hint: "Ceiling KEDA will not scale past." },
     { field: 'kedaInFlightPerReplica', label: "In-flight per replica", min: 1, max: 100, fallback: 3, hint: "Requests one replica is expected to carry." },

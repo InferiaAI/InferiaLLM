@@ -17,6 +17,8 @@ interface DeploymentData {
     workload_type?: string
     endpoint_url?: string
     gpu_per_replica?: number
+    replicas?: number
+    inference_model?: string
     created_at?: string
     model_name?: string
     provider?: string
@@ -53,17 +55,20 @@ function calculateP95(values: number[]): number | null {
 export default function DeploymentOverview({ deployment }: DeploymentOverviewProps) {
     const [showRawEndpoint, setShowRawEndpoint] = useState(false)
     const inferenceBaseUrl = new URL(INFERENCE_URL, window.location.origin).toString().replace(/\/$/, "")
-    const publicInferenceEndpoint = `${inferenceBaseUrl}/v1/chat/completions`
     const publicEmbeddingEndpoint = `${inferenceBaseUrl}/v1/embeddings`
-    const publicImageGenEndpoint = `${inferenceBaseUrl}/v1/images/generations`
-    const publicImageEditEndpoint = `${inferenceBaseUrl}/v1/images/edits`
 
     const deploymentId = deployment?.id || deployment?.deployment_id
 
+    const isAudio = deployment.model_type === "audio_generation" || deployment.engine === "speaches"
     const isEmbedding = deployment?.model_type === "embedding" || deployment?.engine === "infinity" || deployment?.engine === "tei"
     const isVideoGen = deployment?.model_type === "video_generation" || deployment?.workload_type === "video"
     const isImageGen = deployment?.model_type === "image_generation" || (deployment?.engine === "inferia-diffusion" && !isVideoGen)
-    const state = deployment?.state || deployment?.status || "Unknown"
+    const state = (deployment?.state || deployment?.status || "Unknown").toUpperCase()
+    const ready = state === "READY" || state === "RUNNING"
+    const routes = isAudio ? ["audio/transcriptions", "audio/speech"]
+        : isVideoGen ? ["videos/generations"]
+        : isImageGen ? ["images/generations"]
+        : ["chat/completions"]
 
     // Resolve the pool name for the (clickable) Pool row; pool_id is present for
     // every non-external deployment. Falls back to the id if the fetch fails.
@@ -161,21 +166,21 @@ export default function DeploymentOverview({ deployment }: DeploymentOverviewPro
                         </div>
                     </div>
                     <div>
-                        <div className="text-xs text-muted-foreground font-mono mb-2 uppercase">Ready Replicas</div>
-                        <div className="text-lg font-medium">
-                            {(state === "READY" || state === "RUNNING") ? "1 / 1" : "0 / 1"}
-                        </div>
+                        <div className="text-xs text-muted-foreground font-mono mb-2 uppercase">Replicas</div>
+                        <div className="text-lg font-medium">{deployment.replicas ?? "—"}</div>
                     </div>
                     <div>
-                        <div className="text-xs text-muted-foreground font-mono mb-2 uppercase">Updated Replicas</div>
-                        <div className="text-lg font-medium">1</div>
+                        <div className="text-xs text-muted-foreground font-mono mb-2 uppercase">Engine</div>
+                        <div className="text-lg font-medium">{deployment.engine || "—"}</div>
                     </div>
-                    <div>
-                        <div className="text-xs text-muted-foreground font-mono mb-2 uppercase">Available Replicas</div>
-                        <div className="text-lg font-medium">
-                            {(state === "READY" || state === "RUNNING") ? "1" : "0"}
-                        </div>
-                    </div>
+                    {ready && deploymentId && deployment.workload_type !== "training" && (
+                        <Link
+                            className="self-center text-sm font-medium text-primary hover:underline"
+                            to={isAudio ? "/dashboard/multi-model" : `/dashboard/sandbox?deployment=${encodeURIComponent(deploymentId)}`}
+                        >
+                            {isAudio ? "Open Multi-model" : "Open in Sandbox"}
+                        </Link>
+                    )}
                 </div>
             </div>
 
@@ -225,13 +230,15 @@ export default function DeploymentOverview({ deployment }: DeploymentOverviewPro
                 <h3 className="font-mono text-sm font-bold uppercase tracking-wider mb-6">Deployment Information</h3>
                 <div className="grid md:grid-cols-2 gap-8">
                     <div className="space-y-6">
+                        {deployment.created_at && (
+                            <div>
+                                <div className="text-xs text-muted-foreground font-mono mb-1">Created</div>
+                                <div className="font-mono text-sm">{new Date(deployment.created_at).toLocaleString()}</div>
+                            </div>
+                        )}
                         <div>
-                            <div className="text-xs text-muted-foreground font-mono mb-1">Created</div>
-                            <div className="font-mono text-sm">{new Date(deployment.created_at).toLocaleString()}</div>
-                        </div>
-                        <div>
-                            <div className="text-xs text-muted-foreground font-mono mb-1">Replicas</div>
-                            <div className="font-mono text-sm">1</div>
+                            <div className="text-xs text-muted-foreground font-mono mb-1">Model</div>
+                            <div className="font-mono text-sm break-all">{deployment.inference_model || deployment.model_name || "—"}</div>
                         </div>
                         {deployment?.pool_id && (
                             <div>
@@ -247,15 +254,8 @@ export default function DeploymentOverview({ deployment }: DeploymentOverviewPro
                     </div>
                     <div className="space-y-6">
                         <div>
-                            <div className="text-xs text-muted-foreground font-mono mb-1">Strategy</div>
-                            <div className="font-mono text-sm">RollingUpdate</div>
-                        </div>
-                        <div>
-                            <div className="text-xs text-muted-foreground font-mono mb-1">Selector</div>
-                            <div className="flex gap-2">
-                                <span className="bg-muted px-2 py-0.5 rounded text-xs font-mono border">app: {deployment.model_name}</span>
-                                <span className="bg-muted px-2 py-0.5 rounded text-xs font-mono border">provider: {deployment.provider}</span>
-                            </div>
+                            <div className="text-xs text-muted-foreground font-mono mb-1">Deployment ID</div>
+                            <div className="font-mono text-sm break-all">{deploymentId || "—"}</div>
                         </div>
                         {deployment?.pool_id && nodeIds.length > 0 && (
                             <div>
@@ -286,7 +286,7 @@ export default function DeploymentOverview({ deployment }: DeploymentOverviewPro
                                     <div className="text-xs text-muted-foreground font-mono mb-1 uppercase tracking-wider">Training Monitor</div>
                                     <p className="text-sm text-muted-foreground">Access TensorBoard or training logs directly.</p>
                                 </div>
-                                {deployment.endpoint_url && (
+                                {ready && deployment.endpoint_url && (
                                     <span className="px-2 py-1 rounded bg-green-100 text-green-700 text-xs font-mono border border-green-200">Active</span>
                                 )}
                             </div>
@@ -344,7 +344,7 @@ export default function DeploymentOverview({ deployment }: DeploymentOverviewPro
                                     ) : (
                                         <div className="flex items-center gap-2 text-muted-foreground">
                                             <Loader2 className="w-3 h-3 animate-spin" />
-                                            <span className="text-xs italic">Fetching endpoint...</span>
+                                            <span className="text-xs italic">No direct endpoint available</span>
                                         </div>
                                     )}
                                 </div>
@@ -376,9 +376,9 @@ export default function DeploymentOverview({ deployment }: DeploymentOverviewPro
                             <div className="flex items-center justify-between mb-4">
                                 <div>
                                     <div className="text-xs text-muted-foreground font-mono mb-1 uppercase tracking-wider">Public Embedding API</div>
-                                    <p className="text-sm text-muted-foreground">OpenAI-compatible embeddings endpoint.</p>
+                                    <p className="text-sm text-muted-foreground">Use an API key to request embeddings through the inference gateway.</p>
                                 </div>
-                                {deployment.endpoint_url && (
+                                {ready && deployment.endpoint_url && (
                                     <span className="px-2 py-1 rounded bg-green-100 text-green-700 text-xs font-mono border border-green-200">Active</span>
                                 )}
                             </div>
@@ -403,14 +403,14 @@ export default function DeploymentOverview({ deployment }: DeploymentOverviewPro
                                     <div className="text-xs text-muted-foreground font-mono mb-1 uppercase">Embedding Engine</div>
                                     <div className="flex items-center gap-2 p-3 bg-muted rounded border">
                                         <Cpu className="w-4 h-4 text-purple-500" />
-                                        <span className="font-mono text-sm">{deployment.engine || "infinity"}</span>
+                                        <span className="font-mono text-sm">{deployment.engine || "—"}</span>
                                     </div>
                                 </div>
                                 <div>
                                     <div className="text-xs text-muted-foreground font-mono mb-1 uppercase">Model Type</div>
                                     <div className="flex items-center gap-2 p-3 bg-muted rounded border">
                                         <Database className="w-4 h-4 text-purple-500" />
-                                        <span className="font-mono text-sm">Embedding ({deployment.gpu_per_replica && deployment.gpu_per_replica > 0 ? "GPU" : "CPU"})</span>
+                                        <span className="font-mono text-sm">Embedding{deployment.gpu_per_replica == null ? "" : deployment.gpu_per_replica > 0 ? " (GPU)" : " (CPU)"}</span>
                                     </div>
                                 </div>
                             </div>
@@ -432,7 +432,7 @@ export default function DeploymentOverview({ deployment }: DeploymentOverviewPro
                                     ) : (
                                         <div className="flex items-center gap-2 text-muted-foreground">
                                             <Loader2 className="w-3 h-3 animate-spin" />
-                                            <span className="text-xs italic">Fetching endpoint...</span>
+                                            <span className="text-xs italic">No direct endpoint available</span>
                                         </div>
                                     )}
                                 </div>
@@ -463,28 +463,38 @@ export default function DeploymentOverview({ deployment }: DeploymentOverviewPro
 
                             <div className="flex items-center justify-between mb-4">
                                 <div>
-                                    <div className="text-xs text-muted-foreground font-mono mb-1 uppercase tracking-wider">Inference Endpoint</div>
-                                    <p className="text-sm text-muted-foreground">The public endpoint for chat completions.</p>
+                                    <div className="text-xs text-muted-foreground font-mono mb-1 uppercase tracking-wider">{isAudio ? "Audio endpoints" : "Inference endpoint"}</div>
+                                    <p className="text-sm text-muted-foreground">
+                                        {isAudio ? "Choose the route supported by this model. Use an API key for either route."
+                                            : "Use an API key to call this deployment through the inference gateway."}
+                                    </p>
                                 </div>
-                                {deployment.endpoint_url && (
+                                {ready && deployment.endpoint_url && (
                                     <span className="px-2 py-1 rounded bg-green-100 text-green-700 text-xs font-mono border border-green-200">Active</span>
                                 )}
                             </div>
-                            <div className="bg-muted p-4 rounded-lg border font-mono text-sm flex justify-between items-center group relative overflow-hidden">
-                                <div className="flex flex-col gap-1 w-full">
-                                    <span className="text-primary break-all">{publicInferenceEndpoint}</span>
-                                </div>
-                                <button
-                                    onClick={() => {
-                                        navigator.clipboard.writeText(publicInferenceEndpoint)
-                                        toast.success("Endpoint copied to clipboard")
-                                    }}
-                                    className="ml-4 p-2 hover:bg-accent rounded-md transition-colors text-muted-foreground hover:text-foreground dark:hover:text-cream shrink-0"
-                                    title="Copy Endpoint"
-                                >
-                                    <Copy className="w-4 h-4" />
-                                </button>
-                            </div>
+                            {routes.map(route => {
+                                const endpoint = `${inferenceBaseUrl}/v1/${route}`
+                                return (
+                                    <div key={route} className="mt-2 flex items-center justify-between gap-4 border bg-muted p-4 font-mono text-sm">
+                                        <span className="break-all">{endpoint}</span>
+                                        <button
+                                            aria-label={`Copy ${route} endpoint`}
+                                            onClick={async () => {
+                                                try {
+                                                    await navigator.clipboard.writeText(endpoint)
+                                                    toast.success("Endpoint copied to clipboard")
+                                                } catch {
+                                                    toast.error("Could not copy the endpoint")
+                                                }
+                                            }}
+                                            className="shrink-0 p-2 text-muted-foreground hover:bg-accent"
+                                        >
+                                            <Copy className="w-4 h-4" />
+                                        </button>
+                                    </div>
+                                )
+                            })}
                         </>
                     )}
                 </div>

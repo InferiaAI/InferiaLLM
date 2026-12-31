@@ -1,5 +1,6 @@
 
-import { useEffect, useState } from "react"
+import { useState } from "react"
+import { useQuery } from "@tanstack/react-query"
 import api from "@/lib/api"
 import { toast } from "sonner"
 import { Key, Plus, Copy } from "lucide-react"
@@ -20,19 +21,21 @@ interface ApiKeyCreated extends ApiKey {
 }
 
 export default function ApiKeys() {
-    const { hasPermission } = useAuth()
+    const { user } = useAuth()
+    return <KeyList key={JSON.stringify([user?.org_id, user?.user_id])} />
+}
+
+function KeyList() {
+    const { user, hasPermission } = useAuth()
     const canCreateKey = hasPermission("api_key:create")
     const canRevokeKey = hasPermission("api_key:revoke")
 
-    const [keys, setKeys] = useState<ApiKey[]>([])
-    const [loading, setLoading] = useState(true)
     const [showAdd, setShowAdd] = useState(false)
     const [newKeyData, setNewKeyData] = useState<ApiKeyCreated | null>(null)
 
     // Pagination
     const [currentPage, setCurrentPage] = useState(1)
     const [pageSize, setPageSize] = useState(20)
-    const [totalItems, setTotalItems] = useState(0)
 
     // Form
     const [name, setName] = useState("")
@@ -43,27 +46,28 @@ export default function ApiKeys() {
         return apiError.response?.data?.detail || fallback
     }
 
-    const fetchKeys = async (page: number = 1, limit: number = 20) => {
-        try {
-            setLoading(true)
-            const skip = (page - 1) * limit
-            const { data, headers } = await api.get("/management/api-keys", {
-                params: { skip, limit }
+    const list = useQuery({
+        queryKey: ["api-keys", user?.org_id, user?.user_id, currentPage, pageSize],
+        queryFn: async ({ signal }) => {
+            const skip = (currentPage - 1) * pageSize
+            const { data, headers } = await api.get<ApiKey[]>("/management/api-keys", {
+                params: { skip, limit: pageSize }, signal,
             })
-            setKeys(data)
-            // Try to get total from X-Total-Count header or use data length
-            const total = headers['x-total-count'] ? parseInt(headers['x-total-count']) : data.length
-            setTotalItems(total)
-        } catch (error) {
-            toast.error("Failed to fetch API keys")
-        } finally {
-            setLoading(false)
-        }
-    }
-
-    useEffect(() => {
-        fetchKeys(currentPage, pageSize)
-    }, [currentPage, pageSize])
+            if (!Array.isArray(data)) throw new Error("Invalid key list")
+            const count = headers["x-total-count"]
+            // A short first page is the only complete list we can infer on older gateways.
+            const total = count == null && !skip && data.length < pageSize ? data.length : Number(count)
+            if (!Number.isSafeInteger(total) || total < 0 || data.length !== Math.max(0, Math.min(pageSize, total - skip))) {
+                throw new Error("Missing or inconsistent key count")
+            }
+            return { keys: data, total }
+        },
+        gcTime: 0,
+        retry: false,
+    })
+    const loading = list.isFetching
+    const keys = list.data?.keys ?? []
+    const totalItems = list.data?.total ?? 0
 
     const handleCreate = async (e: React.FormEvent) => {
         e.preventDefault()
@@ -77,7 +81,7 @@ export default function ApiKeys() {
             toast.success("API Key created")
             setShowAdd(false)
             setName("")
-            fetchKeys(currentPage, pageSize)
+            void list.refetch()
         } catch (error) {
             const message = getErrorDetail(error, "Failed to create key")
             if (message) toast.error(message)
@@ -141,7 +145,9 @@ export default function ApiKeys() {
                 </div>
             )}
 
-            {loading ? (
+            {list.isError && !loading ? (
+                <p role="alert">Could not load API keys. <button className="underline" onClick={() => void list.refetch()}>Retry</button></p>
+            ) : loading ? (
                 <div className="space-y-3">
                     {[...Array(3)].map((_, i) => <div key={i} className="h-14 bg-muted animate-pulse rounded-lg" />)}
                 </div>
@@ -176,7 +182,7 @@ export default function ApiKeys() {
                                                         try {
                                                             await api.delete(`/management/api-keys/${key.id}`)
                                                             toast.success("API Key revoked")
-                                                            fetchKeys(currentPage, pageSize)
+                                                            void list.refetch()
                                                         } catch (e) {
                                                             const message = getErrorDetail(e, "Failed to revoke key")
                                                             if (message) toast.error(message)
@@ -196,8 +202,14 @@ export default function ApiKeys() {
                                     <td colSpan={4} className="p-12 text-center text-muted-foreground">
                                         <div className="flex flex-col items-center gap-2">
                                             <Key className="w-10 h-10 opacity-30" />
-                                            <p className="font-medium">No API keys yet</p>
-                                            <p className="text-xs">Create an API key to start making inference requests.</p>
+                                            {currentPage > 1 ? (
+                                                <button className="underline" onClick={() => setCurrentPage(1)}>Back to the first page</button>
+                                            ) : (
+                                                <>
+                                                    <p className="font-medium">No API keys yet</p>
+                                                    <p className="text-xs">Create an API key to start making inference requests.</p>
+                                                </>
+                                            )}
                                         </div>
                                     </td>
                                 </tr>
@@ -208,7 +220,7 @@ export default function ApiKeys() {
             )}
 
             {/* Pagination */}
-            {!loading && keys.length > 0 && (
+            {!loading && !list.isError && keys.length > 0 && (
                 <Pagination
                     currentPage={currentPage}
                     totalPages={Math.ceil(totalItems / pageSize)}

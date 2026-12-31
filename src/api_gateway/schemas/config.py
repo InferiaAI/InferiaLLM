@@ -12,7 +12,8 @@ class ConfigResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     policy_type: str
     config_json: Dict[str, Any]
-    updated_at: UTCDateTime
+    # Imports and pre-existing policies may have no recorded modification date.
+    updated_at: Optional[UTCDateTime] = None
 
 class UsageStatsResponse(BaseModel):
     key_name: str

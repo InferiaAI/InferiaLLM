@@ -15,13 +15,15 @@ if DATABASE_URL.startswith("postgresql://"):
 
 engine = create_async_engine(
     DATABASE_URL,
-    echo=False,  # Set to True for SQL logging
+    echo=False,
+    hide_parameters=True,
     future=True,
     pool_pre_ping=True,
     pool_recycle=1800,
-    # Production Tuning: Increase pool size to handle higher concurrency
-    pool_size=20,
-    max_overflow=40,
+    # Bound connections per process. Sudden stream completions should queue
+    # briefly here instead of exhausting the server's remaining slots.
+    pool_size=settings.database_pool_size,
+    max_overflow=settings.database_max_overflow,
     # Columns are timestamp without time zone holding UTC; func.now() defaults
     # follow the session timezone, so pin it rather than trust the server's.
     connect_args={"server_settings": {"timezone": "UTC"}},

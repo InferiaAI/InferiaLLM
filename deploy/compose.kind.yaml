@@ -1,0 +1,19 @@
+# Only selected by local kind setup. The network belongs to kind.
+services:
+  app:
+    networks:
+      - kind
+    environment:
+      KUBECONFIG: /home/inferia/.kube/config
+      K8S_CONFIG_PATH: /home/inferia/.kube/config
+      K8S_CONTEXT: kind-${INFERIA_KIND_CLUSTER:?Select a cluster using setup.sh --k8s}
+    volumes:
+      - kind-config:/home/inferia/.kube:ro
+
+networks:
+  kind:
+    external: true
+    name: kind
+
+volumes:
+  kind-config:

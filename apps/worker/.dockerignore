@@ -1,0 +1,6 @@
+# Send only Go sources and dependency manifests to the builder.
+*
+!go.mod
+!go.sum
+!cmd/
+!internal/

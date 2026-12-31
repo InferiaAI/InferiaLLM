@@ -1,312 +1,214 @@
-import { useCallback, useEffect, useMemo, useReducer } from "react";
-import api from "@/lib/api";
+import { useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { RefreshCw } from "lucide-react";
 import { toast } from "sonner";
-import { Scale, Save, Activity, Shield, RefreshCw } from "lucide-react";
-import { LoadingScreen } from "@/components/ui/LoadingScreen";
-import type { AxiosError } from "axios";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { useAuth } from "@/context/AuthContext";
+import api from "@/lib/api";
 
-interface ConfigResponse {
-  policy_type: string;
-  config_json: {
-    request_limit?: number;
-    token_limit?: number;
+const pageSize = 25;
+const organizationPath = "/management/organizations/me";
+const quotaPath = "/management/config/quota";
+
+type OrganizationData = { id: string; name: string; log_payloads: boolean };
+type Limits = { request_limit?: number; token_limit?: number };
+type Settings = { name: string; logPayloads: boolean; limits: Limits };
+type Usage = { key_name: string; key_prefix: string; requests: number; tokens: number };
+
+function validLimit(value: number) {
+  return Number.isSafeInteger(value) && value > 0;
+}
+
+async function loadSettings(org: string): Promise<Settings> {
+  const [{ data: organization }, { data: policy }] = await Promise.all([
+    api.get<OrganizationData>(organizationPath),
+    api.get<{ policy_type: string; config_json: Limits }>(quotaPath),
+  ]);
+  const limits = policy?.config_json;
+  if (organization?.id !== org || typeof organization.log_payloads !== "boolean" ||
+      policy?.policy_type !== "quota" || !limits || typeof limits !== "object" || Array.isArray(limits) ||
+      (limits.request_limit !== undefined && !validLimit(limits.request_limit)) ||
+      (limits.token_limit !== undefined && !validLimit(limits.token_limit))) {
+    throw new Error("Invalid organization settings");
+  }
+  // Cache only the fields this page uses. The organization response may include a key.
+  return {
+    name: organization.name, logPayloads: organization.log_payloads,
+    limits: { request_limit: limits.request_limit, token_limit: limits.token_limit },
   };
 }
-
-interface OrganizationData {
-  id: string;
-  name: string;
-  log_payloads: boolean;
-}
-
-interface UsageStat {
-  key_name: string;
-  key_prefix: string;
-  requests: number;
-  tokens: number;
-}
-
-type ApiErrorResponse = {
-  detail?: string;
-};
-
-const DEFAULT_REQUEST_LIMIT = 1000;
-const DEFAULT_TOKEN_LIMIT = 100000;
-
-type State = {
-  isLoading: boolean;
-  isSaving: boolean;
-  requestLimit: number;
-  tokenLimit: number;
-  usageStats: UsageStat[];
-  orgData: OrganizationData | null;
-};
-
-type Action =
-  | { type: 'SET_FIELD'; field: keyof State; value: any };
-
-function reducer(state: State, action: Action): State {
-  switch (action.type) {
-    case 'SET_FIELD':
-      return { ...state, [action.field]: action.value };
-    default:
-      return state;
-  }
-}
-
-const initialState: State = {
-  isLoading: true,
-  isSaving: false,
-  requestLimit: DEFAULT_REQUEST_LIMIT,
-  tokenLimit: DEFAULT_TOKEN_LIMIT,
-  usageStats: [],
-  orgData: null,
-};
 
 export default function Organization() {
-  const { hasPermission } = useAuth();
-  const canUpdateOrganization = hasPermission("organization:update");
+  const { user, hasPermission } = useAuth();
+  if (!user?.org_id) return <p className="text-sm text-muted-foreground">Select an organization to view its settings.</p>;
+  return <OrganizationPanel key={user.org_id} org={user.org_id} canEdit={hasPermission("organization:update")} />;
+}
 
-  const [state, dispatch] = useReducer(reducer, initialState);
-  const {
-    isLoading,
-    isSaving,
-    requestLimit,
-    tokenLimit,
-    usageStats,
-    orgData,
-  } = state;
+function OrganizationPanel({ org, canEdit }: { org: string; canEdit: boolean }) {
+  const client = useQueryClient();
+  const [offset, setOffset] = useState(0);
+  const [draft, setDraft] = useState<{ requests: string; tokens: string } | null>(null);
+  const [saving, setSaving] = useState<"limits" | "logging" | null>(null);
+  const writing = useRef(false);
+  const settingsKey = ["organization-settings", org];
+  const settings = useQuery({
+    queryKey: settingsKey,
+    queryFn: () => loadSettings(org),
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
+  const usage = useQuery({
+    queryKey: ["organization-usage", org, offset],
+    queryFn: async () => {
+      const { data } = await api.get<Usage[]>(quotaPath + "/usage", { params: { limit: pageSize + 1, offset } });
+      if (!Array.isArray(data) || data.some(row => !row ||
+          typeof row.key_name !== "string" || typeof row.key_prefix !== "string" ||
+          !Number.isSafeInteger(row.requests) || !Number.isSafeInteger(row.tokens))) {
+        throw new Error("Invalid API key usage");
+      }
+      return data;
+    },
+    retry: false,
+  });
 
-  const isQuotaInvalid = useMemo(() => requestLimit < 1 || tokenLimit < 1, [requestLimit, tokenLimit]);
+  const current = settings.data;
+  const requests = draft?.requests ?? String(current?.limits.request_limit ?? "");
+  const tokens = draft?.tokens ?? String(current?.limits.token_limit ?? "");
+  const valid = validLimit(Number(requests)) && validLimit(Number(tokens));
+  const changed = Number(requests) !== current?.limits.request_limit || Number(tokens) !== current?.limits.token_limit;
+  const refreshing = settings.isFetching || usage.isFetching;
+  const disabled = !canEdit || !current || !!saving || refreshing || settings.isError || usage.isError;
+  const canSave = valid && changed && !disabled;
 
-  const fetchOrgData = useCallback(async () => {
+  async function save(section: "limits" | "logging") {
+    if (disabled || !current || writing.current || (section === "limits" && !canSave)) return;
+    writing.current = true;
+    setSaving(section);
     try {
-      const { data } = await api.get<OrganizationData>("/management/organizations/me");
-      dispatch({ type: 'SET_FIELD', field: 'orgData', value: data });
-    } catch (error) {
-      console.error("Failed to fetch organization data:", error);
-    }
-  }, []);
-
-  const fetchUsageStats = useCallback(async () => {
-    try {
-      const { data } = await api.get<UsageStat[]>("/management/config/quota/usage");
-      dispatch({ type: 'SET_FIELD', field: 'usageStats', value: data });
-    } catch (error) {
-      console.error("Failed to fetch usage stats:", error);
-    }
-  }, []);
-
-  const fetchConfig = useCallback(async () => {
-    try {
-      const { data } = await api.get<ConfigResponse>("/management/config/quota");
-      dispatch({ type: 'SET_FIELD', field: 'requestLimit', value: data.config_json?.request_limit ?? DEFAULT_REQUEST_LIMIT });
-      dispatch({ type: 'SET_FIELD', field: 'tokenLimit', value: data.config_json?.token_limit ?? DEFAULT_TOKEN_LIMIT });
-    } catch (error) {
-      console.error("Failed to fetch quota config:", error);
-      dispatch({ type: 'SET_FIELD', field: 'requestLimit', value: DEFAULT_REQUEST_LIMIT });
-      dispatch({ type: 'SET_FIELD', field: 'tokenLimit', value: DEFAULT_TOKEN_LIMIT });
-    }
-  }, []);
-
-  const fetchAll = useCallback(async () => {
-    dispatch({ type: 'SET_FIELD', field: 'isLoading', value: true });
-    await Promise.all([fetchConfig(), fetchUsageStats(), fetchOrgData()]);
-    dispatch({ type: 'SET_FIELD', field: 'isLoading', value: false });
-  }, [fetchConfig, fetchUsageStats, fetchOrgData]);
-
-  const handleUpdateLogPayloads = async (enabled: boolean) => {
-    if (!canUpdateOrganization) {
-      toast.error("You don't have permission to update organization settings");
-      return;
-    }
-    if (!orgData) return;
-    try {
-      dispatch({ type: 'SET_FIELD', field: 'orgData', value: { ...orgData, log_payloads: enabled } });
-      await api.patch("/management/organizations/me", { log_payloads: enabled });
-      toast.success(`Inference payload logging ${enabled ? "enabled" : "disabled"}`);
-    } catch (error) {
-      console.error(error);
-      toast.error("Failed to update logging preference");
-      await fetchOrgData();
-    }
-  };
-
-  const handleSave = async () => {
-    if (!canUpdateOrganization) {
-      toast.error("You don't have permission to update organization settings");
-      return;
-    }
-    if (isQuotaInvalid) {
-      toast.error("Quota values must be positive numbers");
-      return;
-    }
-
-    dispatch({ type: 'SET_FIELD', field: 'isSaving', value: true });
-    try {
-      await api.post("/management/config", {
-        policy_type: "quota",
-        config_json: {
-          request_limit: requestLimit,
-          token_limit: tokenLimit,
-        },
-      });
-      toast.success("Organization quota updated successfully");
-    } catch (error) {
-      const apiError = error as AxiosError<ApiErrorResponse>;
-      toast.error(apiError.response?.data?.detail || "Failed to update quota");
+      if (section === "limits") {
+        const limits = { request_limit: Number(requests), token_limit: Number(tokens) };
+        await api.post("/management/config", { policy_type: "quota", config_json: limits });
+        client.setQueryData<Settings>(settingsKey, { ...current, limits });
+        setDraft(null);
+        toast.success("Daily limits saved");
+      } else {
+        const logPayloads = !current.logPayloads;
+        const { data } = await api.patch<OrganizationData>(organizationPath, { log_payloads: logPayloads });
+        if (data.id !== org || data.log_payloads !== logPayloads) throw new Error("Preference not confirmed");
+        client.setQueryData<Settings>(settingsKey, { ...current, logPayloads });
+        toast.success("Logging preference saved");
+      }
+    } catch {
+      toast.error(section === "limits" ? "Could not save daily limits." : "Could not save the logging preference.");
     } finally {
-      dispatch({ type: 'SET_FIELD', field: 'isSaving', value: false });
+      writing.current = false;
+      setSaving(null);
     }
-  };
-
-  useEffect(() => {
-    void fetchAll();
-  }, [fetchAll]);
-
-  if (isLoading) return <LoadingScreen message="Loading organization settings..." />;
+  }
 
   return (
-    <div className="space-y-6">
-      <div className="rounded-xl border bg-card p-5 shadow-sm">
-        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-          <div>
-            <h1 className="text-2xl font-semibold tracking-tight">Organization Settings</h1>
-            <p className="mt-1 text-sm text-muted-foreground">
-              Manage quotas, privacy defaults, and usage visibility for your organization.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => void fetchAll()}
-            className="inline-flex items-center gap-2 rounded-md border px-3 py-2 text-sm hover:bg-muted"
-          >
-            <RefreshCw className="w-4 h-4" /> Refresh
-          </button>
+    <div className="space-y-7">
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-[27px] font-semibold tracking-[-.04em]">Organization</h1>
+          {current && !settings.isError && <p className="mt-1 text-sm text-muted-foreground">{current.name}</p>}
         </div>
-      </div>
+        <Button variant="outline" size="icon" aria-label="Refresh organization" title="Refresh organization"
+          disabled={refreshing || !!saving} onClick={() => { void settings.refetch(); void usage.refetch(); }}>
+          <RefreshCw size={15} className={refreshing ? "animate-spin" : ""} />
+        </Button>
+      </header>
 
-      <div className="bg-card rounded-lg border shadow-sm p-6">
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between mb-6">
-          <h2 className="text-sm font-semibold uppercase tracking-wider flex items-center gap-2 text-muted-foreground">
-            <Scale className="w-4 h-4" /> Quota Management
-          </h2>
-          <button
-            type="button"
-            onClick={handleSave}
-            disabled={isSaving || isQuotaInvalid || !canUpdateOrganization}
-            className="inline-flex items-center gap-2 bg-primary text-primary-foreground px-4 py-2 rounded-md text-sm font-medium hover:bg-primary/90 transition-colors disabled:opacity-50"
-          >
-            <Save className="w-4 h-4" />
-            {isSaving ? "Saving..." : "Save Changes"}
-          </button>
+      {settings.isError ? (
+        <div role="alert" className="flex flex-wrap items-center gap-3 border p-5 text-sm">
+          Could not load organization settings.
+          <Button variant="outline" size="sm" disabled={settings.isFetching} onClick={() => void settings.refetch()}>Try again</Button>
         </div>
-
-        <div className="space-y-6">
-          <div className="p-4 bg-muted/30 border rounded-lg text-sm text-foreground">
-            Define usage limits for all users and deployments within this organization.
-          </div>
-
-          <div className="grid gap-6 md:grid-cols-2">
-            <div className="space-y-3">
-              <label htmlFor="request-limit" className="text-sm font-medium">Daily Request Limit</label>
-              <input
-                id="request-limit"
-                type="number"
-                className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                min={1}
-                value={requestLimit}
-                onChange={(event) => dispatch({ type: 'SET_FIELD', field: 'requestLimit', value: Number(event.target.value) })}
-              />
-              <p className="text-xs text-muted-foreground">Maximum number of inference requests per day across the organization.</p>
+      ) : !current ? (
+        <p role="status" className="border p-5 text-sm text-muted-foreground">Loading organization settings…</p>
+      ) : (
+        <section className="divide-y border bg-card">
+          <form className="space-y-5 p-5 sm:p-6" onSubmit={event => { event.preventDefault(); void save("limits"); }}>
+            <div>
+              <h2 className="text-lg font-semibold">Daily limits per model</h2>
+              <p className="mt-1 text-sm text-muted-foreground">
+                Each model has its own daily allowance, shared across this organization’s API keys. Tokens include input and output.
+              </p>
             </div>
-
-            <div className="space-y-3">
-              <label htmlFor="token-limit" className="text-sm font-medium">Daily Token Limit</label>
-              <input
-                id="token-limit"
-                type="number"
-                className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                min={1}
-                value={tokenLimit}
-                onChange={(event) => dispatch({ type: 'SET_FIELD', field: 'tokenLimit', value: Number(event.target.value) })}
-              />
-              <p className="text-xs text-muted-foreground">Maximum total tokens (prompt + completion) per day.</p>
+            <div className="grid items-end gap-4 sm:grid-cols-[1fr_1fr_auto]">
+              <label className="space-y-2 text-sm font-medium">
+                <span>Requests</span>
+                <Input type="number" min={1} step={1} required disabled={disabled} value={requests}
+                  placeholder="Server default" onChange={event => setDraft({ requests: event.target.value, tokens })} />
+              </label>
+              <label className="space-y-2 text-sm font-medium">
+                <span>Tokens</span>
+                <Input type="number" min={1} step={1} required disabled={disabled} value={tokens}
+                  placeholder="Server default" onChange={event => setDraft({ requests, tokens: event.target.value })} />
+              </label>
+              <Button type="submit" disabled={!canSave}>{saving === "limits" ? "Saving…" : "Save limits"}</Button>
+            </div>
+            {!canEdit ? <p className="text-sm text-muted-foreground">You have read-only access to these settings.</p> :
+              draft && !valid && <p role="alert" className="text-sm text-destructive">Enter a positive whole number for each limit.</p>}
+          </form>
+          <div className="flex items-start gap-3 p-5 sm:p-6">
+            <input type="checkbox" id="save-content" checked={current.logPayloads} disabled={disabled}
+              onChange={() => void save("logging")} aria-describedby="content-help" className="mt-0.5 size-4 shrink-0 accent-foreground" />
+            <div className="text-sm">
+              <label htmlFor="save-content" className="font-medium">Save request content</label>
+              <p id="content-help" className="mt-1 text-muted-foreground">
+                Include prompts and responses in inference logs. They may contain sensitive data.
+              </p>
+              {saving === "logging" && <p role="status" className="mt-1 text-muted-foreground">Saving…</p>}
             </div>
           </div>
+        </section>
+      )}
 
-          {isQuotaInvalid && (
-            <p className="text-xs text-destructive">Both quota fields must be greater than 0.</p>
-          )}
-        </div>
-      </div>
-
-      <div className="bg-card rounded-lg border shadow-sm p-6">
-        <h2 className="text-sm font-semibold uppercase tracking-wider flex items-center gap-2 text-muted-foreground mb-6">
-          <Shield className="w-4 h-4" /> Privacy & Data
-        </h2>
-
-        <div className="space-y-6">
-          <div className="flex items-center justify-between p-4 bg-muted/30 border rounded-lg gap-4">
-            <div className="space-y-1">
-              <div className="text-sm font-medium">Log Inference Payloads</div>
-              <div className="text-xs text-muted-foreground max-w-2xl">
-                If enabled, full prompt and response content will be stored in inference logs. Disable this to keep only metadata and performance metrics.
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => void handleUpdateLogPayloads(!orgData?.log_payloads)}
-              disabled={!canUpdateOrganization}
-              className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2 ${orgData?.log_payloads ? "bg-primary" : "bg-muted"
-                }`}
-              aria-label="Toggle inference payload logging"
-            >
-              <span
-                className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${orgData?.log_payloads ? "translate-x-6" : "translate-x-1"
-                  }`}
-              />
-            </button>
+      <section className="space-y-3">
+        <h2 className="text-lg font-semibold">Today’s usage by API key</h2>
+        {usage.isError ? (
+          <div role="alert" className="flex flex-wrap items-center gap-3 border p-5 text-sm">
+            Could not load API key usage.
+            <Button size="sm" variant="outline" disabled={usage.isFetching} onClick={() => void usage.refetch()}>Retry usage</Button>
           </div>
-        </div>
-      </div>
-
-      <div className="bg-card rounded-lg border shadow-sm p-6">
-        <h2 className="text-sm font-semibold uppercase tracking-wider flex items-center gap-2 text-muted-foreground mb-6">
-          <Activity className="w-4 h-4" /> Usage Statistics (Today)
-        </h2>
-
-        <div className="rounded-md border overflow-hidden">
-          <table className="w-full text-sm text-left">
-            <thead className="bg-muted/50 text-muted-foreground font-medium">
-              <tr className="border-b">
-                <th className="px-4 py-3 font-medium">Key Name</th>
-                <th className="px-4 py-3 font-medium">Prefix</th>
-                <th className="px-4 py-3 font-medium">Requests</th>
-                <th className="px-4 py-3 font-medium">Tokens</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-border">
-              {usageStats.map((stat) => (
-                <tr key={stat.key_prefix} className="hover:bg-muted/50 transition-colors">
-                  <td className="px-4 py-3 font-medium">{stat.key_name}</td>
-                  <td className="px-4 py-3 font-mono text-xs">{stat.key_prefix}</td>
-                  <td className="px-4 py-3">{stat.requests.toLocaleString()}</td>
-                  <td className="px-4 py-3">{stat.tokens.toLocaleString()}</td>
-                </tr>
-              ))}
-              {usageStats.length === 0 && (
+        ) : !usage.data ? (
+          <p role="status" className="border p-5 text-sm text-muted-foreground">Loading usage…</p>
+        ) : (
+          <div className="overflow-x-auto border bg-card">
+            <table aria-label="Daily usage by key" className="w-full text-left text-sm tabular-nums">
+              <thead className="border-b text-muted-foreground">
                 <tr>
-                  <td colSpan={4} className="px-4 py-8 text-center text-muted-foreground">
-                    No usage recorded today.
-                  </td>
+                  <th className="px-5 py-3 font-medium">API key</th><th className="px-5 py-3 font-medium">Prefix</th>
+                  <th className="px-5 py-3 text-right font-medium">Requests</th><th className="px-5 py-3 text-right font-medium">Tokens</th>
                 </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
+              </thead>
+              <tbody className="divide-y">
+                {usage.data.slice(0, pageSize).map((row, index) => (
+                  <tr key={offset + index}>
+                    <th scope="row" className="px-5 py-3 font-medium">{row.key_name}</th>
+                    <td className="px-5 py-3 font-mono text-xs">{row.key_prefix}</td>
+                    <td className="px-5 py-3 text-right">{row.requests.toLocaleString()}</td>
+                    <td className="px-5 py-3 text-right">{row.tokens.toLocaleString()}</td>
+                  </tr>
+                ))}
+                {!usage.data.length && <tr><td colSpan={4} className="p-6 text-center text-muted-foreground">
+                  {offset ? "No more API keys." : "No API keys to show."}
+                </td></tr>}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {(offset > 0 || (usage.data?.length ?? 0) > pageSize) && (
+          <nav aria-label="Usage pages" className="flex items-center justify-end gap-3 text-sm">
+            <span className="mr-auto text-muted-foreground">Page {offset / pageSize + 1}</span>
+            <Button size="sm" variant="outline" disabled={!offset || refreshing} onClick={() => setOffset(offset - pageSize)}>Previous</Button>
+            <Button size="sm" variant="outline" disabled={refreshing || usage.isError || (usage.data?.length ?? 0) <= pageSize}
+              onClick={() => setOffset(offset + pageSize)}>Next</Button>
+          </nav>
+        )}
+      </section>
     </div>
   );
 }

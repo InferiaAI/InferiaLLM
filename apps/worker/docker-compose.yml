@@ -1,0 +1,52 @@
+# Manual setup from the monorepo. The dashboard also generates a standalone
+# Compose file with the worker image selected by the control plane.
+services:
+  worker:
+    image: ${INFERIA_WORKER_IMAGE:-inferia-worker:local}
+    pull_policy: ${INFERIA_WORKER_PULL_POLICY:-never}
+    container_name: inferia-worker
+    restart: unless-stopped
+    stop_grace_period: 120s
+    network_mode: ${WORKER_NETWORK:-bridge}
+    environment:
+      INFERIA_ENGINE_PULL_POLICY: ${INFERIA_ENGINE_PULL_POLICY:-missing}
+      INFERIA_IMAGE_VLLM: ${INFERIA_IMAGE_VLLM:-}
+      INFERIA_IMAGE_VLLM_OMNI: ${INFERIA_IMAGE_VLLM_OMNI:-}
+      INFERIA_IMAGE_OLLAMA: ${INFERIA_IMAGE_OLLAMA:-}
+      INFERIA_IMAGE_INFINITY: ${INFERIA_IMAGE_INFINITY:-}
+      INFERIA_IMAGE_TRITON: ${INFERIA_IMAGE_TRITON:-}
+      INFERIA_IMAGE_INFERIA_DIFFUSION: ${INFERIA_IMAGE_INFERIA_DIFFUSION:-}
+      CONTROL_PLANE_URL: ${CONTROL_PLANE_URL:?Set the gateway base URL}
+      BOOTSTRAP_TOKEN: ${BOOTSTRAP_TOKEN:-}
+      NODE_NAME: ${NODE_NAME:?Set a unique worker name}
+      POOL_ID: ${POOL_ID:?Set the pool ID}
+      WORKER_ADVERTISE_URL: ${WORKER_ADVERTISE_URL:?Set the worker inference URL}
+      INFERENCE_TOKEN: ${INFERENCE_TOKEN:?Set the pool inference secret}
+      WORKER_LISTEN_ADDR: 0.0.0.0:8080
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      PULL_TIMEOUT_SECONDS: ${PULL_TIMEOUT_SECONDS:-1800}
+      READINESS_TIMEOUT_SECONDS: ${READINESS_TIMEOUT_SECONDS:-180}
+      HEARTBEAT_INTERVAL_SECONDS: ${HEARTBEAT_INTERVAL_SECONDS:-5}
+      MODELS_NETWORK: ${MODELS_NETWORK:-inferia-models}
+      ALLOCATABLE_GPU_OVERRIDE: ${ALLOCATABLE_GPU_OVERRIDE:-}
+      ALLOCATABLE_GPU_MODELS_OVERRIDE: ${ALLOCATABLE_GPU_MODELS_OVERRIDE:-}
+
+    # The agent needs to see the GPU devices to advertise them at registration.
+    # Remove this reservation only on CPU-only hosts.
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:rw
+      - worker-state:/var/lib/inferia-worker
+    ports:
+      - "${INFERENCE_PORT:-8080}:8080"
+
+volumes:
+  worker-state:
+    driver: local

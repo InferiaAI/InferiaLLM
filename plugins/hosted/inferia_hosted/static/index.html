@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Inference API · InferiaLLM</title>
+  <link rel="stylesheet" href="./style.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <header>
+    <div class="wrap bar">
+      <div class="brand">
+        <svg width="27" height="27" viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="3.3" stroke-linecap="butt" aria-hidden="true">
+          <path d="M3 12v5M8.5 7v14M14 3v22M19.5 7v14M25 12v5"/>
+        </svg>
+        <span>Inferia<span>LLM</span></span>
+      </div>
+      <nav aria-label="Account">
+        <a href="#models">Models &amp; pricing</a>
+        <span id="email-label" hidden></span>
+        <button id="logout" hidden>Sign out</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <noscript>Enable JavaScript to use the portal.</noscript>
+    <p id="notice" role="alert" hidden></p>
+
+    <div id="welcome" class="split">
+      <section id="intro">
+        <h1>Inference API</h1>
+        <p class="lede">Use one key for all listed models in an OpenAI-compatible chat client.</p>
+      </section>
+
+      <form id="access" class="panel" method="post">
+        <h2 id="form-title">Sign in</h2>
+        <p id="form-help">Manage your API key, credit and usage.</p>
+        <label for="email">Email address</label>
+        <input id="email" name="email" type="email" autocomplete="username" required>
+        <div id="invitation" hidden>
+          <label for="invitation-token">Invitation code</label>
+          <input id="invitation-token" type="password" autocomplete="one-time-code" spellcheck="false" maxlength="128" disabled>
+        </div>
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" aria-describedby="password-help" required>
+        <small id="password-help" hidden>12–72 bytes. Each English letter uses one byte.</small>
+        <p class="error" id="access-error" role="alert" hidden></p>
+        <button class="primary" id="submit" type="submit" disabled>Sign in</button>
+        <div class="switch" id="switch-row" hidden>
+          <span id="switch-label">Need an account?</span>
+          <button type="button" class="link" id="switch">Create account</button>
+        </div>
+      </form>
+    </div>
+
+    <section id="account" hidden>
+      <div class="bar">
+        <h1 tabindex="-1">Your account</h1>
+        <button id="refresh">Refresh</button>
+      </div>
+      <section class="panel" id="issued" hidden>
+        <h2 tabindex="-1">Save your API key</h2>
+        <p>Shown once. Save it in a secret manager.</p>
+        <div class="key-row">
+          <code id="secret"></code>
+          <button class="primary" data-copy="secret">Copy key</button>
+          <button id="dismiss">I saved it</button>
+        </div>
+      </section>
+      <div class="panel">
+        <dl class="metrics">
+          <div><dt>Available credit</dt><dd id="available"></dd></div>
+          <div><dt>On hold</dt><dd id="held"></dd></div>
+          <div><dt>Total spent</dt><dd id="spent">—</dd></div>
+          <div><dt>Completed requests</dt><dd id="requests">—</dd></div>
+        </dl>
+        <div class="bar account-row">
+          <div>
+            <strong>Prepaid credit</strong>
+            <p>Send this ID to your administrator to add credit.</p>
+            <code id="account-id"></code>
+          </div>
+          <button data-copy="account-id">Copy ID</button>
+        </div>
+        <div class="bar account-row">
+          <div>
+            <strong>API key</strong>
+            <p id="prefix"></p>
+          </div>
+          <button id="replace">Replace key</button>
+        </div>
+      </div>
+      <section class="section">
+        <h2>Recent requests</h2>
+        <p id="empty">Loading usage…</p>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Latest ten requests" id="history" hidden>
+          <table>
+            <thead>
+              <tr><th>Local time</th><th>Model</th><th>Input tokens</th><th>Output tokens</th><th>Cost</th></tr>
+            </thead>
+            <tbody id="usage"></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <section class="section" id="models">
+      <div class="bar">
+        <h2>Models &amp; pricing</h2>
+        <button id="reload" hidden>Reload catalog</button>
+      </div>
+      <p id="catalog-status" role="status">Loading models…</p>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Model prices and limits" id="prices" hidden>
+        <table>
+          <thead>
+            <tr><th>Model</th><th>Input price</th><th>Output price</th><th>Max input</th><th>Max output</th></tr>
+          </thead>
+          <tbody id="model-list"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="example" hidden>
+      <div class="bar">
+        <label for="model">Example request</label>
+        <span class="model-select">
+          <select id="model" aria-label="Model for example request"></select>
+          <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="16" height="16"
+               fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m6 9 6 6 6-6"/>
+          </svg>
+        </span>
+      </div>
+      <div class="terminal">
+        <div class="bar">
+          <span>cURL</span>
+          <button data-copy="command">Copy command</button>
+        </div>
+        <pre id="command" tabindex="0"></pre>
+      </div>
+      <small>Set <code>INFERIA_API_KEY</code> in your shell. Requests use prepaid credit.</small>
+    </section>
+
+    <dialog id="confirm" aria-labelledby="dialog-title" aria-describedby="dialog-text">
+      <h2 id="dialog-title">Replace API key?</h2>
+      <p id="dialog-text">The old key stops working immediately. Update your apps with the new key.</p>
+      <div class="actions">
+        <button id="cancel" autofocus>Cancel</button>
+        <button id="rotate" class="primary">Replace key</button>
+      </div>
+    </dialog>
+    <div id="feedback" role="status"></div>
+  </main>
+</body>
+</html>

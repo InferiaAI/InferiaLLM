@@ -20,8 +20,10 @@ export function formatBps(n: number): string {
 /** Formats a recharts axis tick / tooltip value (number or string) as a
  * human-readable per-second byte rate. Centralised so the chart component
  * carries no inline formatter lambdas. */
-export function formatBpsTick(value: number | string): string {
-  return formatBps(Number(value));
+export function formatBpsTick(value: unknown): string {
+  if (typeof value !== "number" && typeof value !== "string") return "—";
+  const rate = Number(value);
+  return Number.isFinite(rate) ? formatBps(rate) : "—";
 }
 
 export interface ChartRow {

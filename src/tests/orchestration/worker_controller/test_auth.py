@@ -1,10 +1,13 @@
 """Tests for worker_controller.auth."""
 
+import asyncio
 import hashlib
+import os
 import time
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
+import asyncpg
 import pytest
 
 from orchestration.workers.worker_controller.auth import (
@@ -49,7 +52,7 @@ class TestWorkerTokens:
         assert claims.exp - int(time.time()) <= 31 * 24 * 3600
 
     def test_expired_worker_rejected(self):
-        from jose import jwt
+        import jwt
         token = jwt.encode(
             {
                 "sub": "n", "kind": "worker", "pool_id": "p",
@@ -71,7 +74,7 @@ class TestWorkerTokens:
 
     def test_user_jwt_rejected_as_worker(self):
         """A user-shaped token (no kind=worker claim) must not authenticate."""
-        from jose import jwt
+        import jwt
         bogus = jwt.encode(
             {"sub": "user", "type": "access"},  # no 'kind' claim
             SECRET, algorithm="HS256",
@@ -82,8 +85,8 @@ class TestWorkerTokens:
 
     def test_unknown_algorithm_rejected(self):
         # Force a token signed with a different alg the verifier doesn't allow.
-        from jose import jwt as jose_jwt
-        token = jose_jwt.encode(
+        import jwt
+        token = jwt.encode(
             {"sub": "n", "kind": "worker", "pool_id": "p", "exp": int(time.time()) + 3600},
             SECRET, algorithm="HS512",
         )
@@ -92,8 +95,8 @@ class TestWorkerTokens:
             auth.verify_worker_token(token)
 
     def test_missing_required_claim_rejected(self):
-        from jose import jwt as jose_jwt
-        token = jose_jwt.encode(
+        import jwt
+        token = jwt.encode(
             {"sub": "n", "kind": "worker", "exp": int(time.time()) + 3600},  # no pool_id
             SECRET, algorithm="HS256",
         )
@@ -300,16 +303,29 @@ class TestConsumeBootstrapToken:
             claim.bootstrap_id = uuid4()  # type: ignore[misc]
 
     @pytest.mark.asyncio
-    @pytest.mark.skip(
-        reason=(
-            "Atomicity of UPDATE…WHERE consumed_at IS NULL under concurrent "
-            "callers is a database-engine guarantee and cannot be faithfully "
-            "replicated with a mock asyncpg connection.  Use an integration "
-            "test against a real PostgreSQL instance to validate this."
-        )
-    )
     async def test_race_only_one_wins(self):
-        pass  # placeholder — covered by integration tests
+        dsn = os.getenv("TEST_DATABASE_URL")
+        if not dsn:
+            pytest.skip("Needs an isolated PostgreSQL test database")
+        pool_id, org_id = uuid4(), str(uuid4())
+        async with asyncpg.create_pool(dsn, min_size=2, max_size=8) as db:
+            await db.execute("INSERT INTO organizations(id,name) VALUES ($1,$2)", org_id, f"org-{org_id}")
+            try:
+                await db.execute(
+                    """INSERT INTO compute_pools(id,pool_name,owner_type,owner_id,provider,scheduling_policy)
+                       VALUES ($1,$2,'organization',$3,'on_prem','{}')""",
+                    pool_id, f"pool-{pool_id}", org_id,
+                )
+                token, bid = await mint_bootstrap_token(db, pool_id=pool_id, org_id=org_id)
+                results = await asyncio.gather(
+                    *(consume_bootstrap_token(db, token=token) for _ in range(20)),
+                    return_exceptions=True,
+                )
+                assert results.count(BootstrapClaim(bootstrap_id=bid, pool_id=pool_id, org_id=org_id)) == 1
+                assert sum(isinstance(e, InvalidBootstrapToken) for e in results) == 19
+            finally:
+                await db.execute("DELETE FROM compute_pools WHERE id=$1", pool_id)
+                await db.execute("DELETE FROM organizations WHERE id=$1", org_id)
 
 
 class TestHashTokenHelper:

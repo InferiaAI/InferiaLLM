@@ -36,7 +36,7 @@ const descriptionMap: Record<string, string> = {
     "API Gateway": "Authentication, RBAC, and service routing",
     "Inference Gateway": "OpenAI-compatible LLM inference API",
     "Orchestration": "Deployment management and compute orchestration",
-    "DePIN Sidecar": "DePIN (Nosana/Akash) job management",
+    "DePIN Sidecar": "Decentralized compute job management",
 }
 
 async function checkSystemHealth(): Promise<SystemHealthResponse> {

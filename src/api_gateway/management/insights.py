@@ -5,8 +5,10 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from common.inference_privacy import client_ip_logging_enabled
 
-from api_gateway.db.database import get_db
+from api_gateway.config import settings
+from api_gateway.db.reporting import aggregate_report, detail_report
 from api_gateway.db.models import (
     Deployment as DBDeployment,
     InferenceLog as DBInferenceLog,
@@ -34,6 +36,7 @@ from api_gateway.schemas.insights import (
     InsightsTopIpsResponse,
     InsightsTopModel,
     InsightsTopModelsResponse,
+    ServiceTargets,
 )
 
 router = APIRouter(prefix="/insights", tags=["Insights"])
@@ -99,7 +102,7 @@ def _build_filters(
     if model:
         conditions.append(DBInferenceLog.model == model)
 
-    if ip_address:
+    if ip_address and client_ip_logging_enabled():
         conditions.append(DBInferenceLog.ip_address == ip_address)
 
     if request_id:
@@ -155,7 +158,8 @@ async def get_insights_summary(
     ip_address: str | None = Query(None),
     status: InsightsStatusFilter = Query("all"),
     deployment_type: InsightsDeploymentTypeFilter = Query("all"),
-    db: AsyncSession = Depends(get_db),
+    include_samples: bool = False,
+    db: AsyncSession = Depends(aggregate_report, scope="function"),
 ):
     user_ctx = get_current_user_context(request)
     authz_service.require_permission(user_ctx, PermissionEnum.DEPLOYMENT_LIST)
@@ -207,6 +211,9 @@ async def get_insights_summary(
             # count() skips nulls, so this is the coverage of each average.
             func.count(_latency_expr()).label("latency_samples"),
             func.count(_ttft_expr()).label("ttft_samples"),
+            func.count(_ttft_expr())
+            .filter(_ttft_expr() <= settings.target_first_token_ms)
+            .label("on_time_streams"),
             func.coalesce(func.sum(_active_duration_expr()), 0).label(
                 "active_duration_ms"
             ),
@@ -244,7 +251,27 @@ async def get_insights_summary(
         requests_per_minute = 0.0
         tokens_per_second = 0.0
 
+    recent = []
+    if include_samples and latency_samples:
+        # Same organization, filters and read-only report budget as the totals.
+        # Fetch only timings. Loading entire log rows would also read payloads.
+        timings = await db.scalars(
+            select(DBInferenceLog.latency_ms)
+            .join(DBDeployment, DBInferenceLog.deployment_id == DBDeployment.id)
+            .where(*filters, DBInferenceLog.latency_ms.isnot(None))
+            .order_by(DBInferenceLog.created_at.desc(), DBInferenceLog.id.desc())
+            .limit(48)
+        )
+        recent = list(reversed(timings.all()))
+
     return InsightsSummaryResponse(
+        targets=ServiceTargets(
+            success_pct=settings.target_success_pct,
+            first_token_ms=settings.target_first_token_ms,
+            first_token_pct=settings.target_first_token_pct,
+            on_time_streams=_to_int(getattr(summary, "on_time_streams", 0)),
+        ),
+        recent_latency_ms=recent,
         totals=InsightsTotals(
             requests=requests,
             successful_requests=successful_requests,
@@ -275,7 +302,7 @@ async def get_insights_timeseries(
     status: InsightsStatusFilter = Query("all"),
     deployment_type: InsightsDeploymentTypeFilter = Query("all"),
     granularity: InsightsGranularity = Query("day"),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(aggregate_report, scope="function"),
 ):
     user_ctx = get_current_user_context(request)
     authz_service.require_permission(user_ctx, PermissionEnum.DEPLOYMENT_LIST)
@@ -381,7 +408,7 @@ async def get_insights_top_ips(
     status: InsightsStatusFilter = Query("all"),
     deployment_type: InsightsDeploymentTypeFilter = Query("all"),
     limit: int = Query(12, ge=1, le=100),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(detail_report, scope="function"),
 ):
     user_ctx = get_current_user_context(request)
     authz_service.require_permission(user_ctx, PermissionEnum.DEPLOYMENT_LIST)
@@ -402,6 +429,9 @@ async def get_insights_top_ips(
         status,
         deployment_type,
     )
+
+    if not client_ip_logging_enabled():
+        return InsightsTopIpsResponse()
 
     success_condition = DBInferenceLog.status_code < 400
 
@@ -461,7 +491,7 @@ async def get_insights_top_models(
     status: InsightsStatusFilter = Query("all"),
     deployment_type: InsightsDeploymentTypeFilter = Query("all"),
     limit: int = Query(10, ge=1, le=50),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(aggregate_report, scope="function"),
 ):
     user_ctx = get_current_user_context(request)
     authz_service.require_permission(user_ctx, PermissionEnum.DEPLOYMENT_LIST)
@@ -538,7 +568,7 @@ async def get_insights_logs(
     deployment_type: InsightsDeploymentTypeFilter = Query("all"),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(detail_report, scope="function"),
 ):
     user_ctx = get_current_user_context(request)
     authz_service.require_permission(user_ctx, PermissionEnum.DEPLOYMENT_LIST)
@@ -573,7 +603,7 @@ async def get_insights_logs(
     total = _to_int(total_result.scalar())
 
     logs_stmt = (
-        select(DBInferenceLog)
+        DBInferenceLog.select_for_reporting()
         .join(DBDeployment, DBInferenceLog.deployment_id == DBDeployment.id)
         .where(*filters)
         .order_by(DBInferenceLog.created_at.desc())
@@ -595,7 +625,7 @@ async def get_insights_filters(
     start_time: datetime = Query(..., description="Start datetime (ISO-8601)"),
     end_time: datetime = Query(..., description="End datetime (ISO-8601)"),
     deployment_type: InsightsDeploymentTypeFilter = Query("all"),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(detail_report, scope="function"),
 ):
     user_ctx = get_current_user_context(request)
     authz_service.require_permission(user_ctx, PermissionEnum.DEPLOYMENT_LIST)
@@ -646,6 +676,9 @@ async def get_insights_filters(
     models_result = await db.execute(models_stmt)
     models = [row.model for row in models_result.all() if row.model]
 
+    if not client_ip_logging_enabled():
+        return InsightsFiltersResponse(deployments=deployments, models=models)
+
     ip_conditions = list(log_conditions)
     ip_conditions.append(DBInferenceLog.ip_address.isnot(None))
     ip_conditions.append(DBInferenceLog.ip_address != "")
@@ -665,6 +698,7 @@ async def get_insights_filters(
     ]
 
     return InsightsFiltersResponse(
+        client_ip_logging=True,
         deployments=deployments,
         models=models,
         ip_addresses=ip_addresses,

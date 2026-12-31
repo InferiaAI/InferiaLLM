@@ -1,8 +1,8 @@
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func
 from sqlalchemy.future import select
-from typing import List, Optional
+from typing import Annotated, List, Optional
 from datetime import date, datetime, timedelta, timezone
 import asyncio
 import logging
@@ -31,6 +31,7 @@ from api_gateway.management.dependencies import (
     get_current_user_context,
 )
 from api_gateway.schemas.auth import PermissionEnum
+from api_gateway.schemas.common import NewPathName
 from api_gateway.rbac.authorization import authz_service
 from api_gateway.audit.service import audit_service
 from api_gateway.models import AuditLogCreate
@@ -393,41 +394,47 @@ async def update_config(
 
 
 @router.get("/config/quota/usage", response_model=List[UsageStatsResponse])
-async def get_usage_stats(request: Request, db: AsyncSession = Depends(get_db)):
+async def get_usage_stats(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    limit: Annotated[int | None, Query(ge=1, le=500)] = None,
+    offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
+):
     user_ctx = get_current_user_context(request)
     authz_service.require_permission(user_ctx, PermissionEnum.ORG_VIEW)
     if not user_ctx.org_id:
         return []
 
-    keys_result = await db.execute(
-        select(DBApiKey).where(DBApiKey.org_id == user_ctx.org_id)
+    return await usage_stats_rows(db, user_ctx.org_id, date.today(), limit, offset)
+
+
+async def usage_stats_rows(
+    db: AsyncSession, org_id: str, day: date, limit: int | None, offset: int
+) -> List[UsageStatsResponse]:
+    # Page before joining. Avoid a round trip per key and retain unused keys.
+    keys = (
+        select(DBApiKey.id, DBApiKey.name, DBApiKey.prefix)
+        .where(DBApiKey.org_id == org_id)
+        .order_by(DBApiKey.name, DBApiKey.id)
+        .limit(limit)
+        .offset(offset)
+        .subquery()
+    ).c
+    result = await db.execute(
+        select(
+            keys.name.label("key_name"),
+            keys.prefix.label("key_prefix"),
+            func.coalesce(func.sum(DBUsage.request_count), 0).label("requests"),
+            func.coalesce(func.sum(DBUsage.total_tokens), 0).label("tokens"),
+        )
+        .outerjoin(
+            DBUsage,
+            (DBUsage.user_id == func.concat("apikey:", keys.id)) & (DBUsage.date == day),
+        )
+        .group_by(keys.id, keys.name, keys.prefix)
+        .order_by(keys.name, keys.id)
     )
-    keys = keys_result.scalars().all()
-
-    stats = []
-    today = datetime.now(timezone.utc).date()
-
-    for key in keys:
-        usage_result = await db.execute(
-            select(DBUsage).where(
-                (DBUsage.user_id == f"apikey:{key.id}") & (DBUsage.date == today)
-            )
-        )
-        usage_records = usage_result.scalars().all()
-
-        total_requests = sum(r.request_count for r in usage_records)
-        total_tokens = sum(r.total_tokens for r in usage_records)
-
-        stats.append(
-            UsageStatsResponse(
-                key_name=key.name,
-                key_prefix=key.prefix,
-                requests=total_requests,
-                tokens=total_tokens,
-            )
-        )
-
-    return stats
+    return [UsageStatsResponse(**row) for row in result.mappings()]
 
 
 # Bounds one query; a spend page asks for a month at a time.
@@ -543,11 +550,10 @@ async def get_config(
 
 
 # --- Universal Provider Credential Management ---
-# Works for ANY provider (nosana, akash, aws, etc.)
 
 
 class ProviderCredentialCreate(BaseModel):
-    name: str
+    name: NewPathName
     credential_type: str  # e.g., 'api_key', 'wallet', 'mnemonic', 'access_key'
     value: str
 

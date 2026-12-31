@@ -66,6 +66,7 @@ Design notes
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -305,7 +306,6 @@ def sweep_stale_builders(
 
     Best-effort like the rest of this module: no creds / AWS error → ``[]``,
     never raises. ``now`` is injectable for tests."""
-    from datetime import datetime, timedelta, timezone
 
     if not aws_env:
         logger.warning("sweep_stale_builders skipped in %s: no AWS credentials", region)

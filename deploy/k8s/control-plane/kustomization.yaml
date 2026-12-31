@@ -1,0 +1,71 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: inferia-system
+
+# Run migrate.yaml separately and wait for completion before applying this set.
+resources:
+  - services.yaml
+  - orchestration.yaml
+  - web.yaml
+  - scaling.yaml
+  - network.yaml
+
+images:
+  - name: inferiallm
+    newName: registry.example.invalid/inferiallm
+    newTag: replace-me
+
+configMapGenerator:
+  - name: inferia-runtime
+    literals:
+      - ENVIRONMENT=production
+      - INFERIA_COMPUTE_PROVIDERS=managed
+      - INFERIA_EXTENSIONS=
+      - REDIS_HOST=redis.inferia-data.svc.cluster.local
+      - REDIS_PORT=6379
+      - REDIS_USERNAME=default
+      - APP_PORT=8000
+      - HTTP_PORT=8080
+      - GRPC_PORT=50051
+      - ALLOWED_ORIGINS=https://console.example.invalid
+      - DATABASE_POOL_SIZE=8
+      - DATABASE_MAX_OVERFLOW=0
+      - INSIGHTS_CONCURRENCY=2
+      - INSIGHTS_TIMEOUT_MS=5000
+      - INFERIA_TARGET_SUCCESS_PCT=99.9
+      - INFERIA_TARGET_FIRST_TOKEN_MS=2000
+      - INFERIA_TARGET_FIRST_TOKEN_PCT=95
+      - REDIS_MAX_CONNECTIONS=20
+      - UPSTREAM_GLOBAL_MAX_IN_FLIGHT=32
+      - UPSTREAM_PER_DEPLOYMENT_MAX_IN_FLIGHT=16
+      - UPSTREAM_MAX_QUEUED=32
+      - UPSTREAM_PER_DEPLOYMENT_MAX_QUEUED=16
+      - UPSTREAM_SLOT_ACQUIRE_TIMEOUT_SECONDS=2
+      - ORCHESTRATION_DB_POOL_MIN=2
+      - ORCHESTRATION_DB_POOL_MAX=16
+      - REDIS_EVENT_BUS_POOL_SIZE=20
+  - name: inferia-sites
+    # Only the controller sees these files. No pool launches until approved.
+    files: [endpoints.yaml, approved.json]
+
+# Each listener has one source above. Service targets, probes and policies
+# use named ports. Environment references in container arguments expand at start.
+replacements:
+  - source: {kind: ConfigMap, name: inferia-runtime, fieldPath: data.APP_PORT}
+    targets:
+      - select: {kind: Service, name: inferia-web}
+        fieldPaths: ['spec.ports.[name=web].port']
+      - select: {kind: Deployment, name: inferia-web}
+        fieldPaths: ['spec.template.spec.containers.[name=web].ports.[name=web].containerPort']
+  - source: {kind: ConfigMap, name: inferia-runtime, fieldPath: data.HTTP_PORT}
+    targets:
+      - select: {kind: Service, name: inferia-orchestration}
+        fieldPaths: ['spec.ports.[name=http].port']
+      - select: {kind: Deployment, name: inferia-orchestration}
+        fieldPaths: ['spec.template.spec.containers.[name=orchestration].ports.[name=http].containerPort']
+  - source: {kind: ConfigMap, name: inferia-runtime, fieldPath: data.GRPC_PORT}
+    targets:
+      - select: {kind: Service, name: inferia-orchestration}
+        fieldPaths: ['spec.ports.[name=grpc].port']
+      - select: {kind: Deployment, name: inferia-orchestration}
+        fieldPaths: ['spec.template.spec.containers.[name=orchestration].ports.[name=grpc].containerPort']

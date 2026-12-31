@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pyotp
 import pytest
 from fastapi import HTTPException
-from jose import jwt
+import jwt
 
 from api_gateway.db.models import User as DBUser
 from api_gateway.models import UserContext
@@ -55,9 +55,9 @@ class TestTokenVersion:
 
     def test_tokens_carry_the_users_version(self):
         token = auth_service.create_access_token(_user(tv=3), org_id="org1", role="admin")
-        assert jwt.get_unverified_claims(token)["tv"] == 3
+        assert auth_service.decode_token(token).tv == 3
         refresh = auth_service.create_refresh_token(_user(tv=3))
-        assert jwt.get_unverified_claims(refresh)["tv"] == 3
+        assert auth_service.decode_token(refresh).tv == 3
 
     @pytest.mark.asyncio
     async def test_a_token_from_before_sessions_ended_is_refused(self):
@@ -147,8 +147,8 @@ class TestChangePassword:
         assert auth_service.verify_password("new-pass-1", user.password_hash)
         assert user.token_version == 3
         # The returned tokens belong to the new version, so this browser stays in.
-        assert jwt.get_unverified_claims(out.access_token)["tv"] == 3
-        assert jwt.get_unverified_claims(out.refresh_token)["tv"] == 3
+        assert auth_service.decode_token(out.access_token).tv == 3
+        assert auth_service.decode_token(out.refresh_token).tv == 3
 
 
 class TestDisable2FA:

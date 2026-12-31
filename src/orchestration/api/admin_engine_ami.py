@@ -15,6 +15,7 @@ from typing import Any, Callable, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
+from common.worker_compose import has_registry
 
 logger = logging.getLogger(__name__)
 
@@ -213,9 +214,9 @@ async def _default_list_engine_amis(region: str) -> list:
 
 
 def _worker_image_ref() -> Optional[str]:
-    img = os.environ.get("INFERIA_WORKER_IMAGE", "ghcr.io/inferiaai/inferia-worker")
+    img = os.environ.get("INFERIA_WORKER_IMAGE", "")
     tag = os.environ.get("INFERIA_WORKER_IMAGE_TAG", "")
-    return f"{img}:{tag}" if tag else None
+    return f"{img}:{tag}" if tag and has_registry(img) else None
 
 
 def _ssm_instance_profile() -> Optional[str]:

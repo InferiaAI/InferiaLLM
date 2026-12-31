@@ -5,45 +5,38 @@ export default function ProviderCategories() {
     const categories = [
         {
             id: "cloud",
-            title: "Infrastructure & Compute",
-            description: "Manage Cloud (AWS, GCP) and DePIN (Nosana, Akash) credentials",
+            title: "Compute providers",
+            description: "View available compute and who manages access.",
             icon: Cloud,
-            color: "text-ember-500",
-            bg: "bg-ember-50 dark:bg-ember-900/20",
         },
         {
             id: "huggingface",
             title: "Hugging Face",
-            description: "Access token for caching gated/private models from the HF Hub",
+            description: "Manage access to gated and private models.",
             icon: Database,
-            color: "text-yellow-600",
-            bg: "bg-yellow-50 dark:bg-yellow-900/20",
         },
     ];
 
     return (
         <div className="max-w-5xl mx-auto space-y-8">
             <div>
-                <h1 className="text-3xl font-bold tracking-tight">Providers</h1>
-                <p className="text-muted-foreground mt-2">
-                    Manage your infrastructure and third-party service connections.
-                </p>
+                <h1 className="text-2xl font-semibold tracking-tight">Integrations</h1>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+            <div className="divide-y rounded-md border border-border bg-card">
                 {categories.map((category) => (
                     <Link
                         key={category.id}
                         to={`/dashboard/settings/providers/${category.id}`}
-                        className="flex items-start gap-4 p-6 rounded-xl border border-border bg-card hover:bg-accent/50 hover:border-accent-foreground/20 transition-colors text-left group shadow-sm"
+                        className="flex items-start gap-4 p-4 hover:bg-muted/50 transition-colors text-left group"
                     >
-                        <div className={`p-3 rounded-lg ${category.bg} ${category.color}`}>
-                            <category.icon className="w-6 h-6" aria-hidden="true" />
+                        <div className="pt-1 text-muted-foreground">
+                            <category.icon className="w-5 h-5" aria-hidden="true" />
                         </div>
                         <div className="flex-1">
-                            <h3 className="font-semibold text-lg flex items-center gap-2">
+                            <h3 className="font-semibold text-base flex items-center gap-2">
                                 {category.title}
-                                <ChevronRight className="w-4 h-4 opacity-0 -translate-x-2 group-hover:opacity-100 group-hover:translate-x-0 transition-colors text-muted-foreground" aria-hidden="true" />
+                                <ChevronRight className="w-4 h-4 ml-auto text-muted-foreground" aria-hidden="true" />
                             </h3>
                             <p className="text-sm text-muted-foreground mt-1">
                                 {category.description}

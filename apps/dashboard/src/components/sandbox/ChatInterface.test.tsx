@@ -27,10 +27,40 @@ beforeEach(() => localStorage.clear());
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
 });
 
 describe("ChatInterface", () => {
+  it("applies settings and assembles a streamed reply once across chunk boundaries", async () => {
+    const data = [
+      'data: {"choices":[{"delta":{"content":"A"}}]}',
+      'data: {"choices":[{"delta":{"content":"B"}}]}',
+      'data: {"choices":[],"usage":{"completion_tokens":2}}',
+      'data: [DONE]',
+    ].join("\r\n\r\n");
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(data.slice(0, 20)));
+        controller.enqueue(new TextEncoder().encode(data.slice(20)));
+        controller.close();
+      },
+    });
+    const fetchMock = vi.fn().mockResolvedValue(new Response(body, { headers: { "content-type": "text/event-stream" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    const user = userEvent.setup();
+    render(<ChatInterface deployment={deployment} />);
+    await user.click(screen.getByRole("button", { name: /settings/i }));
+    fireEvent.change(screen.getByLabelText("Max tokens"), { target: { value: "128" } });
+    fireEvent.change(screen.getByLabelText("Temperature"), { target: { value: "0.5" } });
+    await user.click(screen.getByLabelText("Stream output"));
+    await user.click(screen.getByRole("button", { name: /settings/i }));
+    await user.type(screen.getByLabelText("Message"), "hello{Enter}");
+    expect(await screen.findByText("2 tokens")).toBeInTheDocument();
+    expect(lastRequestBody(fetchMock)).toMatchObject({ max_tokens: 128, temperature: 0.5, stream: true });
+    expect(loadChat("dep-1").map(message => message.content)).toEqual(["hello", "AB"]);
+  });
+
   it("sends a message and renders the markdown answer with collapsed thinking", async () => {
     const fetchMock = vi.fn().mockResolvedValue(okResponse("<think>let me reason</think>The **answer** is 42"));
     vi.stubGlobal("fetch", fetchMock);
@@ -45,7 +75,7 @@ describe("ChatInterface", () => {
     const thinkToggle = screen.getByRole("button", { name: /thinking/i });
     expect(thinkToggle).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByText("let me reason")).not.toBeInTheDocument();
-    expect(screen.getByText("12 tok")).toBeInTheDocument();
+    expect(screen.getByText("12 tokens")).toBeInTheDocument();
     await waitFor(() => expect(loadChat("dep-1")).toHaveLength(2));
   });
 
@@ -122,7 +152,7 @@ describe("ChatInterface", () => {
 
     await waitFor(() => expect(screen.getByText("the answer")).toBeInTheDocument());
     expect(screen.getByRole("button", { name: /thinking/i })).toBeInTheDocument(); // reasoning surfaced
-    expect(screen.queryByText(/tok$/)).not.toBeInTheDocument(); // no usage → no token footer
+    expect(screen.queryByText(/tokens?$/)).not.toBeInTheDocument(); // no usage → no token footer
   });
 
   it("shows the placeholder when the API returns an empty message", async () => {

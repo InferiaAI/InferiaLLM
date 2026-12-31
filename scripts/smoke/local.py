@@ -5,7 +5,7 @@ Flow:
   2. POST /api/v1/nodes/add/worker to create a worker node and receive
      bootstrap_token, control_plane_url, inference_token, env_snippet.
      pool_id is extracted from the bootstrap_token JWT claim.
-  3. Bring up the sibling inferia-worker compose with those creds; wait
+  3. Bring up the bundled inferia-worker with those creds; wait
      for the worker to register as 'ready' against the gateway.
   4. For each engine in --engines (default ollama,vllm), deploy Qwen3
      via the orchestration proxy, wait for ready, chat once, delete.

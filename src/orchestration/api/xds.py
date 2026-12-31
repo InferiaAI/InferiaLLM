@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 from fastapi import APIRouter, FastAPI, Request, Response
 
 from common.cluster_naming import build_envoy_cluster_name
+from common.replica_routing import replica_cluster, routing
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["xDS Control Plane"])
@@ -154,6 +155,21 @@ async def build_resources() -> dict:
     pools: dict[str, list[dict]] = {}
     singletons: list[dict] = []
     for n in nodes:
+        # An autoscaled worker routes by its own deployment header. Publish
+        # exact targets alongside the legacy groups so Envoy cannot rebalance
+        # a prefix-selected request to a worker that doesn't serve that ID.
+        if (
+            routing.worker_routing == "prefix" and n.get("engine") == "vllm"
+            and n.get("deployment_state") == "RUNNING" and n.get("healthy")
+        ):
+            target = n.get("advertise_url") or n.get("expose_url")
+            if target and urlparse(target).scheme == "http":
+                name = replica_cluster(n["deployment_id"], n["id"])
+                host, port = _parse_advertise_url(target)
+                cluster = _build_cluster(name, [{"host": host, "port": port}], "vllm")
+                cluster["common_lb_config"] = {"healthy_panic_threshold": {"value": 0}}
+                clusters[name] = cluster
+
         url = n.get("expose_url") or n.get("advertise_url")
         if not url:
             continue

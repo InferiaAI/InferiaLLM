@@ -1,0 +1,5 @@
+# Setup's one-off credential writer runs as the same UID as the app.
+services:
+  app:
+    volumes:
+      - kind-config:/home/inferia/.kube:rw

@@ -11,6 +11,7 @@ import logging
 import time
 from typing import Any, Dict, List, Optional
 
+from common.inference_privacy import inference_client_ip
 from inference.client import api_gateway_client
 from inference.core import metrics
 
@@ -104,7 +105,7 @@ class RequestLogger:
                 error_message=error_message,
                 is_streaming=is_streaming,
                 applied_policies=applied_policies,
-                ip_address=ip_address,
+                ip_address=inference_client_ip(ip_address),
                 request_type=request_type,
                 input_count=input_count or n_items,
             ),
@@ -115,7 +116,7 @@ class RequestLogger:
     def _sanitize_payload(
         payload: Dict, log_payloads: bool, model: str, request_type: str
     ) -> Optional[Dict]:
-        if not log_payloads:
+        if log_payloads is not True:
             logger.debug(f"Payload logging disabled for {request_type} request to {model}")
             return None
 

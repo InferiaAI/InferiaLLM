@@ -38,7 +38,8 @@ def azure_config():
 
 
 @pytest.mark.asyncio
-async def test_provision_node_kicks_off_async_task(fake_db, azure_config, tmp_path):
+async def test_provision_node_kicks_off_async_task(fake_db, azure_config, tmp_path, monkeypatch):
+    monkeypatch.setattr("orchestration.config.settings.worker_image", "registry.example.com/worker")
     fake_stack = MagicMock()
     fake_stack.up = MagicMock(return_value=MagicMock(outputs={}))
     fake_stack.set_config = MagicMock()

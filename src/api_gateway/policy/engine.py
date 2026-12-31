@@ -1,6 +1,8 @@
 import asyncio
+import hashlib
 import logging
 from datetime import date
+from functools import cached_property
 from typing import Dict, Optional
 
 import cachetools
@@ -23,6 +25,8 @@ from api_gateway.db.models import Deployment as DBDeployment
 from api_gateway.db.models import Policy as DBPolicy
 from api_gateway.db.models import Organization as DBOrganization
 from api_gateway.rbac.auth import auth_service
+from api_gateway.config import settings
+from common.singleflight import SingleFlight
 
 
 import redis.asyncio as redis
@@ -41,7 +45,7 @@ logger = logging.getLogger(__name__)
 
 class PolicyEngine:
     def __init__(self):
-        # Cache for resolve_context: Key=(api_key, model), Value=ResultDict
+        # The sandbox and API-key checks are distinct authorization paths.
         # TTL=10 seconds to ensure reasonably fresh configs/keys while offloading DB
         # Reduced from 60s to handle real-time setting changes better
         self.context_cache = cachetools.TTLCache(maxsize=2000, ttl=10)
@@ -58,6 +62,11 @@ class PolicyEngine:
         # Redis Client for Quotas (shared pool)
         from api_gateway.gateway.redis_pool import get_redis_client
         self.redis = get_redis_client()
+
+    @cached_property
+    def _key_checks(self):
+        workers = settings.api_key_verify_concurrency
+        return asyncio.Semaphore(workers), SingleFlight(limit=workers * 8)
 
     async def verify_api_key(
         self, db: AsyncSession, api_key: str
@@ -77,8 +86,25 @@ class PolicyEngine:
         result = await db.execute(stmt)
         candidates = result.scalars().all()
 
+        # Each request checks current active rows in its own session. Share
+        # only an in-progress bcrypt result for this exact key/hash pair.
+        slots, checks = self._key_checks
+        digest = hashlib.sha256(api_key.encode()).digest()
+
+        async def verify(stored_hash):
+            async with slots:
+                return await asyncio.to_thread(auth_service.verify_password, api_key, stored_hash)
+
         for key_record in candidates:
-            if auth_service.verify_password(api_key, key_record.key_hash):
+            stored = key_record.key_hash
+            try:
+                match = await checks.run((digest, stored), lambda: verify(stored))
+            except asyncio.QueueFull:
+                raise HTTPException(
+                    status_code=503, detail="API key verification is busy",
+                    headers={"Retry-After": "1"},
+                ) from None
+            if match:
                 return key_record
 
         return None
@@ -132,6 +158,7 @@ class PolicyEngine:
             .join(DBOrganization, DBDeployment.org_id == DBOrganization.id)
             .where(
                 (DBDeployment.org_id == org_id)
+                & DBDeployment.auto_replica_parent_id.is_(None)
                 & (
                     (DBDeployment.model_name == model)
                     | (DBDeployment.llmd_resource_name == model)
@@ -191,12 +218,12 @@ class PolicyEngine:
         # Cache the result (lock protects TTLCache internal state)
         async with self._cache_lock:
             self.context_cache[cache_key] = {
-            "valid": True,
-            "deployment": deployment_dict,
-            "config": config,
-            "user_id_context": user_id,
-            "org_id": org_id,
-                "log_payloads": True,
+                "valid": True,
+                "deployment": deployment_dict,
+                "config": config,
+                "user_id_context": user_id,
+                "org_id": org_id,
+                "log_payloads": getattr(organization, "log_payloads", False) is True,
             }
 
             return self.context_cache[cache_key]
@@ -212,7 +239,7 @@ class PolicyEngine:
         """
         Resolve complete inference context (Deployment + Policies) from an API Key.
         """
-        cache_key = (api_key, model, model_type)
+        cache_key = (api_key, model, model_type, sandbox)
         async with self._cache_lock:
             if cache_key in self.context_cache:
                 return self.context_cache[cache_key]
@@ -252,6 +279,7 @@ class PolicyEngine:
             # `inference_model` is the model id, which is what the dashboard shows.
             stmt = stmt.where(
                 (DBDeployment.org_id == auth_key_record.org_id)
+                & DBDeployment.auto_replica_parent_id.is_(None)
                 & (
                     (DBDeployment.model_name == model)
                     | (DBDeployment.llmd_resource_name == model)
@@ -363,9 +391,7 @@ class PolicyEngine:
             "deployment": deployment_dict,
             "config": config,
             "user_id_context": f"apikey:{auth_key_record.id}",
-            "log_payloads": bool(organization.log_payloads)
-            if hasattr(organization, "log_payloads")
-            else True,
+            "log_payloads": getattr(organization, "log_payloads", False) is True,
         }
 
         # Update Cache (lock protects TTLCache internal state)

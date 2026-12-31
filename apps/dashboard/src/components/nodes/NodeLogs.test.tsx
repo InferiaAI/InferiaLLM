@@ -2,6 +2,11 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, act } from "@testing-library/react";
 import NodeLogs from "./NodeLogs";
 
+vi.mock("@/services/nodeService", async importOriginal => ({
+  ...await importOriginal<typeof import("@/services/nodeService")>(),
+  getNodeLogStream: vi.fn(),
+}));
+
 vi.mock("@/services/provisioningService", () => ({
   getProvisioningLogs: vi.fn(),
   getEC2Console:       vi.fn(),
@@ -25,8 +30,8 @@ describe("NodeLogs (AWS provisioning mode)", () => {
   });
   afterEach(() => vi.useRealTimers());
 
-  it("polls /provisioning-logs every 2s when provider=aws and state=provisioning", async () => {
-    render(<NodeLogs nodeId="n1" nodeProvider="aws" nodeState="provisioning" />);
+  it("polls /provisioning-logs every 2s when poolMode=aws and state=provisioning", async () => {
+    render(<NodeLogs nodeId="n1" poolMode="aws" nodeState="provisioning" />);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
     });
@@ -40,7 +45,7 @@ describe("NodeLogs (AWS provisioning mode)", () => {
   });
 
   it("does not poll provisioning when state='ready' (delegates to WS path)", async () => {
-    render(<NodeLogs nodeId="n1" nodeProvider="aws" nodeState="ready" />);
+    render(<NodeLogs nodeId="n1" poolMode="aws" nodeState="ready" />);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5000);
     });
@@ -51,7 +56,7 @@ describe("NodeLogs (AWS provisioning mode)", () => {
     vi.mocked(getEC2Console).mockResolvedValue({
       logs: ["[boot] cloud-init"], fetched_at: "2026-05-25T00:00:00Z",
     });
-    render(<NodeLogs nodeId="n1" nodeProvider="aws" nodeState="provisioning" />);
+    render(<NodeLogs nodeId="n1" poolMode="aws" nodeState="provisioning" />);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
     });
@@ -106,6 +111,23 @@ describe("NodeLogs — WS URL is absolute (NodeLogsWS path)", () => {
 
   afterEach(() => {
     window.WebSocket = origWS;
+  });
+
+  it("gets direct log streams from the provider without doubling the API prefix", async () => {
+    const { getNodeLogStream } = await import("@/services/nodeService");
+    vi.mocked(getNodeLogStream).mockResolvedValue({ ws_url: "/api/v1/streams/123" });
+    await act(async () => { render(<NodeLogs nodeId="n2" poolMode="direct" />); });
+    expect(getNodeLogStream).toHaveBeenCalledWith("n2");
+    expect(capturedWsUrls).toHaveLength(1);
+    expect(new URL(capturedWsUrls[0]).pathname).toBe("/api/v1/streams/123");
+  });
+
+  it("does not open a worker socket for unsupported direct log streams", async () => {
+    const { getNodeLogStream } = await import("@/services/nodeService");
+    vi.mocked(getNodeLogStream).mockResolvedValue({ supported: false });
+    await act(async () => { render(<NodeLogs nodeId="n2" poolMode="direct" />); });
+    expect(screen.getByText(/does not support live logs/)).toBeInTheDocument();
+    expect(capturedWsUrls).toHaveLength(0);
   });
 
   it("builds an absolute ws(s):// URL on mount (non-AWS path)", () => {
@@ -163,7 +185,7 @@ describe("NodeLogs — WS URL is absolute (NodeLogsWS path)", () => {
   });
 
   it("does NOT open a WS connection for AWS provisioning nodes (uses polling instead)", () => {
-    render(<NodeLogs nodeId="n1" nodeProvider="aws" nodeState="provisioning" />);
+    render(<NodeLogs nodeId="n1" poolMode="aws" nodeState="provisioning" />);
     // No WS URL should be captured — AWS provisioning uses REST polling
     expect(capturedWsUrls.length).toBe(0);
   });

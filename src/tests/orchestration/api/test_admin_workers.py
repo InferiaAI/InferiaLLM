@@ -10,21 +10,8 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from fastapi import FastAPI
 
-# Repo-wide version skew: starlette 0.35.1 still passes ``app=`` to
-# ``httpx.Client``, which httpx 0.28+ removed. Patch the httpx Client
-# constructor to drop the ``app`` kwarg for the duration of this test
-# module so the existing sync TestClient-based tests keep working.
 import httpx as _httpx
-_orig_client_init = _httpx.Client.__init__
-
-
-def _patched_client_init(self, *args, **kwargs):
-    kwargs.pop("app", None)
-    return _orig_client_init(self, *args, **kwargs)
-
-
-_httpx.Client.__init__ = _patched_client_init  # type: ignore[assignment]
-from fastapi.testclient import TestClient  # noqa: E402
+from fastapi.testclient import TestClient
 from httpx import ASGITransport  # noqa: E402
 
 from orchestration.api import admin_workers
@@ -151,7 +138,13 @@ def minted(monkeypatch):
 
 
 class TestMintToken:
-    def test_happy_path(self, app_and_deps, minted):
+    @pytest.mark.parametrize("repo, policy", [
+        ("inferia-worker", "never"),
+        ("registry.example.com/team/worker", "missing"),
+    ])
+    def test_happy_path(self, app_and_deps, minted, monkeypatch, repo, policy):
+        monkeypatch.setattr(admin_workers.settings, "worker_image", repo)
+        monkeypatch.setattr(admin_workers.settings, "worker_image_tag", "local")
         app, auth, *_ = app_and_deps
         client = TestClient(app)
         r = client.post(
@@ -167,6 +160,9 @@ class TestMintToken:
         assert data["expires_at"] > int(time.time())
         # Verify the env_snippet is multi-line with required keys.
         snippet = data["env_snippet"]
+        assert data["worker_image"] == f"{repo}:local"
+        assert f"INFERIA_WORKER_IMAGE={repo}:local\n" in snippet
+        assert f"pull_policy: {policy}\n" in data["compose_snippet"]
         for key in (
             "CONTROL_PLANE_URL=", "BOOTSTRAP_TOKEN=", "POOL_ID=",
             "INFERENCE_TOKEN=", "NODE_NAME=", "WORKER_ADVERTISE_URL=",
@@ -249,6 +245,23 @@ class TestMintToken:
 
 
 class TestListWorkers:
+    def test_last_report_is_scoped_to_the_node_and_excludes_unrelated_metadata(self, app_and_deps):
+        app, _, _, inventory, _ = app_and_deps
+        card = {"index": 0, "name": "H100", "mem_total_mib": 81560}
+        inventory.workers = [{
+            "id": NODE_ID, "gpu_total": 1, "ram_gb_total": 256, "state": "ready",
+            "metadata": {"gpu_inventory": [{**card, "private": "omit-me"}]},
+        }]
+        response = TestClient(app).get(
+            f"/v1/admin/workers/pool/{POOL_ID}",
+            headers={"X-Organization-ID": ORG, "Authorization": "Bearer deployment:read"},
+        )
+        worker, = response.json()["workers"]
+        assert worker["connected"] is False
+        assert worker["last_reported_gpus"] == [card]
+        assert worker["allocatable"]["memory_gb"] == "256"
+        assert "omit-me" not in response.text
+
     def test_returns_workers_with_connection_state(self, app_and_deps):
         app, _auth, registry, inventory, _pool = app_and_deps
         inventory.workers = [
@@ -739,3 +752,13 @@ class TestNodeMetrics:
             headers={"X-Organization-ID": ORG, "Authorization": "Bearer some:other"},
         )
         assert r.status_code == 403
+
+
+def test_generated_worker_public_url_wins_over_legacy_environment(monkeypatch):
+    from orchestration.config import Settings
+
+    monkeypatch.setenv("CONTROL_PLANE_EXTERNAL_URL", "https://old.example.com/api")
+    monkeypatch.delenv("INFERIA_CONTROL_PLANE_EXTERNAL_URL", raising=False)
+    assert Settings(_env_file=None).control_plane_external_url == "https://old.example.com/api"
+    monkeypatch.setenv("INFERIA_CONTROL_PLANE_EXTERNAL_URL", "https://new.example.com/api")
+    assert Settings(_env_file=None).control_plane_external_url == "https://new.example.com/api"

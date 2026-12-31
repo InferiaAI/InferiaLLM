@@ -11,8 +11,7 @@
  *     summary using the catalog's price_per_hour (not the GCP fallback).
  *   - Selecting an AWS CPU instance hides the GPU Count selector.
  *   - Selecting an AWS GPU instance shows the GPU Count selector.
- *   - The selector + catalog render ONLY for AWS — GCP shows the legacy
- *     gcpGpuTypes button grid with its own region button grid.
+ *   - AWS discovery runs only for AWS. Other clusters accept provider-specific zone and machine names.
  *
  * Strategy:
  *   - Mount NewPool with auth + react-query providers stubbed.
@@ -94,11 +93,23 @@ const CATALOG_FIXTURE = {
 // Mocks
 // ---------------------------------------------------------------------------
 
-// The compute API only needs to answer two GETs:
-//   - /inventory/providers (returns aws + gcp)
-//   - /deployment/provider/resources?provider=aws (we never reach the next
-//     step that consumes this, but the effect calls it, so stub it.)
-// All other calls (createpool) must NOT be invoked by our tests.
+const amazon = {
+    adapter_type: "cloud", pool_mode: "aws", credential_mode: "managed",
+    display_name: "Amazon Web Services", description: "EC2 instances",
+    capabilities: { supports_cluster_mode: true, pricing_model: "fixed" },
+};
+const google = {
+    ...amazon, pool_mode: "cluster", credential_mode: "operator", display_name: "Google Cloud", description: "GCE instances",
+};
+const worker = {
+    adapter_type: "on_prem", pool_mode: "worker", credential_mode: "none",
+    display_name: "Self-hosted", description: "Bring an existing host.", capabilities: {},
+};
+const external = {
+    adapter_type: "cloud", pool_mode: "direct", credential_mode: "operator",
+    display_name: "Private fabric", description: "GPU capacity in our datacenter.", capabilities: {},
+};
+
 const computeApiGet = vi.fn();
 const computeApiPost = vi.fn();
 vi.mock("@/lib/api", () => ({
@@ -110,9 +121,7 @@ vi.mock("@/lib/api", () => ({
 vi.mock("@/services/configService", () => ({
     ConfigService: {
         getProviderConfig: vi.fn().mockResolvedValue({
-            // Both providers fully credentialed so they show on Step 1.
-            cloud: { aws: { access_key_id: "AKIA…" }, gcp: { project_id: "demo" } },
-            depin: {},
+            cloud: { aws: { access_key_id: "AKIA…", secret_access_key: "********" } },
         }),
         listProviderCredentials: vi.fn().mockResolvedValue([]),
         // Return fallback:true so the static awsRegions list is used,
@@ -136,18 +145,20 @@ vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 // Helpers
 // ---------------------------------------------------------------------------
 
-import NewPool, { sortResourcesByAvailability, getOnlineNodeCount } from "./NewPool";
+import NewPool from "./NewPool";
+import { type ComputeResource, sortResourcesByAvailability, getOnlineNodeCount } from "./poolRequest";
 import { ConfigService } from "@/services/configService";
 
-function renderNewPool() {
+function renderNewPool(search = "", cached = false) {
     // Disable retries so failures surface immediately and gcTime=0 so cached
     // queries from one test don't bleed into the next.
     const qc = new QueryClient({
         defaultOptions: { queries: { retry: false, gcTime: 0 } },
     });
+    if (cached) qc.setQueryData(["registeredProviders"], [{ ...amazon, id: "aws" }]);
     return render(
         <QueryClientProvider client={qc}>
-            <MemoryRouter initialEntries={["/dashboard/compute/new"]}>
+            <MemoryRouter initialEntries={["/dashboard/compute/pools/new" + search]}>
                 <NewPool />
             </MemoryRouter>
         </QueryClientProvider>,
@@ -161,11 +172,7 @@ function renderNewPool() {
 async function gotoStep2(provider: "aws" | "gcp") {
     const user = userEvent.setup();
     renderNewPool();
-    // Wait until the provider grid is rendered (no more loading state).
-    // The card title comes from the API-list builder which capitalises
-    // the provider id and appends "Network" — so the AWS card is
-    // "Aws Network" and GCP is "Gcp Network".
-    const titleRe = provider === "aws" ? /Aws Network/i : /Gcp Network/i;
+    const titleRe = provider === "aws" ? /Amazon Web Services/i : /Google Cloud/i;
     const providerBtn = await screen.findByRole("button", { name: titleRe });
     await user.click(providerBtn);
     // Step 2 cluster block always has the "Configuration" header.
@@ -208,8 +215,8 @@ beforeEach(() => {
             return Promise.resolve({
                 data: {
                     providers: {
-                        aws: { adapter_type: "cloud", capabilities: { supports_cluster_mode: true, pricing_model: "fixed" } },
-                        gcp: { adapter_type: "cloud", capabilities: { supports_cluster_mode: true, pricing_model: "fixed" } },
+                        aws: amazon,
+                        gcp: google,
                     },
                 },
             });
@@ -321,24 +328,13 @@ describe("AWS InstanceDropdown (GPU-first flat list, no tier tabs)", () => {
         const user = await gotoStep2("aws");
         await waitFor(() => screen.getByTestId("instance-dropdown-trigger"));
 
-        // Step 1: select a GPU instance
-        await selectInstanceFromDropdown(user, "g5.xlarge");
-
-        // GPU Count selector should be visible
-        const gpuCountBlock = screen.getByTestId("gpu-count");
-        expect(gpuCountBlock).toBeInTheDocument();
-
-        // Step 2: set GPU count to 4
-        const btn4 = within(gpuCountBlock).getByRole("button", { name: /^4x$/i });
-        await user.click(btn4);
-
-        // Confirm the 4x button is active (has the selected class)
-        // and the Summary label would show 4x if a region were selected.
-        // We verify state indirectly via the cost summary — select a region too.
+        await selectInstanceFromDropdown(user, "g5.12xlarge");
+        expect(screen.getByTestId("gpu-count")).toHaveTextContent("GPUs per instance: 4");
         selectAwsRegion("us-east-1");
-        await screen.findByText(/Summary: 4x g5\.xlarge/i);
+        await screen.findByText(/Summary: 1x g5\.12xlarge/i);
+        expect(screen.getByText(/Estimated: \$5\.67\/hr/i)).toBeInTheDocument();
 
-        // Step 3: now select a CPU instance from the same dropdown
+        // Select a CPU instance from the same dropdown.
         await selectInstanceFromDropdown(user, "c6i.xlarge");
 
         // GPU Count selector must now be hidden (CPU instance)
@@ -430,7 +426,7 @@ describe("AWS InstanceDropdown (GPU-first flat list, no tier tabs)", () => {
         expect(names.indexOf("g5.12xlarge")).toBeLessThan(names.indexOf("p4d.24xlarge")); // 48 < 96
     });
 
-    it("renders the tier selector ONLY for AWS — GCP shows the legacy gcpGpuTypes grid, no dropdown", async () => {
+    it("keeps AWS discovery disabled for Google Cloud clusters", async () => {
         await gotoStep2("gcp");
 
         // No tier selector
@@ -438,11 +434,9 @@ describe("AWS InstanceDropdown (GPU-first flat list, no tier tabs)", () => {
         // No instance dropdown for GCP
         expect(screen.queryByTestId("instance-dropdown")).not.toBeInTheDocument();
 
-        // The original gcpGpuTypes labels are present (H100 / A100 / L4 / T4 / V100)
-        expect(screen.getAllByText(/H100/).length).toBeGreaterThan(0);
-        expect(screen.getAllByText(/A100/).length).toBeGreaterThan(0);
-        expect(screen.getAllByText(/V100/).length).toBeGreaterThan(0);
-
+        expect(screen.getByLabelText("Machine type")).toBeInTheDocument();
+        expect(ConfigService.listAwsRegions).not.toHaveBeenCalled();
+        expect(computeApiGet).toHaveBeenCalledTimes(1);
         // GPU Count selector visible on GCP (cluster path, non-CPU)
         expect(screen.getByTestId("gpu-count")).toBeInTheDocument();
     });
@@ -476,8 +470,8 @@ describe("AWS InstanceDropdown (GPU-first flat list, no tier tabs)", () => {
                 return Promise.resolve({
                     data: {
                         providers: {
-                            aws: { adapter_type: "cloud", capabilities: { supports_cluster_mode: true, pricing_model: "fixed" } },
-                            gcp: { adapter_type: "cloud", capabilities: { supports_cluster_mode: true, pricing_model: "fixed" } },
+                            aws: amazon,
+                            gcp: google,
                         },
                     },
                 });
@@ -513,14 +507,14 @@ describe("AWS InstanceDropdown (GPU-first flat list, no tier tabs)", () => {
 
     it("instance dropdown is disabled while catalog is loading", async () => {
         // Override to delay the catalog response
-        let resolveHook: (v: any) => void;
+        let resolveHook: (v: { data: typeof CATALOG_FIXTURE }) => void;
         const catalogPromise = new Promise((res) => { resolveHook = res; });
         computeApiGet.mockImplementation((url: string) => {
             if (url.includes("/inventory/providers")) {
                 return Promise.resolve({
                     data: {
                         providers: {
-                            aws: { adapter_type: "cloud", capabilities: { supports_cluster_mode: true, pricing_model: "fixed" } },
+                            aws: amazon,
                         },
                     },
                 });
@@ -578,15 +572,15 @@ describe("AWS region selector (native <select>)", () => {
         );
     });
 
-    it("GCP pool still offers GCP region codes (us-central1) as buttons — not a <select>", async () => {
-        await gotoStep2("gcp");
-        await screen.findByText(/Select Region/i);
-
-        // No aws-region-select for GCP
+    it("accepts provider-specific zone and machine identifiers for clusters", async () => {
+        const user = await gotoStep2("gcp");
         expect(screen.queryByTestId("aws-region-select")).not.toBeInTheDocument();
-
-        // The GCP region buttons are still there
-        expect(screen.getByText("us-central1")).toBeInTheDocument();
+        await user.type(screen.getByLabelText("Machine type"), "a2-highgpu-1g");
+        expect(screen.getByRole("button", { name: "Continue" })).toBeDisabled();
+        await user.type(screen.getByLabelText("Region or zone"), "us-central1-a");
+        await user.click(screen.getByRole("button", { name: "Continue" }));
+        expect(screen.getByText("us-central1-a")).toBeInTheDocument();
+        expect(screen.getByText("a2-highgpu-1g")).toBeInTheDocument();
     });
 
     it("region is required: submit guard fires when AWS region is missing", async () => {
@@ -611,16 +605,8 @@ describe("AWS region selector (native <select>)", () => {
 });
 
 // ---------------------------------------------------------------------------
-// T10: Nosana market selector UX (node counts + scroll + availability sort)
-// ---------------------------------------------------------------------------
-//
-// Strategy: pure-helper unit tests for sortResourcesByAvailability and
-// getOnlineNodeCount, plus component-level render tests for the badge and
-// empty-network banner. Component tests navigate to the DePIN (nosana) path
-// using fireEvent (NOT userEvent under fake timers — see project gotchas).
-
-// Nosana market fixtures with varying online_nodes
-const NOSANA_MARKET_WITH_NODES = {
+// Resource discovery works with any registered direct adapter.
+const ONLINE_RESOURCE = {
     provider_resource_id: "market-gpu-a",
     gpu_type: "RTX 3090",
     gpu_memory_gb: 24,
@@ -628,10 +614,10 @@ const NOSANA_MARKET_WITH_NODES = {
     ram_gb: 32,
     price_per_hour: 0.10,
     online_nodes: 3,
-    metadata: { online_nodes: 3, market_address: "addr-a" },
+    metadata: { online_nodes: 3 },
 };
 
-const NOSANA_MARKET_ZERO_NODES = {
+const OFFLINE_RESOURCE = {
     provider_resource_id: "market-gpu-b",
     gpu_type: "RTX 3090",
     gpu_memory_gb: 24,
@@ -639,7 +625,7 @@ const NOSANA_MARKET_ZERO_NODES = {
     ram_gb: 32,
     price_per_hour: 0.08,
     online_nodes: 0,
-    metadata: { online_nodes: 0, market_address: "addr-b" },
+    metadata: { online_nodes: 0 },
 };
 
 const AWS_RESOURCE_NO_ONLINE_NODES = {
@@ -654,11 +640,11 @@ const AWS_RESOURCE_NO_ONLINE_NODES = {
 
 describe("getOnlineNodeCount helper", () => {
     it("returns online_nodes from top-level field when present", () => {
-        expect(getOnlineNodeCount(NOSANA_MARKET_WITH_NODES)).toBe(3);
+        expect(getOnlineNodeCount(ONLINE_RESOURCE)).toBe(3);
     });
 
     it("falls back to metadata.online_nodes when top-level is absent", () => {
-        const res = { ...NOSANA_MARKET_WITH_NODES };
+        const res = { ...ONLINE_RESOURCE };
         const resWithoutTop = { ...res, online_nodes: undefined };
         expect(getOnlineNodeCount(resWithoutTop)).toBe(3);
     });
@@ -668,12 +654,12 @@ describe("getOnlineNodeCount helper", () => {
     });
 
     it("returns 0 for a zero-node market", () => {
-        expect(getOnlineNodeCount(NOSANA_MARKET_ZERO_NODES)).toBe(0);
+        expect(getOnlineNodeCount(OFFLINE_RESOURCE)).toBe(0);
     });
 });
 
 describe("sortResourcesByAvailability helper", () => {
-    const resources = [NOSANA_MARKET_ZERO_NODES, NOSANA_MARKET_WITH_NODES];
+    const resources = [OFFLINE_RESOURCE, ONLINE_RESOURCE];
 
     it("places markets with online_nodes > 0 before zero-node markets regardless of sortBy", () => {
         const sorted = sortResourcesByAvailability(resources, "price_asc");
@@ -682,31 +668,31 @@ describe("sortResourcesByAvailability helper", () => {
     });
 
     it("within available group sorts by price_asc correctly", () => {
-        const highPrice = { ...NOSANA_MARKET_WITH_NODES, provider_resource_id: "m-hi", price_per_hour: 0.20, online_nodes: 5 };
-        const lowPrice = { ...NOSANA_MARKET_WITH_NODES, provider_resource_id: "m-lo", price_per_hour: 0.10, online_nodes: 2 };
+        const highPrice = { ...ONLINE_RESOURCE, provider_resource_id: "m-hi", price_per_hour: 0.20, online_nodes: 5 };
+        const lowPrice = { ...ONLINE_RESOURCE, provider_resource_id: "m-lo", price_per_hour: 0.10, online_nodes: 2 };
         const sorted = sortResourcesByAvailability([highPrice, lowPrice], "price_asc");
         expect(sorted[0].provider_resource_id).toBe("m-lo");
         expect(sorted[1].provider_resource_id).toBe("m-hi");
     });
 
     it("within available group sorts by price_desc correctly", () => {
-        const highPrice = { ...NOSANA_MARKET_WITH_NODES, provider_resource_id: "m-hi", price_per_hour: 0.20, online_nodes: 5 };
-        const lowPrice = { ...NOSANA_MARKET_WITH_NODES, provider_resource_id: "m-lo", price_per_hour: 0.10, online_nodes: 2 };
+        const highPrice = { ...ONLINE_RESOURCE, provider_resource_id: "m-hi", price_per_hour: 0.20, online_nodes: 5 };
+        const lowPrice = { ...ONLINE_RESOURCE, provider_resource_id: "m-lo", price_per_hour: 0.10, online_nodes: 2 };
         const sorted = sortResourcesByAvailability([highPrice, lowPrice], "price_desc");
         expect(sorted[0].provider_resource_id).toBe("m-hi");
         expect(sorted[1].provider_resource_id).toBe("m-lo");
     });
 
     it("within available group sorts by memory correctly", () => {
-        const big = { ...NOSANA_MARKET_WITH_NODES, provider_resource_id: "m-big", gpu_memory_gb: 80, online_nodes: 2 };
-        const small = { ...NOSANA_MARKET_WITH_NODES, provider_resource_id: "m-small", gpu_memory_gb: 24, online_nodes: 2 };
+        const big = { ...ONLINE_RESOURCE, provider_resource_id: "m-big", gpu_memory_gb: 80, online_nodes: 2 };
+        const small = { ...ONLINE_RESOURCE, provider_resource_id: "m-small", gpu_memory_gb: 24, online_nodes: 2 };
         const sorted = sortResourcesByAvailability([small, big], "memory");
         expect(sorted[0].provider_resource_id).toBe("m-big"); // 80 > 24
     });
 
     it("zero-node markets among themselves are sorted by sortBy (price_asc)", () => {
-        const z1 = { ...NOSANA_MARKET_ZERO_NODES, provider_resource_id: "z-hi", price_per_hour: 0.20 };
-        const z2 = { ...NOSANA_MARKET_ZERO_NODES, provider_resource_id: "z-lo", price_per_hour: 0.05 };
+        const z1 = { ...OFFLINE_RESOURCE, provider_resource_id: "z-hi", price_per_hour: 0.20 };
+        const z2 = { ...OFFLINE_RESOURCE, provider_resource_id: "z-lo", price_per_hour: 0.05 };
         const sorted = sortResourcesByAvailability([z1, z2], "price_asc");
         expect(sorted[0].provider_resource_id).toBe("z-lo");
     });
@@ -714,167 +700,92 @@ describe("sortResourcesByAvailability helper", () => {
     it("availability sort: non-DePIN resource (no online_nodes) stays stable", () => {
         // Resources without online_nodes field are treated as 0 for availability
         // but AWS resources won't appear in the DePIN grid anyway
-        const sorted = sortResourcesByAvailability([AWS_RESOURCE_NO_ONLINE_NODES, NOSANA_MARKET_WITH_NODES], "price_asc");
-        // NOSANA_MARKET_WITH_NODES has online_nodes=3 → comes first
+        const sorted = sortResourcesByAvailability([AWS_RESOURCE_NO_ONLINE_NODES, ONLINE_RESOURCE], "price_asc");
+        // ONLINE_RESOURCE has online_nodes=3 → comes first
         expect(sorted[0].provider_resource_id).toBe("market-gpu-a");
     });
 });
 
 // ---------------------------------------------------------------------------
-// Component-level tests for badge + empty-network banner.
-// These tests use the Nosana provider path (DePIN, non-cluster).
-// We wire computeApiGet to return nosana as a depin provider and stub the
-// resources endpoint to return our fixture markets.
-// ---------------------------------------------------------------------------
-
-/**
- * Navigate to Step 2 for a nosana DePIN provider and return once the
- * resource grid is visible.
- */
-async function gotoNosanaStep2(resources: any[]) {
-    // Override computeApiGet for this test to return nosana as a provider
+async function openResourceList(resources: ComputeResource[]) {
     computeApiGet.mockImplementation((url: string) => {
-        if (url.includes("/inventory/providers")) {
-            return Promise.resolve({
-                data: {
-                    providers: {
-                        nosana: {
-                            adapter_type: "depin",
-                            capabilities: { supports_cluster_mode: false },
-                        },
-                    },
-                },
-            });
+        if (url === "/inventory/providers") {
+            return Promise.resolve({ data: { providers: { lab: {
+                adapter_type: "on_prem", pool_mode: "direct", credential_mode: "none",
+                display_name: "Lab servers", description: "Local compute", capabilities: {},
+            } } } });
         }
-        if (url.includes("/deployment/provider/resources")) {
+        if (url === "/deployment/provider/resources?provider=lab") {
             return Promise.resolve({ data: { resources } });
         }
-        if (url.includes("/providers/aws/instance-catalog")) {
-            return Promise.resolve({ data: { normal_gpu: [], heavy_gpu: [], cpu: [] } });
-        }
-        return Promise.resolve({ data: {} });
+        throw new Error("Unexpected provider request");
     });
-
-    // Override ConfigService so nosana appears as "configured" (has an api_key)
-    (ConfigService.getProviderConfig as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
-        cloud: {},
-        depin: { nosana: { api_key: "test-key" } },
-    });
-
     renderNewPool();
-
-    // Step 1: wait for the Nosana Network provider card to appear
-    const nosanaBtn = await screen.findByRole("button", { name: /Nosana Network/i });
-    fireEvent.click(nosanaBtn);
-
-    // Step 2: wait for the resource grid to appear
-    // The resource cards are rendered after loading completes
+    fireEvent.click(await screen.findByRole("button", { name: /Lab servers/i }));
     await waitFor(() => {
         expect(screen.queryByText(/Loading available resources/i)).not.toBeInTheDocument();
     });
+    expect(ConfigService.getProviderConfig).not.toHaveBeenCalled();
+    expect(ConfigService.listProviderCredentials).not.toHaveBeenCalled();
 }
 
-describe("Nosana market selector UX (T10)", () => {
-    it("shows online-node badge on DePIN resource cards — green for >0, muted for 0", async () => {
-        await gotoNosanaStep2([NOSANA_MARKET_WITH_NODES, NOSANA_MARKET_ZERO_NODES]);
-
-        // The market with 3 online nodes should show "3 online" badge
-        expect(screen.getByText(/3 online/i)).toBeInTheDocument();
-        // The market with 0 online nodes should show "0 online" or similar
-        expect(screen.getByText(/0 online|No operators/i)).toBeInTheDocument();
+describe("Resource discovery", () => {
+    it("shows counts only when the provider reports them", async () => {
+        await openResourceList([ONLINE_RESOURCE, OFFLINE_RESOURCE, { provider_resource_id: "unknown" }]);
+        expect(screen.getByText("3 online")).toBeInTheDocument();
+        expect(screen.getByText("0 online")).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: /unknown/ })).not.toHaveTextContent("online");
     });
 
-    it("does NOT show online-node badge for AWS resources (no online_nodes field)", async () => {
-        // Override to return aws as cluster provider
-        computeApiGet.mockImplementation((url: string) => {
-            if (url.includes("/inventory/providers")) {
-                return Promise.resolve({
-                    data: {
-                        providers: {
-                            aws: {
-                                adapter_type: "cloud",
-                                capabilities: { supports_cluster_mode: true },
-                            },
-                        },
-                    },
-                });
-            }
-            if (url.includes("/providers/aws/instance-catalog")) {
-                return Promise.resolve({ data: { normal_gpu: [], heavy_gpu: [], cpu: [] } });
-            }
-            return Promise.resolve({ data: { resources: [] } });
-        });
-
-        renderNewPool();
-        const awsBtn = await screen.findByRole("button", { name: /Aws Network/i });
-        fireEvent.click(awsBtn);
-
-        await waitFor(() => {
-            expect(screen.queryByText(/Loading available resources/i)).not.toBeInTheDocument();
-        });
-
-        // No online-node badge should appear since no DePIN resources
-        expect(screen.queryByText(/\d+ online/i)).not.toBeInTheDocument();
-        expect(screen.queryByText(/operators online/i)).not.toBeInTheDocument();
+    it("does not infer unavailable capacity from an unknown count", async () => {
+        await openResourceList([OFFLINE_RESOURCE, { provider_resource_id: "unknown" }]);
+        expect(screen.queryByText(/No nodes are online/)).not.toBeInTheDocument();
     });
 
-    it("market with online_nodes > 0 appears before 0-node market in the DOM (availability-first sort)", async () => {
-        // Zero-node market has LOWER price (0.08 < 0.10) so price_asc would put it first
-        // But availability sort must override and put the 3-node market first
-        await gotoNosanaStep2([NOSANA_MARKET_ZERO_NODES, NOSANA_MARKET_WITH_NODES]);
-
-        const cards = screen.getAllByRole("button", { name: /market-gpu/i });
-        // There should be at least 2 resource cards
-        expect(cards.length).toBeGreaterThanOrEqual(2);
-
-        // The first card should be market-gpu-a (3 nodes), not market-gpu-b (0 nodes)
-        expect(cards[0].textContent).toContain("market-gpu-a");
+    it("lists online resources first even when their price is higher", async () => {
+        await openResourceList([OFFLINE_RESOURCE, ONLINE_RESOURCE]);
+        const rows = screen.getAllByRole("button", { name: /market-gpu/i });
+        expect(rows[0]).toHaveTextContent("market-gpu-a");
+        expect(rows[1]).toHaveTextContent("market-gpu-b");
     });
 
-    it("shows empty-network banner when ALL markets have online_nodes === 0", async () => {
-        const allZero = [
-            { ...NOSANA_MARKET_ZERO_NODES, provider_resource_id: "market-zero-1" },
-            { ...NOSANA_MARKET_ZERO_NODES, provider_resource_id: "market-zero-2" },
-        ];
-        await gotoNosanaStep2(allZero);
-
-        // The empty-network banner should appear
-        expect(
-            screen.getByText(/counts are approximate.*Nosana queues a deployment/i)
-        ).toBeInTheDocument();
+    it("shows a capacity warning if every resource reports zero nodes", async () => {
+        await openResourceList([OFFLINE_RESOURCE]);
+        expect(screen.getByRole("status")).toHaveTextContent(/No nodes are online/);
     });
 
-    it("does NOT show empty-network banner when at least one market has online_nodes > 0", async () => {
-        await gotoNosanaStep2([NOSANA_MARKET_WITH_NODES, NOSANA_MARKET_ZERO_NODES]);
-
-        // Banner must NOT appear
-        expect(
-            screen.queryByText(/counts are approximate.*Nosana queues a deployment/i)
-        ).not.toBeInTheDocument();
+    it("allows filtering by hardware offered in the catalog and clears a hidden selection", async () => {
+        await openResourceList([
+            { ...ONLINE_RESOURCE, gpu_vendor: "amd" },
+            { provider_resource_id: "local-cpu", gpu_type: null },
+        ]);
+        const hardware = screen.getByRole("combobox", { name: "Hardware" });
+        expect(within(hardware).getByText("AMD")).toBeInTheDocument();
+        expect(within(hardware).queryByText("NVIDIA")).not.toBeInTheDocument();
+        fireEvent.click(screen.getByRole("button", { name: /market-gpu-a/ }));
+        const next = screen.getByRole("button", { name: "Continue" });
+        expect(next).toBeEnabled();
+        fireEvent.change(hardware, { target: { value: "CPU" } });
+        expect(next).toBeDisabled();
+        expect(screen.queryByText("market-gpu-a")).not.toBeInTheDocument();
+        expect(screen.getByText("local-cpu")).toBeInTheDocument();
     });
 
-    it("does NOT show empty-network banner when resource list is empty (not loaded yet)", async () => {
-        await gotoNosanaStep2([]);
-
-        // Empty list — not all-zero (list is empty), so no banner
-        expect(
-            screen.queryByText(/counts are approximate.*Nosana queues a deployment/i)
-        ).not.toBeInTheDocument();
+    it("distinguishes empty discovery from an offline pool", async () => {
+        await openResourceList([]);
+        expect(screen.getByText(/no resources available/i)).toBeInTheDocument();
+        expect(screen.queryByText(/No nodes are online/)).not.toBeInTheDocument();
     });
 });
-
-// ---------------------------------------------------------------------------
-// NEW TESTS (T10 additions)
-// ---------------------------------------------------------------------------
 
 describe("sortResourcesByAvailability: availability tiebreak by price_asc", () => {
     it("same-tier (all online_nodes>0) resources are ordered price ascending as tiebreak; 0-node resource still ranks last", () => {
         // Three resources all with online_nodes > 0, different prices (descending order)
-        const highPrice = { ...NOSANA_MARKET_WITH_NODES, provider_resource_id: "m-hi", price_per_hour: 0.30, online_nodes: 1 };
-        const midPrice  = { ...NOSANA_MARKET_WITH_NODES, provider_resource_id: "m-mid", price_per_hour: 0.20, online_nodes: 2 };
-        const lowPrice  = { ...NOSANA_MARKET_WITH_NODES, provider_resource_id: "m-lo", price_per_hour: 0.10, online_nodes: 5 };
+        const highPrice = { ...ONLINE_RESOURCE, provider_resource_id: "m-hi", price_per_hour: 0.30, online_nodes: 1 };
+        const midPrice  = { ...ONLINE_RESOURCE, provider_resource_id: "m-mid", price_per_hour: 0.20, online_nodes: 2 };
+        const lowPrice  = { ...ONLINE_RESOURCE, provider_resource_id: "m-lo", price_per_hour: 0.10, online_nodes: 5 };
         // Zero-node resource — cheapest price but must always rank last
-        const zeroNode  = { ...NOSANA_MARKET_ZERO_NODES, provider_resource_id: "m-zero", price_per_hour: 0.01, online_nodes: 0 };
+        const zeroNode  = { ...OFFLINE_RESOURCE, provider_resource_id: "m-zero", price_per_hour: 0.01, online_nodes: 0 };
 
         const sorted = sortResourcesByAvailability([highPrice, zeroNode, midPrice, lowPrice], "availability");
 
@@ -887,18 +798,18 @@ describe("sortResourcesByAvailability: availability tiebreak by price_asc", () =
     });
 });
 
-describe("Nosana market selector UX: empty-network banner non-blocking", () => {
+describe("Resource selection: empty-network banner non-blocking", () => {
     it("shows empty-network banner AND Continue is enabled after selecting a card from an all-zero market list", async () => {
         // All markets have zero online nodes
         const allZeroMarkets = [
-            { ...NOSANA_MARKET_ZERO_NODES, provider_resource_id: "zero-mkt-1" },
-            { ...NOSANA_MARKET_ZERO_NODES, provider_resource_id: "zero-mkt-2" },
+            { ...OFFLINE_RESOURCE, provider_resource_id: "zero-mkt-1" },
+            { ...OFFLINE_RESOURCE, provider_resource_id: "zero-mkt-2" },
         ];
-        await gotoNosanaStep2(allZeroMarkets);
+        await openResourceList(allZeroMarkets);
 
         // Banner must be present (all-zero case)
         expect(
-            screen.getByText(/counts are approximate.*Nosana queues a deployment/i)
+            screen.getByText(/No nodes are online/i)
         ).toBeInTheDocument();
 
         // Continue button starts disabled (no resource selected yet)
@@ -915,22 +826,16 @@ describe("Nosana market selector UX: empty-network banner non-blocking", () => {
     });
 });
 
-describe("Nosana market selector UX: availability sort <select> reorders DOM", () => {
+describe("Resource selection: availability sort <select> reorders DOM", () => {
     it("changing sort select to 'availability' puts the 3-node market before the 0-node market in DOM order", async () => {
         // Set up: zero-node market has LOWER price (0.08) so price_asc would put it first.
         // Switch to 'availability' sort and assert online market comes first.
-        await gotoNosanaStep2([NOSANA_MARKET_ZERO_NODES, NOSANA_MARKET_WITH_NODES]);
+        await openResourceList([OFFLINE_RESOURCE, ONLINE_RESOURCE]);
 
         // Locate the sort <select> — ResourceFilter renders two selects; the sort
         // select is the one that contains the "availability" option.
         const selects = screen.getAllByRole("combobox");
-        const sortSelect = selects.find(
-            (s) => s.querySelector
-                ? Array.from((s as HTMLSelectElement).options ?? []).some(
-                      (o: HTMLOptionElement) => o.value === "availability"
-                  )
-                : false
-        );
+        const sortSelect = selects.find(s => s.querySelector('option[value="availability"]'));
         expect(sortSelect).toBeDefined();
 
         // Switch sort to "availability"
@@ -941,5 +846,164 @@ describe("Nosana market selector UX: availability sort <select> reorders DOM", (
         expect(cards.length).toBeGreaterThanOrEqual(2);
         expect(cards[0].textContent).toContain("market-gpu-a"); // 3 online nodes
         expect(cards[1].textContent).toContain("market-gpu-b"); // 0 online nodes
+    });
+});
+
+describe("Enabled compute providers", () => {
+    it("uses a requested enabled provider and allows going back to the catalog", async () => {
+        computeApiGet.mockResolvedValue({ data: { providers: { worker, aws: amazon } } });
+        renderNewPool("?provider=worker");
+        await screen.findByText("Self-hosted pool");
+        expect(ConfigService.getProviderConfig).not.toHaveBeenCalled();
+        fireEvent.click(screen.getByRole("button", { name: "Back" }));
+        expect(await screen.findByRole("button", { name: /Self-hosted/ })).toBeInTheDocument();
+    });
+
+    it("requires an enabled provider before opening a setup link", async () => {
+        computeApiGet.mockResolvedValue({ data: { providers: { worker } } });
+        renderNewPool("?provider=aws", true);
+        expect(await screen.findByRole("alert")).toHaveTextContent("no longer available");
+        expect(screen.queryByText("Create pool")).toBeNull();
+        expect(computeApiGet).toHaveBeenCalledTimes(1);
+        expect(ConfigService.getProviderConfig).not.toHaveBeenCalled();
+    });
+
+    it.each(["?provider=worker&provider=other", "?provider=..%2Fworker"])("ignores ambiguous or invalid selection %s", async search => {
+        computeApiGet.mockResolvedValue({ data: { providers: { worker } } });
+        renderNewPool(search);
+        expect(await screen.findByRole("button", { name: /Self-hosted/ })).toBeInTheDocument();
+    });
+
+    it("asks for one operator-approved endpoint ID, without fake GPU sizing or a second optional ID", async () => {
+        const service = { ...external, display_name: "Managed endpoints", capabilities: { features: { existing_endpoint: true } } };
+        computeApiGet.mockResolvedValueOnce({ data: { providers: { services: service } } });
+        renderNewPool("?provider=services");
+        const field = await screen.findByLabelText("Resource ID");
+        expect(screen.getByText("INFERIA_ENDPOINTS_FILE")).toBeInTheDocument();
+        expect(screen.queryByLabelText("Resource ID (optional)")).toBeNull();
+        expect(screen.queryByLabelText("Number of GPUs")).toBeNull();
+        const next = screen.getByRole("button", { name: "Continue" });
+        expect(next).toBeDisabled();
+        fireEvent.change(field, { target: { value: "https://internal.example/path" } });
+        expect(next).toBeDisabled();
+        fireEvent.change(field, { target: { value: "rack-1" } });
+        fireEvent.click(next);
+        expect(screen.getByText("rack-1")).toBeInTheDocument();
+        expect(screen.queryByText(/GPUs|GPU or machine type|Max nodes/)).toBeNull();
+        fireEvent.change(screen.getByLabelText("Pool name"), { target: { value: "endpoint" } });
+        fireEvent.click(screen.getByRole("button", { name: "Create pool" }));
+        expect(computeApiPost).toHaveBeenCalledWith("/deployment/createpool", expect.objectContaining({
+            provider: "services", provider_pool_id: "rack-1", allowed_gpu_types: ["rack-1"],
+        }));
+        expect(ConfigService.getProviderConfig).not.toHaveBeenCalled();
+    });
+
+    it("fails closed if discovery fails and retries without guessing providers", async () => {
+        computeApiGet.mockRejectedValueOnce(new Error("unavailable"))
+            .mockResolvedValueOnce({ data: { providers: { worker, on_prem: worker } } });
+        renderNewPool();
+        expect(await screen.findByRole("alert")).toHaveTextContent("Could not load enabled providers");
+        expect(screen.getAllByRole("button")).toHaveLength(1);
+        fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+        expect(await screen.findAllByRole("button", { name: /Self-hosted/ })).toHaveLength(1);
+        expect(ConfigService.getProviderConfig).not.toHaveBeenCalled();
+    });
+
+    it("creates a worker pool with no cloud or credential requests", async () => {
+        computeApiGet.mockResolvedValueOnce({ data: { providers: { worker } } });
+        renderNewPool();
+        const provider = await screen.findByRole("button", { name: /Self-hosted/ });
+        expect(screen.queryByText("Manage provider credentials")).not.toBeInTheDocument();
+        expect(screen.queryByText("Amazon Web Services")).not.toBeInTheDocument();
+        fireEvent.click(provider);
+        fireEvent.change(screen.getByLabelText("Pool name"), { target: { value: "dc1" } });
+        fireEvent.change(screen.getByLabelText("Region (optional)"), { target: { value: " dc-west " } });
+        const limit = screen.getByLabelText("Max nodes (optional)");
+        const submit = screen.getByRole("button", { name: "Create pool" });
+        const gpus = screen.getByLabelText("Maximum GPUs per model copy");
+        for (const invalid of ["", "0", "257"]) {
+            fireEvent.change(gpus, { target: { value: invalid } });
+            expect(submit).toBeDisabled();
+        }
+        fireEvent.change(gpus, { target: { value: "4" } });
+        for (const invalid of ["0", "-1", "1.5", "4e", "2147483648", "9007199254740992"]) {
+            fireEvent.change(limit, { target: { value: invalid } });
+            expect(submit).toBeDisabled();
+        }
+        fireEvent.change(limit, { target: { value: "6" } });
+        fireEvent.click(submit);
+        expect(computeApiPost).toHaveBeenCalledWith("/deployment/createpool", expect.objectContaining({
+            pool_name: "dc1", provider: "on_prem", provider_pool_id: "worker:dc1",
+            max_nodes: 6, gpu_count: 4, region_constraint: ["dc-west"],
+            allowed_gpu_types: ["any"], metadata: { agent_kind: "worker" },
+        }));
+        expect(computeApiGet).toHaveBeenCalledTimes(1);
+        expect(ConfigService.getProviderConfig).not.toHaveBeenCalled();
+        expect(ConfigService.listProviderCredentials).not.toHaveBeenCalled();
+    });
+
+    it("uses existing workers for a credentialless cluster and preserves its provider ID", async () => {
+        const cluster = { ...google, credential_mode: "none" };
+        computeApiGet.mockResolvedValueOnce({ data: { providers: { gcp: cluster } } });
+        renderNewPool();
+        fireEvent.click(await screen.findByRole("button", { name: /Google Cloud/ }));
+        fireEvent.change(screen.getByLabelText("Pool name"), { target: { value: "gce-hosts" } });
+        fireEvent.click(screen.getByRole("button", { name: "Create pool" }));
+        expect(computeApiPost).toHaveBeenCalledWith("/deployment/createpool", expect.objectContaining({
+            provider: "gcp", pool_name: "gce-hosts", metadata: { agent_kind: "worker" },
+        }));
+        expect(computeApiPost.mock.calls[0][1]).not.toHaveProperty("region_constraint");
+        expect(computeApiPost.mock.calls[0][1]).not.toHaveProperty("max_nodes");
+        expect(ConfigService.getProviderConfig).not.toHaveBeenCalled();
+    });
+
+    it("shows no unavailable providers when the registry is empty or incompatible", async () => {
+        computeApiGet.mockResolvedValueOnce({ data: {
+            providers: { bad: { ...external, pool_mode: "unsupported" }, on_prem: worker, stale: {} },
+        } });
+        renderNewPool();
+        expect(await screen.findByText(/No compute providers are ready/)).toBeInTheDocument();
+        expect(screen.queryAllByRole("button")).toHaveLength(0);
+    });
+
+    it("creates a direct external pool without provider-specific dashboard code", async () => {
+        computeApiGet.mockResolvedValueOnce({ data: { providers: { west_dc: external } } });
+        renderNewPool();
+        expect(await screen.findAllByRole("button")).toHaveLength(1);
+        fireEvent.click(screen.getByRole("button", { name: /Private fabric/ }));
+        const next = screen.getByRole("button", { name: "Continue" });
+        expect(next).toBeDisabled();
+        fireEvent.change(screen.getByLabelText("Resource or GPU type"), { target: { value: "  MI300X  " } });
+        fireEvent.change(screen.getByLabelText("Resource ID (optional)"), { target: { value: "rack-4" } });
+        fireEvent.change(screen.getByLabelText("Region (optional)"), { target: { value: "local" } });
+        const count = screen.getByLabelText("Number of GPUs");
+        fireEvent.change(count, { target: { value: "1.5" } });
+        expect(next).toBeDisabled();
+        fireEvent.change(count, { target: { value: "3" } });
+        fireEvent.click(next);
+        fireEvent.change(screen.getByLabelText("Pool name"), { target: { value: " production " } });
+        fireEvent.change(screen.getByLabelText("Max nodes (optional)"), { target: { value: "2" } });
+        fireEvent.click(screen.getByRole("button", { name: "Create pool" }));
+        const payload = computeApiPost.mock.calls[0][1];
+        expect(payload).toMatchObject({
+            pool_name: "production", provider: "west_dc", provider_pool_id: "rack-4",
+            allowed_gpu_types: ["MI300X"], gpu_count: 3, region_constraint: ["local"], max_nodes: 2,
+        });
+        expect(payload).not.toHaveProperty("provider_credential_name");
+        expect(computeApiGet).toHaveBeenCalledTimes(1);
+        expect(ConfigService.getProviderConfig).not.toHaveBeenCalled();
+        expect(ConfigService.listProviderCredentials).not.toHaveBeenCalled();
+    });
+
+    it("clears the prior selection when changing to an operator-managed plugin", async () => {
+        computeApiGet.mockResolvedValueOnce({ data: { providers: { gcp: google, west_dc: external } } });
+        const user = await gotoStep2("gcp");
+        await user.type(screen.getByLabelText("Machine type"), "old-machine");
+        await user.type(screen.getByLabelText("Region or zone"), "old-zone");
+        await user.click(screen.getByRole("button", { name: "Back" }));
+        await user.click(screen.getByRole("button", { name: /Private fabric/ }));
+        expect(screen.getByLabelText("Region (optional)")).toHaveValue("");
+        expect(screen.getByLabelText("Resource or GPU type")).toHaveValue("");
+        expect(screen.getByRole("button", { name: "Continue" })).toBeDisabled();
     });
 });

@@ -10,21 +10,19 @@ import {
 import { isExternalAuthMode } from "@/lib/authMode";
 
 // Runtime config injected via /config.js at container startup.
-// Falls back to VITE_ build-time env vars, then to localhost defaults.
+// Fall back to Vite configuration and then the unified server on this origin.
 const rc = (window as unknown as { __RUNTIME_CONFIG__?: Record<string, string> }).__RUNTIME_CONFIG__ || {};
 
 // URLs - All through API Gateway
-export const API_GATEWAY_URL = rc.API_GATEWAY_URL || import.meta.env.VITE_API_GATEWAY_URL || "http://localhost:8000";
+export const API_GATEWAY_URL = rc.API_GATEWAY_URL || import.meta.env.VITE_API_GATEWAY_URL || "/api";
 
 // Service URLs for health checks and direct access
 // API Gateway (replaces MANAGEMENT_URL)
 export const MANAGEMENT_URL = API_GATEWAY_URL;
 // Orchestration now accessed through API Gateway proxy
 export const COMPUTE_URL = `${API_GATEWAY_URL}/v1`;
-// Inference Gateway - separate public service
-export const INFERENCE_URL = rc.INFERENCE_URL || import.meta.env.VITE_INFERENCE_URL || "http://localhost:8001";
-// WebSocket still goes through sidecar for DePIN
-export const WEB_SOCKET_URL = rc.WEB_SOCKET_URL || import.meta.env.VITE_WEB_SOCKET_URL || "ws://localhost:3000";
+// Inference gateway mount or an explicit URL for a split deployment.
+export const INFERENCE_URL = rc.INFERENCE_URL || import.meta.env.VITE_INFERENCE_URL || "/inf";
 
 /** Build an absolute ws(s):// URL for a gateway path. API_GATEWAY_URL may be a
  *  relative same-origin value ("/api") or absolute ("http://host:8000"); resolve
@@ -49,17 +47,26 @@ export function openSocket(url: string): WebSocket {
         : new WebSocket(url);
 }
 
-// ── Silent-refresh state (shared across all axios instances) ────────
-let isRefreshing = false;
-let refreshSubscribers: Array<(token: string) => void> = [];
+// All gateway clients await the same result. A failed refresh must also
+// settle every waiting request without exposing its refresh credential.
+const refreshTimeout = 15_000;
+let refreshing: Promise<string | null> | undefined;
 
-function onTokenRefreshed(token: string) {
-    refreshSubscribers.forEach((cb) => cb(token));
-    refreshSubscribers = [];
-}
-
-function addRefreshSubscriber(cb: (token: string) => void) {
-    refreshSubscribers.push(cb);
+async function refreshAccessToken(rt: string): Promise<string | null> {
+    try {
+        const { data } = await axios.post(`${API_GATEWAY_URL}/auth/refresh`, null, {
+            headers: { Authorization: `Bearer ${rt}` },
+            timeout: refreshTimeout,
+        });
+        if (getRefreshToken() !== rt) return null; // Signed out or changed session.
+        if (typeof data?.access_token !== "string" || !data.access_token) throw new Error();
+        setToken(data.access_token);
+        setRefreshToken(data.refresh_token);
+        return data.access_token;
+    } catch {
+        if (getRefreshToken() === rt) forceLogout();
+        return null;
+    }
 }
 
 function forceLogout() {
@@ -91,6 +98,11 @@ const createApiClient = (baseURL: string): AxiosInstance => {
     // Request Interceptor: Attach Token (from in-memory store, not localStorage)
     instance.interceptors.request.use(
         (config) => {
+            // Initial page-load session restoration uses the gateway client.
+            if (config.url === "/auth/refresh") {
+                config.timeout ||= refreshTimeout;
+                return config;
+            }
             const token = getToken();
             if (token) {
                 config.headers.Authorization = `Bearer ${token}`;
@@ -123,37 +135,11 @@ const createApiClient = (baseURL: string): AxiosInstance => {
                 }
 
                 originalRequest._retry = true;
-
-                if (!isRefreshing) {
-                    isRefreshing = true;
-                    try {
-                        const { data } = await axios.post(
-                            `${API_GATEWAY_URL}/auth/refresh`,
-                            null,
-                            { headers: { Authorization: `Bearer ${rt}` } },
-                        );
-                        setToken(data.access_token);
-                        setRefreshToken(data.refresh_token);
-                        isRefreshing = false;
-                        onTokenRefreshed(data.access_token);
-                        // Retry the original request with the new token
-                        originalRequest.headers.Authorization = `Bearer ${data.access_token}`;
-                        return instance(originalRequest);
-                    } catch {
-                        isRefreshing = false;
-                        refreshSubscribers = [];
-                        forceLogout();
-                        return Promise.reject(error);
-                    }
-                }
-
-                // Another request already triggered a refresh — queue this one
-                return new Promise((resolve) => {
-                    addRefreshSubscriber((newToken: string) => {
-                        originalRequest.headers.Authorization = `Bearer ${newToken}`;
-                        resolve(instance(originalRequest));
-                    });
-                });
+                refreshing ??= refreshAccessToken(rt).finally(() => { refreshing = undefined; });
+                const token = await refreshing;
+                if (!token || getToken() !== token) return Promise.reject(error);
+                originalRequest.headers.Authorization = `Bearer ${token}`;
+                return instance(originalRequest);
             } else if (status === 403) {
                 toast.error(detail || "You don't have permission for this action.");
             }

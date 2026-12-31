@@ -85,3 +85,22 @@ async def test_health_services_uses_app_port_env(monkeypatch):
     assert any(":9123/inf/health" in u for u in urls), (
         f"APP_PORT=9123 not reflected in probe URLs: {urls}"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [None, "check_database", "check_redis", "check_service"])
+async def test_readiness_requires_every_core_dependency(monkeypatch, failed):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    import httpx
+    from unified_web import app as web_app
+    from api_gateway.gateway import health_routes
+
+    for name in ("check_database", "check_redis", "check_service"):
+        value = SimpleNamespace(status="offline" if failed == name else "online", error="sensitive")
+        monkeypatch.setattr(health_routes, name, AsyncMock(return_value=value))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web_app), base_url="http://test") as client:
+        assert (await client.get("/livez")).status_code == 200
+        result = await client.get("/readyz")
+    assert result.status_code == (503 if failed else 200)
+    assert result.content == b""
