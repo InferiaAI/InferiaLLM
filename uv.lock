@@ -995,7 +995,7 @@ requires-dist = [
     { name = "pulumi", marker = "extra == 'aws'", specifier = ">=3.140.0,<4" },
     { name = "pulumi", marker = "extra == 'azure'", specifier = ">=3.140.0,<4" },
     { name = "pulumi", marker = "extra == 'gcp'", specifier = ">=3.140.0,<4" },
-    { name = "pulumi-aws", marker = "extra == 'aws'", specifier = ">=6.50.0,<7" },
+    { name = "pulumi-aws", marker = "extra == 'aws'", specifier = ">=7.58.0,<8" },
     { name = "pulumi-azure-native", marker = "extra == 'azure'", specifier = ">=2.50.0,<3" },
     { name = "pulumi-gcp", marker = "extra == 'gcp'", specifier = ">=8.0.0,<9" },
     { name = "pydantic", specifier = ">=2.0" },
@@ -1457,16 +1457,16 @@ wheels = [
 
 [[package]]
 name = "pulumi-aws"
-version = "6.83.4"
+version = "7.58.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "parver" },
+    { name = "packaging" },
     { name = "pulumi" },
     { name = "semver" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d6/d3/831a6eb7de12ccf5155b526fbc5bd7dcac04994b7f3067f5702d02b678d2/pulumi_aws-6.83.4.tar.gz", hash = "sha256:c5a6b23f43c49d7dd5bea8f24f154e477be031d9554c0b8993151f849f076159", size = 7835878, upload-time = "2026-06-03T20:35:25.333Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e5/f4/d379ef667e2811fe16b5240cab45d89bfadbbc31d2a9f05752fb54cbce2a/pulumi_aws-7.58.0.tar.gz", hash = "sha256:c399451864599fee8d6941e6883380633f74493d044a093f8c38af2b0951a287", size = 10308369, upload-time = "2026-12-14T22:49:46.191Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/64/a5/12deccc9d9e967092c5da509d4ff402ce60e238f838fffd062e47b016ce2/pulumi_aws-6.83.4-py3-none-any.whl", hash = "sha256:ec89e219a1f7f8c752e7b15e0a53a5b465c0f189da84352173f93ff88b6efa3b", size = 10608062, upload-time = "2026-06-03T20:35:20.165Z" },
+    { url = "https://files.pythonhosted.org/packages/8d/3c/7c29176981f070eb37f3b5e13ebe5c65c68354589ee939be2afe34064c7b/pulumi_aws-7.58.0-py3-none-any.whl", hash = "sha256:c3a3ba730637818b58c304913f1e2d1bdea6508bffd701de2efca0503d37601d", size = 13569943, upload-time = "2026-12-14T22:49:43.1Z" },
 ]
 
 [[package]]
