@@ -2,14 +2,14 @@
 # BuildKit skips the sidecar stages unless explicitly selected.
 ARG INFERIA_WITH_DEPIN=0
 
-FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS dashboard-build
+FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS dashboard-build
 WORKDIR /dashboard
 COPY apps/dashboard/package*.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
 COPY apps/dashboard/ ./
 RUN npm run build && test -s dist/index.html
 
-FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS sidecar-build
+FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS sidecar-build
 WORKDIR /sidecar
 COPY src/orchestration/services/depin-sidecar/package*.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
