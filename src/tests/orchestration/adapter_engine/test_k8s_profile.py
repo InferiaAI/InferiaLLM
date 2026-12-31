@@ -50,6 +50,8 @@ async def deploy(adapter, **overrides):
     {"version": 1, "min_replicas": 0}, {"version": 1, "max_replicas": "5"},
     {"version": 1, "lmcache_cpu_gb": 4}, {"version": 1, "image": "image:latest"},
     {"version": 1, "gpu_resource": "memory"},
+    {"version": 1, "llm_d_kv_events": "true"},
+    {"version": 1, "llm_d_kv_events": True, "image": IMAGE, "lmcache_cpu_gb": 1},
 ])
 def test_invalid_cluster_policy(value):
     with pytest.raises(ValueError):
@@ -146,6 +148,9 @@ async def test_placement_and_parallelism(adapter, monkeypatch, tmp_path):
     assert container.readiness_probe.http_get.path == "/health"
     assert container.security_context.allow_privilege_escalation is False
     assert "--kv-transfer-config" not in container.args
+    assert "--kv-events-config" not in container.args
+    assert [entry.name for entry in container.ports] == ["http"]
+    assert "POD_IP" not in _env_of(adapter)
     assert {mount.mount_path for mount in container.volume_mounts} == {
         "/dev/shm", "/root/.cache/huggingface",
     }
@@ -167,6 +172,72 @@ async def test_lmcache_offload_charges_cpu_memory_per_gpu(adapter, monkeypatch, 
     env = _env_of(adapter)
     assert env["LMCACHE_LOCAL_CPU"] == "True"
     assert env["LMCACHE_MAX_LOCAL_CPU_SIZE"] == "4"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("autoscale", [True, False])
+async def test_llm_d_events_identify_each_pod_without_exposing_a_service(
+    adapter, monkeypatch, tmp_path, autoscale,
+):
+    from orchestration.config import settings
+
+    configure(tmp_path, monkeypatch, llm_d_kv_events=True)
+    monkeypatch.setattr(settings, "model_mirror_base", "https://mirror.example/")
+    adapter.core.read_namespaced_service.return_value = _service(port=8210)
+    result = await deploy(
+        adapter, autoscale=autoscale, model_id="hf://Qwen/Qwen3-4B", port=8210,
+        revision="a" * 40, env={"HF_TOKEN": "private", "HF_ENDPOINT": "https://mirror.example/hf"},
+    )
+    pod = _workload_of(adapter).spec.template
+    container, = pod.spec.containers
+    args = container.args
+    assert args.count("--enable-prefix-caching") == 1
+    assert args[args.index("--served-model-name") + 1] == "Qwen/Qwen3-4B"
+    assert json.loads(args[args.index("--kv-events-config") + 1]) == {
+        "enable_kv_cache_events": True,
+        "publisher": "zmq",
+        "endpoint": "tcp://*:5556",
+        "topic": "kv@$(POD_IP):8210@Qwen/Qwen3-4B",
+    }
+    ip, = [v for v in container.env if v.name == "POD_IP"]
+    assert ip.value is None and ip.value_from.field_ref.field_path == "status.podIP"
+    assert all(v.value_from.secret_key_ref for v in container.env if v.name != "POD_IP")
+    secret = adapter.core.create_namespaced_secret.call_args.kwargs["body"]
+    assert "POD_IP" not in secret.string_data
+    assert secret.string_data["HF_TOKEN"] == "private"
+    http, events = container.ports
+    assert (events.name, events.protocol, events.container_port) == ("kv-events", "TCP", 5556)
+    service = adapter.core.create_namespaced_service.call_args.kwargs["body"]
+    published, = service.spec.ports
+    assert published.port == published.target_port == http.container_port == 8210
+    assert result["expose_url"].endswith(":8210")
+
+    policy = yaml.safe_load((DEPLOY / "llm-d-events-network.yaml").read_text().replace(
+        "REPLACE_WITH_WORKLOAD", result["provider_instance_id"],
+    ))["spec"]
+    assert policy["podSelector"]["matchLabels"].items() <= pod.metadata.labels.items()
+    rule, = policy["ingress"]
+    peer, = rule["from"]
+    assert peer["namespaceSelector"]["matchLabels"] and peer["podSelector"]["matchLabels"]
+    assert rule["ports"] == [{"protocol": "TCP", "port": events.container_port}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overrides", [
+    {"port": "5556"}, {"port": 65536},
+    {"enable_prefix_caching": False}, {"config": {"enable_prefix_caching": "false"}},
+    {"model_id": "org/name@other"}, {"model_id": "org/$(VLLM_API_KEY)"},
+    {"model_id": "org/name\n"}, {"env": {"POD_IP": "other"}},
+    {"env": {"VLLM_DP_SIZE": "4"}}, {"env": {"HF_ENDPOINT": "https://other.invalid"}},
+    {"image": "vllm/vllm-openai:latest"},
+])
+async def test_llm_d_rejects_conflicts_before_provisioning(adapter, tmp_path, monkeypatch, overrides):
+    configure(tmp_path, monkeypatch, llm_d_kv_events=True)
+    with pytest.raises(ValueError):
+        await deploy(adapter, **overrides)
+    adapter.core.create_namespaced_service.assert_not_called()
+    adapter.core.create_namespaced_secret.assert_not_called()
+    adapter.apps.create_namespaced_stateful_set.assert_not_called()
 
 
 @pytest.mark.asyncio

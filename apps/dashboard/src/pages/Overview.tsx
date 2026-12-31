@@ -7,7 +7,8 @@ import { Select } from "@/components/ui/select";
 import { useAuth } from "@/context/AuthContext";
 import { computeApi } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import { insightsService, type InsightsSummaryResponse } from "@/services/insightsService";
+import { ModelPerformance } from "@/components/insights/ModelPerformance";
+import { insightsService, type PerformanceQuery } from "@/services/insightsService";
 
 interface Deployment {
   deployment_id: string;
@@ -17,8 +18,6 @@ interface Deployment {
   replicas: number;
 }
 
-const number = new Intl.NumberFormat("en-US");
-const decimal = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
 const ranges = [
   { label: "Last 15 minutes", minutes: 15 },
   { label: "Last hour", minutes: 60 },
@@ -29,98 +28,6 @@ function Retry({ message, retry }: { message: string; retry: () => void }) {
   return <div role="alert" className="flex flex-wrap items-center gap-3 border p-5 text-sm">
     {message}<button className="console-button" onClick={retry}>Try again</button>
   </div>;
-}
-
-function ResponseTimes({ samples }: { samples: number[] }) {
-  const [hovered, setHovered] = useState<number>();
-  const peak = Math.max(1, ...samples);
-  const round = peak >= 1000 ? 100 : peak >= 100 ? 50 : 10;
-  const limit = Math.ceil(peak / round) * round;
-  return (
-    <div className="min-w-0 p-5 sm:p-6">
-      <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <h2 className="font-semibold">Response time</h2>
-        <span className="text-xs tabular-nums text-muted-foreground">
-          {hovered !== undefined && samples[hovered] != null
-            ? 'Request ' + (hovered + 1) + ' · ' + number.format(samples[hovered]) + ' ms'
-            : samples.length ? 'Last ' + samples.length + (samples.length === 1 ? ' response' : ' responses') : ''}
-        </span>
-      </div>
-      {!samples.length ? <p className="grid h-44 place-items-center text-sm text-muted-foreground">No response times recorded</p> :
-        <figure className="mt-7" aria-label="Response time in milliseconds, oldest to newest">
-          <div className="relative ml-12 h-32">
-            {[0, 0.5, 1].map(fraction => (
-              <div key={fraction} style={{ bottom: (fraction * 100) + '%' }}
-                className="absolute inset-x-0 border-t border-dashed">
-                <span className="absolute -left-12 -translate-y-1/2 text-[11px] tabular-nums text-muted-foreground">
-                  {number.format(limit * fraction)}
-                </span>
-              </div>
-            ))}
-            <div className="absolute inset-0 flex items-end justify-end gap-[2px] sm:gap-[3px]" onMouseLeave={() => setHovered(undefined)}>
-              {samples.map((ms, i) => (
-                <div key={i} className="flex h-full max-w-5 flex-1 items-end"
-                  onMouseEnter={() => setHovered(i)} title={number.format(ms) + " ms"}>
-                  <div className={cn("w-full bg-foreground transition-opacity", hovered !== undefined && hovered !== i && "opacity-35")}
-                    style={{ height: (ms / limit * 100) + '%' }} />
-                </div>
-              ))}
-            </div>
-          </div>
-          <figcaption className="mt-2.5 flex justify-between text-[11px] text-muted-foreground">
-            <span>ms</span><span>Most recent</span>
-          </figcaption>
-          <p className="sr-only">{samples.join(", ")} milliseconds</p>
-        </figure>}
-    </div>
-  );
-}
-
-function Usage({ summary }: { summary: InsightsSummaryResponse }) {
-  const { totals, latency_ms, ttft_ms } = summary;
-  const input = totals.prompt_tokens;
-  const output = totals.completion_tokens;
-  const stats = [
-    ["Requests", number.format(totals.requests)],
-    ["Success rate", totals.requests ? decimal.format(totals.success_rate) + "%" : "—"],
-    ["Avg. response", latency_ms.samples ? number.format(Math.round(latency_ms.avg)) + " ms" : "—"],
-    ["First token", ttft_ms?.samples ? number.format(Math.round(ttft_ms.avg)) + " ms" : "—"],
-  ];
-  return (
-    <section aria-label="Request metrics" className="overflow-hidden border bg-card">
-      <dl className="grid grid-cols-2 divide-border border-b sm:grid-cols-4">
-        {stats.map(([label, value], i) => (
-          <div key={label} className={cn("px-5 py-5 sm:px-6", i > 0 && "sm:border-l", i % 2 && "border-l", i > 1 && "border-t sm:border-t-0")}>
-            <dt className="text-[13px] text-muted-foreground" title={label === 'First token' ? 'Average wait for streamed responses' : undefined}>{label}</dt>
-            <dd className="mt-1.5 break-words text-2xl font-semibold tracking-[-.045em] tabular-nums xl:text-[30px]">{value}</dd>
-          </div>
-        ))}
-      </dl>
-      <div className="grid divide-y md:grid-cols-[1.85fr_1fr] md:divide-x md:divide-y-0">
-        <ResponseTimes samples={summary.recent_latency_ms ?? []} />
-        <div className="flex flex-col p-5 sm:p-6">
-          <h2 className="font-semibold">Token usage</h2>
-          <p className="mt-4 text-2xl font-semibold tracking-tight tabular-nums">{number.format(totals.total_tokens)}</p>
-          <div className="my-4 flex h-2.5 overflow-hidden bg-muted" aria-hidden="true">
-            {input + output > 0 && <>
-              <span className="bg-foreground" style={{ width: (100 * input / (input + output)) + "%" }} />
-              <span className="flex-1 bg-zinc-300 dark:bg-zinc-600" />
-            </>}
-          </div>
-          <dl className="mt-auto space-y-3 text-[13px] tabular-nums">
-            {[["Input", input], ["Output", output]].map(([label, val]) => (
-              <div key={label} className="flex items-center justify-between">
-                <dt className="flex items-center gap-2 text-muted-foreground">
-                  <span className={cn("size-2", label === "Input" ? "bg-foreground" : "bg-zinc-300 dark:bg-zinc-600")}/>{label}
-                </dt>
-                <dd className="font-medium">{number.format(Number(val))}</dd>
-              </div>
-            ))}
-          </dl>
-        </div>
-      </div>
-    </section>
-  );
 }
 
 function DeploymentRow({ deployment }: { deployment: Deployment }) {
@@ -147,11 +54,16 @@ function DeploymentRow({ deployment }: { deployment: Deployment }) {
 }
 
 export default function Overview() {
-  const { user, hasPermission } = useAuth();
-  const org = user?.org_id;
+  const { user } = useAuth();
+  return <OrganizationOverview key={user?.org_id} org={user?.org_id} />;
+}
+
+function OrganizationOverview({ org }: { org?: string | null }) {
+  const { hasPermission } = useAuth();
   const enabled = Boolean(org) && hasPermission("deployment:list");
   const create = hasPermission("deployment:create");
-  const [minutes, setMinutes] = useState(60);
+  const [minutes, setMinutes] = useState<PerformanceQuery["minutes"]>(60);
+  const [model, setModel] = useState("");
   const directory = useQuery({
     queryKey: ["overview", "deployments", org],
     enabled,
@@ -160,18 +72,18 @@ export default function Overview() {
     staleTime: 15_000,
   });
   const usage = useQuery({
-    queryKey: ["overview", "usage", org, minutes],
+    queryKey: ["overview", "performance", org, minutes, model],
     enabled,
-    queryFn: ({ signal }) => {
-      const now = Date.now();
-      return insightsService.getSummary({
-        start_time: new Date(now - minutes * 60_000).toISOString(),
-        end_time: new Date(now).toISOString(), include_samples: true,
-      }, signal);
-    },
-    staleTime: 30_000,
+    queryFn: ({ signal }) => insightsService.getPerformance({ minutes, model: model || undefined }, signal),
+    // Keep the model selector usable while the new report loads. Never draw
+    // the previous model's measurements under the new label.
+    placeholderData: previous => previous,
+    staleTime: 15_000,
+    refetchInterval: minutes === 1440 ? 300_000 : 30_000,
     retry: false,
   });
+  const models = new Set(usage.data?.models);
+  if (model) models.add(model);
   const busy = usage.isFetching || directory.isFetching;
   const empty = directory.isSuccess && directory.data.total === 0;
 
@@ -200,14 +112,21 @@ export default function Overview() {
             </section>}
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <h2 className="text-lg font-semibold">Activity</h2>
-              <Select className="w-44 font-medium sm:w-40 sm:text-[13px]" aria-label="Activity period" value={minutes} onChange={e => setMinutes(Number(e.target.value))}>
-                {ranges.map(range => <option key={range.minutes} value={range.minutes}>{range.label}</option>)}
-              </Select>
+              <h2 className="text-lg font-semibold">Model performance</h2>
+              <div className="grid w-full min-w-0 grid-cols-2 gap-2 sm:w-auto sm:grid-cols-[minmax(0,14rem)_10rem]">
+                <Select aria-label="Model" className="sm:text-[13px]" value={model} onChange={event => setModel(event.target.value)}>
+                  <option value="">All models</option>
+                  {[...models].map(name => <option key={name} value={name}>{name}</option>)}
+                </Select>
+                <Select className="sm:text-[13px]" aria-label="Activity period" value={minutes}
+                  onChange={event => setMinutes(Number(event.target.value) as PerformanceQuery["minutes"])}>
+                  {ranges.map(range => <option key={range.minutes} value={range.minutes}>{range.label}</option>)}
+                </Select>
+              </div>
             </div>
             {usage.isError ? <Retry retry={usage.refetch} message="Usage is unavailable."/> :
-              usage.data ? <Usage summary={usage.data}/> :
-                <div role="status" className="grid h-72 place-items-center border text-sm text-muted-foreground">Loading activity…</div>}
+              usage.data && !usage.isPlaceholderData ? <ModelPerformance report={usage.data}/> :
+                <div role="status" className="grid h-96 place-items-center border text-sm text-muted-foreground">Loading performance…</div>}
           </div>
           {!empty && <section>
             <div className="flex items-center justify-between border-b pb-3">

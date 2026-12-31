@@ -50,6 +50,14 @@ Use [llm-d](https://github.com/llm-d/llm-d) for a cluster that already operates 
 4. Set per-deployment and total in-flight limits on each gateway. Divide the measured backend budget across gateway processes. Limit waiting time to what the client can tolerate. Alert on rejected admissions, queue depth, missing metrics, slow first token, interrupted streams, stale workers and unsettled credit holds.
 5. Test replica loss and a burst while replacements start. Include registry and storage bandwidth, cold model load time and the cost of spare warm replicas. Only then set a contractual SLA with a written measurement window, exclusions, incident process and remedies.
 
+## Read the dashboard
+
+In **Overview**, choose a model and a time range. Compare request counts with the 95th percentile of the wait for the first token in each interval. Hover or use the arrow keys to inspect matching intervals. A gap means no measured first token. The success target counts logged requests with status below 400. The time target counts individual streams with a recorded first token. A target can look healthy on very few samples, so check the count.
+
+**Usage** separates three measurements. The first is the average wait at the gateway for a first token. Output speed estimates the average rate after that token. For each successful stream with at least two output tokens, the gateway divides the remaining token count by the positive time left until the stream closes. Total duration includes both the initial wait and the rest of the response. Non-streaming requests have a duration but no first-token measurement. **Sandbox** measures the first visible answer in the browser, which can include network delay.
+
+Overview uses the reporting database and returns up to 60 intervals and 500 active model names. Use a separate reporting replica for larger installations. For continuous alerting, use the [gateway and engine metrics](kubernetes.md) and independent client probes. A dashboard snapshot alone cannot establish compliance with a customer agreement.
+
 ## Detect missing Kubernetes replicas
 
 A deployment can serve requests from one replica while KEDA asks for three. Check the live StatefulSet and scheduler events after scaling. The dashboard deployment state alone cannot show this gap.
@@ -84,11 +92,11 @@ The default Compose topology has one orchestration process. Worker WebSockets ar
 
 [OpenAI's PostgreSQL scaling account](https://openai.com/index/scaling-postgresql/) describes the benefit of isolating expensive reads, pooling connections and avoiding redundant writes. Inference creates log rows and counter updates even when the same model is served repeatedly. Adding read replicas cannot increase the primary's write capacity.
 
-Each web process admits at most `INSIGHTS_CONCURRENCY=2` simultaneous Insights requests by default. The limit is capped at one below the primary pool size, with a minimum of one. A one-connection pool cannot reserve capacity. Excess requests receive 503 with a retry interval. `INSIGHTS_TIMEOUT_MS=5000` bounds the handler and its SQL. Both settings apply to all six Insights routes. Their transactions are read-only and the limits expire with the transaction.
+Each web process admits at most `INSIGHTS_CONCURRENCY=2` simultaneous Insights requests by default. The limit is capped at one below the primary pool size, with a minimum of one. A one-connection pool cannot reserve capacity. Excess requests receive 503 with a retry interval. `INSIGHTS_TIMEOUT_MS=5000` bounds the handler and its SQL. Both settings apply to all Insights routes. Their transactions are read-only and the limits expire with the transaction.
 
 The dashboard sends one report at a time per tab. If a chart fails, request history still loads independently. Check the reporting rejection counter before raising concurrency. A busy reporting service should leave database capacity available for inference.
 
-By default reports share the bounded primary pool. To offload summary, time series and top model reports, supply `INSIGHTS_DATABASE_URL` to the web process from a secret store. Use a dedicated read-only role on a replica of this exact database. Grant only the columns needed in `model_deployments` and `inference_logs`. The optional reader adds up to the configured concurrency in connections, with zero overflow. An unhealthy reader returns 503. The application never redirects its work to the primary on failure.
+By default reports share the bounded primary pool. To offload Overview performance, summary, time series and top model reports, supply `INSIGHTS_DATABASE_URL` to the web process from a secret store. Use a dedicated read-only role on a replica of this exact database. Grant only the columns needed in `model_deployments` and `inference_logs`. The optional reader adds up to the configured concurrency in connections, with zero overflow. An unhealthy reader returns 503. The application never redirects its work to the primary on failure.
 
 Authorization, placement, quota changes, credit settlement, individual logs, IP addresses and filters stay on the primary. Replicated totals can lag. Monitor replication delay at the database and exclude stale replicas at the service level. Alert on `inferia_reports_rejected_total` and track `inferia_reports_active`. Rehearse losing a reader during a burst and confirm that a writer outage fails readiness. Use a managed failover endpoint or an established database operator for primary promotion. Inferia does not promote a standby.
 

@@ -20,7 +20,7 @@ function msg(over: Partial<ChatMessage> = {}): ChatMessage {
   };
 }
 
-beforeEach(() => localStorage.clear());
+beforeEach(() => sessionStorage.clear());
 afterEach(() => vi.restoreAllMocks());
 
 describe("sandboxChatStore", () => {
@@ -61,26 +61,26 @@ describe("sandboxChatStore", () => {
   });
 
   it("returns [] on corrupt JSON", () => {
-    localStorage.setItem("inferia.sandbox.chat.v1::dep-1", "{not json");
+    sessionStorage.setItem("inferia.sandbox.chat.v2::dep-1", "{not json");
     expect(loadChat(DEP)).toEqual([]);
   });
 
   it("returns [] on version mismatch", () => {
-    localStorage.setItem(
-      "inferia.sandbox.chat.v1::dep-1",
+    sessionStorage.setItem(
+      "inferia.sandbox.chat.v2::dep-1",
       JSON.stringify({ v: 99, messages: [{ id: "x", role: "user", content: "h", timestamp: 0 }] }),
     );
     expect(loadChat(DEP)).toEqual([]);
   });
 
   it("returns [] when payload.messages is not an array", () => {
-    localStorage.setItem("inferia.sandbox.chat.v1::dep-1", JSON.stringify({ v: 1, messages: "nope" }));
+    sessionStorage.setItem("inferia.sandbox.chat.v2::dep-1", JSON.stringify({ v: 1, messages: "nope" }));
     expect(loadChat(DEP)).toEqual([]);
   });
 
   it("drops malformed message entries", () => {
-    localStorage.setItem(
-      "inferia.sandbox.chat.v1::dep-1",
+    sessionStorage.setItem(
+      "inferia.sandbox.chat.v2::dep-1",
       JSON.stringify({
         v: 1,
         messages: [
@@ -106,14 +106,14 @@ describe("sandboxChatStore", () => {
     expect(out[out.length - 1].content).toBe(String(MAX_MESSAGES + 24));
   });
 
-  it("never throws when localStorage.getItem throws", () => {
+  it("never throws when sessionStorage.getItem throws", () => {
     vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
       throw new Error("blocked");
     });
     expect(loadChat(DEP)).toEqual([]);
   });
 
-  it("never throws when localStorage.setItem throws (quota)", () => {
+  it("never throws when sessionStorage.setItem throws (quota)", () => {
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new Error("QuotaExceededError");
     });
@@ -138,8 +138,8 @@ describe("sandboxChatStore", () => {
   });
 
   it("applies per-field fallbacks for partially-typed stored fields", () => {
-    localStorage.setItem(
-      "inferia.sandbox.chat.v1::dep-1",
+    sessionStorage.setItem(
+      "inferia.sandbox.chat.v2::dep-1",
       JSON.stringify({
         v: 1,
         messages: [

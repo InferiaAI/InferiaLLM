@@ -8,3 +8,4 @@ min_replicas: 1
 max_replicas: 3
 scale_down_seconds: 300
 lmcache_cpu_gb: 0        # opt in with an LMCache-enabled engine recipe
+llm_d_kv_events: false   # restrict pod TCP 5556 before enabling, see docs/operations/kubernetes.md

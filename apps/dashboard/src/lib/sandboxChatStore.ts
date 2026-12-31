@@ -1,9 +1,5 @@
-/**
- * Sandbox chat persistence — one conversation per deployment, stored in
- * localStorage. Pure functions; every localStorage access is guarded so a
- * private-mode / quota / corrupt-data situation degrades to an empty thread
- * instead of throwing.
- */
+/** Each browser tab keeps a separate conversation per user, organization and deployment.
+ *  If storage is unavailable, the conversation still works in memory. */
 
 export interface ChatMessage {
   id: string;
@@ -11,9 +7,11 @@ export interface ChatMessage {
   content: string;
   /** Optional separate reasoning_content returned by some engines. */
   reasoning?: string;
-  /** Optional completion token count (from usage), shown in the footer. */
+  /** Optional completion token count from usage. */
   tokens?: number;
-  /** Base64 data URL or remote URL for generated images. Not persisted to localStorage. */
+  /** Client-side wait for the first visible answer in a streamed reply. */
+  firstTextMs?: number;
+  /** Base64 data URL or remote URL for generated images. Not persisted to sessionStorage. */
   imageUrl?: string;
   timestamp: Date;
 }
@@ -24,6 +22,7 @@ interface StoredMessage {
   content: string;
   reasoning?: string;
   tokens?: number;
+  firstTextMs?: number;
   timestamp: number; // epoch ms
 }
 
@@ -33,20 +32,35 @@ interface StoredThread {
 }
 
 const SCHEMA_VERSION = 1;
-const KEY_PREFIX = "inferia.sandbox.chat.v1::";
+const KEY_PREFIX = "inferia.sandbox.chat.v2::";
 
-/** Cap stored messages to bound localStorage usage. */
-export const MAX_MESSAGES = 200;
-
-function keyFor(deploymentId: string): string {
-  return `${KEY_PREFIX}${deploymentId}`;
+/** Never restore legacy localStorage records. They have no owner information. */
+export function clearSandboxHistory(): void {
+  for (const store of ["sessionStorage", "localStorage"] as const) {
+    try {
+      const storage = window[store];
+      for (let i = storage.length - 1; i >= 0; i--) {
+        const key = storage.key(i);
+        if (key?.startsWith("inferia.sandbox.chat.")) storage.removeItem(key);
+      }
+    } catch {
+      // A blocked storage area must not prevent sign-out or cleanup of the other area.
+    }
+  }
 }
 
-export function loadChat(deploymentId: string | null | undefined): ChatMessage[] {
-  if (!deploymentId) return [];
+/** Cap stored messages to bound sessionStorage usage. */
+export const MAX_MESSAGES = 200;
+
+function keyFor(threadId: string): string {
+  return `${KEY_PREFIX}${threadId}`;
+}
+
+export function loadChat(threadId: string | null | undefined): ChatMessage[] {
+  if (!threadId) return [];
   let raw: string | null;
   try {
-    raw = localStorage.getItem(keyFor(deploymentId));
+    raw = sessionStorage.getItem(keyFor(threadId));
   } catch {
     return [];
   }
@@ -83,15 +97,16 @@ export function loadChat(deploymentId: string | null | undefined): ChatMessage[]
       content: m.content,
       reasoning: typeof m.reasoning === "string" ? m.reasoning : undefined,
       tokens: typeof m.tokens === "number" ? m.tokens : undefined,
+      firstTextMs: typeof m.firstTextMs === "number" && m.firstTextMs >= 0 ? m.firstTextMs : undefined,
       timestamp: new Date(typeof m.timestamp === "number" ? m.timestamp : 0),
     }));
 }
 
 export function saveChat(
-  deploymentId: string | null | undefined,
+  threadId: string | null | undefined,
   messages: ChatMessage[],
 ): void {
-  if (!deploymentId) return;
+  if (!threadId) return;
   const payload: StoredThread = {
     v: SCHEMA_VERSION,
     messages: messages.slice(-MAX_MESSAGES).map((m) => ({
@@ -100,20 +115,21 @@ export function saveChat(
       content: m.content,
       reasoning: m.reasoning,
       tokens: m.tokens,
+      firstTextMs: m.firstTextMs,
       timestamp: m.timestamp instanceof Date ? m.timestamp.getTime() : Number(m.timestamp) || 0,
     })),
   };
   try {
-    localStorage.setItem(keyFor(deploymentId), JSON.stringify(payload));
+    sessionStorage.setItem(keyFor(threadId), JSON.stringify(payload));
   } catch {
     // quota exceeded / storage unavailable — keep the in-memory copy only.
   }
 }
 
-export function clearChat(deploymentId: string | null | undefined): void {
-  if (!deploymentId) return;
+export function clearChat(threadId: string | null | undefined): void {
+  if (!threadId) return;
   try {
-    localStorage.removeItem(keyFor(deploymentId));
+    sessionStorage.removeItem(keyFor(threadId));
   } catch {
     // ignore
   }

@@ -97,7 +97,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             setOrganizations(orgs);
         }
         await fetchUser();
-        toast.success("Welcome back!");
     };
 
     // The user's choice: ends every session they have on the gateway too.

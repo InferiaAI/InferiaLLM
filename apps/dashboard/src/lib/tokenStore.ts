@@ -6,6 +6,8 @@
  * refreshes but are cleared when the browser tab closes.
  */
 
+import { clearSandboxHistory } from "./sandboxChatStore";
+
 const RT_KEY = "_rt";
 
 // ── Access token (in-memory) ────────────────────────────────────────
@@ -34,6 +36,7 @@ export function setAccessToken(token: string | null): void {
 export function clearToken(): void {
   _token = null;
   clearRefreshToken();
+  clearSandboxHistory();
 }
 
 // ── Refresh token (sessionStorage) ──────────────────────────────────

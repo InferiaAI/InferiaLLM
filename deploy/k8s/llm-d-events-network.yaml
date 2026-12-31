@@ -1,0 +1,22 @@
+# Apply alongside engine-network.yaml in the model namespace. Match one
+# workload and one trusted router release. Verify labels against running pods.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: inferia-llm-d-events
+spec:
+  podSelector:
+    matchLabels:
+      inferia-instance: REPLACE_WITH_WORKLOAD
+      inferia-kv-events: llm-d
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: inferia-routing}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: llm-d-router
+              app.kubernetes.io/instance: REPLACE_WITH_ROUTER
+      ports:
+        - {port: 5556, protocol: TCP}

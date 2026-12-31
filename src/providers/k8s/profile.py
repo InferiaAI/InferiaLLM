@@ -26,6 +26,7 @@ class VllmProfile(BaseModel):
     max_replicas: int = Field(default=3, ge=1, le=50)
     scale_down_seconds: int = Field(default=300, ge=0, le=3600)
     lmcache_cpu_gb: int = Field(default=0, ge=0, le=1024)
+    llm_d_kv_events: bool = False
 
     @model_validator(mode="after")
     def validate_limits(self):
@@ -33,6 +34,8 @@ class VllmProfile(BaseModel):
             raise ValueError("min_replicas exceeds max_replicas")
         if self.lmcache_cpu_gb and not self.image:
             raise ValueError("LMCache needs a digest-pinned image with LMCache installed")
+        if self.llm_d_kv_events and self.lmcache_cpu_gb:
+            raise ValueError("The llm-d event profile supports only the local vLLM cache")
         return self
 
     @staticmethod

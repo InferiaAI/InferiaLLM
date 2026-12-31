@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import { useAuth } from "@/context/AuthContext";
 import { computeApi } from "@/lib/api";
 
 export interface Deployment {
@@ -28,8 +29,10 @@ interface DeploymentResponse {
 
 // Pass a refetch interval to poll while a deployment is coming up.
 export function useReadyDeployments(refetchInterval: number | false = false) {
+  const { user } = useAuth();
   return useQuery<Deployment[]>({
-    queryKey: ["sandbox-deployments"],
+    queryKey: ["sandbox-deployments", user?.user_id, user?.org_id],
+    enabled: !!user?.user_id,
     queryFn: async () => {
       // Match the dashboard list so links beyond the API's first 100 rows work.
       const res = await computeApi.get<DeploymentResponse>("/deployment/deployments", {

@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -196,6 +196,61 @@ describe("Insights IP privacy", () => {
     await act(async () => { await refresh(); });
     expect(await screen.findByLabelText("IP Address")).toHaveValue("");
     for (const [params] of service.getLogs.mock.calls) expect(params).not.toHaveProperty("ip_address");
+  });
+});
+
+describe("Stream measurements", () => {
+  it("separates time to first token, estimated output speed and the full request rate", async () => {
+    const current = await insightsService.getSummary({ start_time: "", end_time: "" });
+    service.getSummary.mockResolvedValueOnce({
+      ...current, ttft_ms: { avg: 20, samples: 2 },
+      throughput: { ...current.throughput, avg_tokens_per_second: 41.67, avg_decode_tokens_per_second: 40, decode_samples: 1 },
+    });
+    const stream = { ...log(REQUEST_ID), is_streaming: true, ttft_ms: 20, tokens_per_second: 41.67 };
+    service.getLogs.mockResolvedValueOnce({ items: [stream], pagination: { limit: 20, offset: 0, total: 1 } });
+    renderPage();
+    const row = (await screen.findByTitle(REQUEST_ID)).closest("tr")!;
+    expect(screen.getByRole("region", { name: "Time to first token" })).toHaveTextContent("20 msAverage over 2 streams");
+    expect(screen.getByRole("region", { name: "Output speed" })).toHaveTextContent("40 tokens/sEstimated average over 1 stream");
+    expect(screen.getByText("Full request · 41.67 tokens/s")).toBeInTheDocument();
+    expect(within(row).getByText("20 ms")).toBeInTheDocument();
+    expect(within(row).getByText("40 tokens/s")).toBeInTheDocument();
+    expect(within(row).getByText("120 ms")).toBeInTheDocument();
+    const csv = await exportCSV();
+    expect(csv).toContain("Time to first token (ms),Estimated output speed (tokens/s),Full request rate (tokens/s),Total duration (ms)");
+    expect(csv).toContain(",20,40,41.67,120,200");
+  });
+
+  it("keeps each exported request in one row and treats model names as text", async () => {
+    const item = { ...log(REQUEST_ID), model: '=SUM(1,2)"' };
+    service.getLogs.mockResolvedValueOnce({ items: [item], pagination: { limit: 20, offset: 0, total: 1 } });
+    renderPage();
+    await screen.findByTitle(REQUEST_ID);
+    expect(await exportCSV()).toContain(`,"'=SUM(1,2)""",10,5,15,,,,120,200`);
+  });
+
+  it("keeps unmeasured, failed, single-token and invalid streams out of output speed", async () => {
+    const stream = { ...log(REQUEST_ID), is_streaming: true, ttft_ms: 20 };
+    const items = [
+      stream, { ...stream, ttft_ms: null }, { ...stream, status_code: 500 }, { ...stream, completion_tokens: 1 },
+      { ...stream, ttft_ms: 120 }, { ...stream, ttft_ms: -1 }, { ...stream, is_streaming: false },
+    ].map((item, index) => ({ ...item, id: String(index), request_id: String(index) }));
+    service.getLogs.mockResolvedValueOnce({ items, pagination: { limit: 20, offset: 0, total: items.length } });
+    renderPage();
+    await screen.findByTitle("0");
+    expect(screen.getByRole("region", { name: "Output speed" })).toHaveTextContent("No measured streams");
+    const csv = await exportCSV();
+    const [, ...rows] = csv.split("\n");
+    expect(rows.map(row => row.split(",")[8])).toEqual(["40", "", "", "", "", "", ""]);
+  });
+
+  it("keeps generation metrics out of embedding reports", async () => {
+    renderPage("/dashboard/insights?deploymentType=embedding");
+    await screen.findByTitle(REQUEST_ID);
+    expect(screen.queryByText("Output speed")).toBeNull();
+    expect(screen.queryByText("First token")).toBeNull();
+    expect(screen.getByRole("columnheader", { name: "Total duration" })).toBeInTheDocument();
+    expect(await exportCSV()).not.toMatch(/tokens\/s|first token/i);
   });
 });
 

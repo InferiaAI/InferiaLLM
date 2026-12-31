@@ -17,6 +17,7 @@ from api_gateway.management import insights
 @pytest.mark.parametrize(
     "route,dependency",
     [
+        ("performance", aggregate_report),
         ("summary", aggregate_report),
         ("timeseries", aggregate_report),
         ("top_models", aggregate_report),

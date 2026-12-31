@@ -59,7 +59,7 @@ curl --fail-with-body -N http://localhost:8000/inf/v1/chat/completions \
        "messages":[{"role":"user","content":"What is a GPU? Answer in one sentence."}]}'
 ```
 
-Look for the answer followed by `[DONE]`. Open **Usage** to check the request.
+Look for the answer followed by `[DONE]`. In **Overview**, select the model to compare request volume with the wait for the first token. **Usage** separates that wait from output speed and total request duration.
 
 ## Use your own infrastructure
 
@@ -77,7 +77,9 @@ Look for the answer followed by `[DONE]`. Open **Usage** to check the request.
 
 ## Give customers access
 
-New installations start private. In [Distribution](https://github.com/InferiaAI/InferiaLLM/blob/main/docs/operations/distribution.md), open registration or invite specific people, set prices and grant prepaid credit. Give each distributor a separate key to track its traffic and charges.
+New installations start private. [Enable the customer portal](https://github.com/InferiaAI/InferiaLLM/blob/main/docs/operations/distribution.md#prepare-the-service) and set prices for the models you want to offer. In **Distribution**, open registration or invite specific people, grant credit and issue a separate key for each distributor.
+
+Customers sign up at `/api/hosted/` on your public site. They save their key once and use `/api/hosted/v1` as the API base. Keep the administrator dashboard private.
 
 **Beta** · The dashboard, gateway, worker and optional plugins ship from this repository. Keep them on the same release. Check the installed version with `docker compose exec app inferiallm --version`.
 

@@ -7,7 +7,7 @@ function msg(id: string, content: string): ChatMessage {
   return { id, role: "user", content, timestamp: new Date("2026-06-12T00:00:00.000Z") };
 }
 
-beforeEach(() => localStorage.clear());
+beforeEach(() => sessionStorage.clear());
 afterEach(() => vi.restoreAllMocks());
 
 describe("useSandboxChat", () => {
@@ -66,6 +66,6 @@ describe("useSandboxChat", () => {
     const { result } = renderHook(() => useSandboxChat(null));
     act(() => result.current.setMessages([msg("a", "x")]));
     expect(result.current.messages).toHaveLength(1); // in-memory only
-    expect(localStorage.length).toBe(0);
+    expect(sessionStorage.length).toBe(0);
   });
 });

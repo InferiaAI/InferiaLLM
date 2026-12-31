@@ -42,6 +42,9 @@ class InsightsThroughput(BaseModel):
     requests_per_minute: float = 0.0
     tokens_per_second: float = 0.0
     avg_tokens_per_second: float = 0.0
+    # Per-stream estimate at the gateway, excluding the wait for the first token.
+    avg_decode_tokens_per_second: float | None = None
+    decode_samples: int = 0
 
 
 class ServiceTargets(BaseModel):
@@ -49,6 +52,26 @@ class ServiceTargets(BaseModel):
     first_token_ms: int
     first_token_pct: float
     on_time_streams: int
+
+
+class InsightsPerformanceBucket(BaseModel):
+    bucket_start: UTCDateTime
+    requests: int
+    failed_requests: int
+    ttft_samples: int
+    on_time_streams: int
+    p95_ttft_ms: float | None
+    prompt_tokens: int
+    completion_tokens: int
+
+
+class InsightsPerformanceResponse(BaseModel):
+    start_time: UTCDateTime
+    end_time: UTCDateTime
+    interval_seconds: int
+    models: list[str] = Field(max_length=500)
+    targets: ServiceTargets
+    buckets: list[InsightsPerformanceBucket] = Field(max_length=60)
 
 
 class InsightsSummaryResponse(BaseModel):
@@ -76,6 +99,7 @@ class InsightsTimeseriesBucket(BaseModel):
     # arrived instantly, and anything summing these would dilute the average
     # with every bucket that had no streaming traffic.
     avg_ttft_ms: Optional[float] = None
+    avg_decode_tokens_per_second: float | None = None
 
 
 class InsightsTimeseriesResponse(BaseModel):
