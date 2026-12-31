@@ -9,7 +9,7 @@ import {
 const getMock = vi.fn();
 vi.mock("@/lib/api", () => ({
   computeApi: {
-    get: (path: string) => getMock(path).then((r: any) => ({ data: r })),
+    get: (path: string) => getMock(path).then((r: unknown) => ({ data: r })),
   },
 }));
 

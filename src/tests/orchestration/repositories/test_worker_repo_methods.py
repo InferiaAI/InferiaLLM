@@ -33,7 +33,14 @@ class _AsyncCtx:
 def make_db(fetchrow=None, fetchval=None, fetch=None, execute_args=None):
     """Build a fake asyncpg pool returning canned values."""
     conn = AsyncMock()
-    conn.fetchrow = AsyncMock(return_value=fetchrow)
+    conn.transaction = MagicMock(return_value=_AsyncCtx(conn))
+
+    async def fetch_row(sql, *args):
+        if "SELECT max_nodes FROM compute_pools" in sql:
+            return {"max_nodes": None}
+        return fetchrow
+
+    conn.fetchrow = AsyncMock(side_effect=fetch_row)
     conn.fetchval = AsyncMock(return_value=fetchval)
     conn.fetch = AsyncMock(return_value=fetch or [])
     conn.execute = AsyncMock(return_value="UPDATE 1")
@@ -71,10 +78,8 @@ class TestUpsertWorker:
             advertise_url="https://w", allocatable={"gpu": "1"},
         )
         assert row["id"] == "node-uuid"
-        # The first fetchrow call should be the INSERT/upsert (UPSERT) — verify
-        # we passed the bind values in the expected positions.
-        assert conn.fetchrow.await_count >= 1
-        sql, *args = conn.fetchrow.await_args_list[0].args
+        assert "FOR NO KEY UPDATE" in conn.fetchrow.await_args_list[0].args[0]
+        sql, *args = conn.fetchrow.await_args_list[-1].args
         assert "compute_inventory" in sql.lower()
 
     @pytest.mark.asyncio
@@ -155,6 +160,21 @@ class TestListWorkers:
 
 
 class TestUpdateHeartbeatWithTelemetry:
+    @pytest.mark.asyncio
+    async def test_gpu_snapshot_is_merged_and_missing_report_clears_it(self):
+        import json
+        pool, conn = make_db()
+        repo = InventoryRepository(pool)
+        gpu = {"index": 0, "name": "A100", "mem_total_mib": 81920}
+        for cards in ([gpu], []):
+            await repo.update_heartbeat_with_telemetry(
+                node_id="n", used={}, loaded_models=[], gpu_inventory=cards,
+            )
+            _, node_id, payload = conn.execute.await_args.args
+            assert node_id == "n"
+            assert json.loads(payload)["gpu_inventory"] == cards
+        assert conn.execute.await_count == 2
+
     @pytest.mark.asyncio
     async def test_persists_used_and_loaded_models(self):
         pool, conn = make_db()

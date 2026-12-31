@@ -128,3 +128,32 @@ async def test_a_broken_check_is_skipped_and_the_request_goes_on(install):
     install(_EP("broken", _Checker(RuntimeError("bug"))), _EP("good", good))
     await extensions.before_request(request_id="r1")
     assert good.seen == [{"request_id": "r1"}]
+
+
+async def test_explicit_selection_skips_everything_else_and_requires_a_unique_plugin(install, monkeypatch):
+    ext = _Ext()
+    install(_EP("first", ext), _EP("second", RuntimeError("must not import")))
+    monkeypatch.setenv("INFERIA_EXTENSIONS", "first")
+    assert extensions.installed() == (ext,)
+    extensions.installed.cache_clear()
+    monkeypatch.setenv("INFERIA_EXTENSIONS", "")
+    assert not extensions.installed()
+    extensions.installed.cache_clear()
+    monkeypatch.setenv("INFERIA_EXTENSIONS", "missing")
+    with pytest.raises(RuntimeError, match="Missing"):
+        extensions.installed()
+
+
+async def test_required_extensions_fail_closed(install, monkeypatch):
+    from starlette.exceptions import HTTPException
+
+    monkeypatch.setenv("INFERIA_EXTENSIONS", "policy")
+    install(_EP("policy", _Ext(fail=True)))
+    with pytest.raises(RuntimeError):
+        extensions.mount_all("app")
+    with pytest.raises(RuntimeError):
+        await extensions.migrate_all("postgresql://x")
+    install(_EP("policy", _Checker(RuntimeError("down"))))
+    with pytest.raises(HTTPException) as error:
+        await extensions.before_request(request_id="r1")
+    assert error.value.status_code == 503

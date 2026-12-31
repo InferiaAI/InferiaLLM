@@ -24,6 +24,10 @@ from orchestration.provisioning.engine.base import (
 class WorkerAdapter(ProviderAdapter):
     """Pass-through adapter for inferia-worker pools."""
 
+    DISPLAY_NAME = "Self-hosted"
+    DESCRIPTION = "Attach inferia-worker nodes from any network or cloud."
+    POOL_MODE = "worker"
+    CREDENTIAL_MODE = "none"
     ADAPTER_TYPE = AdapterType.ON_PREM
 
     CAPABILITIES = ProviderCapabilities(
@@ -42,6 +46,8 @@ class WorkerAdapter(ProviderAdapter):
         pricing_model=PricingModel.FIXED,
         features={
             "self_registered_nodes": True,
+            "pinned_weights": True,
+            "recipe_engines": ["vllm", "ollama", "infinity", "inferia-diffusion", "triton"],
             "agent_based": True,
             "no_cloud_credentials": True,
         },

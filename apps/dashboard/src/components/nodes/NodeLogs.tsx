@@ -7,45 +7,32 @@ import {
   getEC2Console,
   type ProvisioningEvent,
 } from "@/services/provisioningService";
-import { getNodeLogStream } from "@/services/nodeService";
-
-const DEPIN_PROVIDERS = ["nosana", "akash"];
+import { getNodeLogStream, logStreamUrl } from "@/services/nodeService";
+import { stripAnsi } from "./stripAnsi";
+import type { ComputeProvider } from "@/hooks/useComputeProviders";
 
 interface Props {
   nodeId: string;
   deploymentId?: string;
   containerId?: string;
   className?: string;
-  nodeProvider?: string;
+  poolMode?: ComputeProvider["pool_mode"];
   nodeState?: string;
-}
-
-// Strips ANSI control sequences. Worker forwards container output verbatim
-// (incl. color/cursor escapes); rendering them as plain text leaves visible
-// ESC[ noise, so we filter the common ones before display.
-const ANSI_RE = /\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[=>]/g;
-function stripAnsi(s: string): string {
-  return s.replace(ANSI_RE, "");
 }
 
 export default function NodeLogs(props: Props) {
   const isAwsProvisioning =
-    props.nodeProvider === "aws" &&
+    props.poolMode === "aws" &&
     (props.nodeState === "provisioning" || props.nodeState === "terminated");
 
   if (isAwsProvisioning) {
     return <AwsProvisioningLogs nodeId={props.nodeId} className={props.className} />;
   }
 
-  // DePIN nodes (nosana/akash) have no worker control channel — resolve the
-  // provider job's log stream via the backend and connect to the deployment
-  // WS sidecar instead.
-  if (props.nodeProvider && DEPIN_PROVIDERS.includes(props.nodeProvider)) {
-    return <DepinNodeLogs nodeId={props.nodeId} className={props.className} />;
-  }
-
   return (
     <NodeLogsWS
+      key={JSON.stringify([props.nodeId, props.poolMode, props.deploymentId, props.containerId])}
+      direct={props.poolMode === "direct"}
       nodeId={props.nodeId}
       deploymentId={props.deploymentId}
       containerId={props.containerId}
@@ -54,14 +41,14 @@ export default function NodeLogs(props: Props) {
   );
 }
 
-// ─── WebSocket-based log viewer (original implementation) ────────────────────
-
 function NodeLogsWS({
+  direct,
   nodeId,
   deploymentId,
   containerId,
   className,
 }: {
+  direct: boolean;
   nodeId: string;
   deploymentId?: string;
   containerId?: string;
@@ -71,230 +58,66 @@ function NodeLogsWS({
   const [status, setStatus] = useState<"connecting" | "open" | "closed" | "error">("connecting");
   const [autoScroll, setAutoScroll] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string>("");
-  const wsRef = useRef<WebSocket | null>(null);
-  const preRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    const token = getToken();
-    if (!token) {
-      setStatus("error");
-      setErrorMsg("No auth token. Sign in again.");
-      return;
-    }
-    const params = new URLSearchParams();
-    if (deploymentId) params.set("deployment", deploymentId);
-    if (containerId) params.set("container", containerId);
-    const qs = params.toString();
-
-    const url = toWsUrl(`/v1/admin/workers/${nodeId}/logs${qs ? `?${qs}` : ""}`);
-
-    const ws = openSocket(url);
-    wsRef.current = ws;
-    setStatus("connecting");
-    setErrorMsg("");
-
-    ws.onopen = () => setStatus("open");
-    ws.onmessage = (e) => {
-      try {
-        const obj = JSON.parse(e.data);
-        if (obj.type === "error") {
-          setStatus("error");
-          setErrorMsg(obj.message || "stream error");
-          return;
-        }
-        if (obj.type === "log") {
-          const stream = obj.stream === "stderr" ? "ERR" : "OUT";
-          const line = `[${stream}] ${stripAnsi(obj.data ?? "")}`;
-          setLines((prev) => {
-            // Cap at 2000 lines to avoid runaway memory in long sessions.
-            const next = prev.length > 2000 ? prev.slice(prev.length - 1800) : prev;
-            return [...next, line];
-          });
-        }
-      } catch {
-        setLines((prev) => [...prev, e.data]);
-      }
-    };
-    ws.onerror = () => {
-      setStatus("error");
-      setErrorMsg("WebSocket connection failed.");
-    };
-    ws.onclose = () => setStatus((s) => (s === "error" ? s : "closed"));
-
-    return () => {
-      try { ws.close(); } catch { /* ignore */ }
-    };
-  }, [nodeId, deploymentId, containerId]);
-
-  useEffect(() => {
-    if (autoScroll && preRef.current) {
-      preRef.current.scrollTop = preRef.current.scrollHeight;
-    }
-  }, [lines, autoScroll]);
-
-  return (
-    <div className={cn("rounded-xl border bg-card text-card-foreground shadow-sm overflow-hidden", className)}>
-      <div className="flex items-center justify-between px-4 py-2 border-b text-xs">
-        <div className="flex items-center gap-3 font-mono">
-          <span
-            className={cn(
-              "inline-flex items-center gap-1.5 px-2 py-0.5 rounded border",
-              status === "open" && "border-emerald-500/20 text-emerald-600 dark:text-emerald-400 bg-emerald-500/10",
-              status === "connecting" && "border-amber-500/20 text-amber-600 dark:text-amber-400 bg-amber-500/10",
-              status === "closed" && "border-muted-foreground/20 text-muted-foreground bg-muted-foreground/10",
-              status === "error" && "border-red-500/20 text-red-600 dark:text-red-400 bg-red-500/10",
-            )}
-          >
-            <span
-              className={cn(
-                "w-1.5 h-1.5 rounded-full",
-                status === "open" && "bg-emerald-500 animate-pulse",
-                status === "connecting" && "bg-amber-500 animate-pulse",
-                status === "closed" && "bg-muted-foreground",
-                status === "error" && "bg-red-500",
-              )}
-            />
-            {status}
-          </span>
-          <span className="text-muted-foreground">{lines.length} lines</span>
-          {errorMsg && <span className="text-red-600 dark:text-red-400">{errorMsg}</span>}
-        </div>
-        <label className="inline-flex items-center gap-2 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={autoScroll}
-            onChange={(e) => setAutoScroll(e.target.checked)}
-            className="accent-ember-600"
-          />
-          Auto-scroll
-        </label>
-      </div>
-      <div
-        ref={preRef}
-        className="h-[480px] overflow-y-auto bg-black text-cream/90 font-mono text-xs p-4 whitespace-pre-wrap break-all"
-      >
-        {lines.length === 0 ? (
-          <div className="text-muted-foreground">Waiting for log data…</div>
-        ) : (
-          lines.map((l, i) => <div key={i}>{l}</div>)
-        )}
-      </div>
-    </div>
-  );
-}
-
-// ─── DePIN log viewer (resolves the provider job stream, then connects WS) ───
-//
-// DePIN nodes (nosana/akash) have no worker, so the worker logs WS path is
-// unavailable. The backend's GET /v1/nodes/{id}/log-stream returns either a
-// `{ ws_url, subscription }` descriptor pointing at the deployment WS sidecar
-// (its `ws_url` ALREADY carries the `/api` prefix — do NOT re-prepend it via
-// toWsUrl), or `{ error }` while no provider job is assigned yet (we retry).
-// The connect logic mirrors TerminalLogs.tsx; the viewer markup mirrors
-// NodeLogsWS for a consistent log surface.
-
-function DepinNodeLogs({ nodeId, className }: { nodeId: string; className?: string }) {
-  const [lines, setLines] = useState<string[]>([]);
-  const [status, setStatus] = useState<"connecting" | "open" | "closed" | "error">("connecting");
-  const [autoScroll, setAutoScroll] = useState(true);
-  const [errorMsg, setErrorMsg] = useState<string>("");
-  // Bumping this re-runs the resolve+connect effect (manual or auto retry).
-  const [connectGen, setConnectGen] = useState(0);
-  const wsRef = useRef<WebSocket | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const preRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let ws: WebSocket | undefined;
 
     const connect = async () => {
-      setStatus("connecting");
-      setErrorMsg("");
-      try {
-        const data = await getNodeLogStream(nodeId);
+      if (!getToken()) throw new Error("Sign in again to view logs.");
+      const stream = direct ? await getNodeLogStream(nodeId) : null;
+      if (cancelled) return;
+      const params = new URLSearchParams();
+      if (deploymentId) params.set("deployment", deploymentId);
+      if (containerId) params.set("container", containerId);
+      const qs = params.toString();
+      const url = stream ? logStreamUrl(stream) : toWsUrl(`/v1/admin/workers/${nodeId}/logs${qs ? `?${qs}` : ""}`);
+      const socket = openSocket(url);
+      ws = socket;
+
+      socket.onopen = () => {
         if (cancelled) return;
-
-        if (data.error || !data.ws_url) {
-          // No provider job assigned yet — surface the message and auto-retry.
-          setStatus("error");
-          setErrorMsg(data.error || "No log stream available for this node yet.");
-          retryTimer = setTimeout(() => {
-            if (!cancelled) setConnectGen((g) => g + 1);
-          }, 5_000);
-          return;
-        }
-
-        const { ws_url, subscription } = data;
-
-        // The DePIN ws_url already carries the `/api` prefix — connect to it
-        // as-is. Only relative paths WITHOUT `/api` get toWsUrl's base.
-        let socketUrl: string;
-        if (ws_url.startsWith("/api")) {
-          const u = new URL(window.location.origin);
-          socketUrl = `${u.protocol === "https:" ? "wss:" : "ws:"}//${u.host}${ws_url}`;
-        } else if (ws_url.startsWith("ws://") || ws_url.startsWith("wss://")) {
-          socketUrl = ws_url;
-        } else if (ws_url.startsWith("http://") || ws_url.startsWith("https://")) {
-          socketUrl = ws_url.replace(/^http/, "ws");
-        } else {
-          socketUrl = toWsUrl(ws_url.startsWith("/") ? ws_url : `/${ws_url}`);
-        }
-
-        const ws = openSocket(socketUrl);
-        wsRef.current = ws;
-
-        ws.onopen = () => {
-          setStatus("open");
-          // Subscribe to the provider job's logs.
-          if (subscription) ws.send(JSON.stringify(subscription));
-        };
-        ws.onmessage = (e) => {
-          try {
-            const obj = JSON.parse(e.data);
-            if (obj.type === "error") {
-              setStatus("error");
-              setErrorMsg(obj.message || "stream error");
-              return;
-            }
-            if (obj.type === "log") {
-              const raw = obj.data;
-              const text = typeof raw === "string" ? raw : JSON.stringify(raw);
-              const newLines = stripAnsi(text)
-                .split("\n")
-                .filter((l) => l.trim().length > 0);
-              if (newLines.length === 0) return;
-              setLines((prev) => {
-                // Cap at 2000 lines to avoid runaway memory in long sessions.
-                const next = prev.length > 2000 ? prev.slice(prev.length - 1800) : prev;
-                return [...next, ...newLines];
-              });
-            }
-          } catch {
-            setLines((prev) => [...prev, e.data]);
+        setStatus("open");
+        if (stream?.subscription) socket.send(JSON.stringify(stream.subscription));
+      };
+      socket.onmessage = (event) => {
+        if (cancelled) return;
+        let text = String(event.data);
+        try {
+          const obj = JSON.parse(text);
+          if (obj.type === "error") {
+            setStatus("error");
+            setErrorMsg(obj.message || "Log stream failed.");
+            return;
           }
-        };
-        ws.onerror = () => {
-          setStatus("error");
-          setErrorMsg("WebSocket connection failed.");
-        };
-        ws.onclose = () => setStatus((s) => (s === "error" ? s : "closed"));
-      } catch (err: unknown) {
+          if (obj.type !== "log") return;
+          const prefix = obj.stream === "stderr" ? "[ERR] " : obj.stream === "stdout" ? "[OUT] " : "";
+          text = prefix + (typeof obj.data === "string" ? obj.data : JSON.stringify(obj.data ?? ""));
+        } catch { /* A worker can also emit plain text. */ }
+        const next = stripAnsi(text).split("\n").filter(line => line.trim());
+        setLines(previous => [...previous, ...next].slice(-2000));
+      };
+      socket.onerror = () => {
         if (cancelled) return;
-        const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
         setStatus("error");
-        setErrorMsg(detail || "Failed to initialise log stream.");
-      }
+        setErrorMsg("Log connection failed.");
+      };
+      socket.onclose = () => {
+        if (!cancelled) setStatus(current => current === "error" ? current : "closed");
+      };
     };
-
-    void connect();
-
+    void connect().catch((error: unknown) => {
+      if (cancelled) return;
+      setStatus("error");
+      setErrorMsg(error instanceof Error ? error.message : "Could not open the log stream.");
+    });
     return () => {
       cancelled = true;
-      if (retryTimer) clearTimeout(retryTimer);
-      try { wsRef.current?.close(); } catch { /* ignore */ }
-      wsRef.current = null;
+      ws?.close();
     };
-  }, [nodeId, connectGen]);
+  }, [nodeId, deploymentId, containerId, direct, attempt]);
 
   useEffect(() => {
     if (autoScroll && preRef.current) {
@@ -303,14 +126,14 @@ function DepinNodeLogs({ nodeId, className }: { nodeId: string; className?: stri
   }, [lines, autoScroll]);
 
   return (
-    <div className={cn("rounded-xl border bg-card text-card-foreground shadow-sm overflow-hidden", className)}>
+    <div className={cn("rounded-md border border-border bg-card text-card-foreground overflow-hidden", className)}>
       <div className="flex items-center justify-between px-4 py-2 border-b text-xs">
         <div className="flex items-center gap-3 font-mono">
           <span
             className={cn(
               "inline-flex items-center gap-1.5 px-2 py-0.5 rounded border",
               status === "open" && "border-emerald-500/20 text-emerald-600 dark:text-emerald-400 bg-emerald-500/10",
-              status === "connecting" && "border-amber-500/20 text-amber-600 dark:text-amber-400 bg-amber-500/10",
+              status === "connecting" && "border-border text-muted-foreground",
               status === "closed" && "border-muted-foreground/20 text-muted-foreground bg-muted-foreground/10",
               status === "error" && "border-red-500/20 text-red-600 dark:text-red-400 bg-red-500/10",
             )}
@@ -318,8 +141,8 @@ function DepinNodeLogs({ nodeId, className }: { nodeId: string; className?: stri
             <span
               className={cn(
                 "w-1.5 h-1.5 rounded-full",
-                status === "open" && "bg-emerald-500 animate-pulse",
-                status === "connecting" && "bg-amber-500 animate-pulse",
+                status === "open" && "bg-emerald-500",
+                status === "connecting" && "bg-muted-foreground",
                 status === "closed" && "bg-muted-foreground",
                 status === "error" && "bg-red-500",
               )}
@@ -330,9 +153,14 @@ function DepinNodeLogs({ nodeId, className }: { nodeId: string; className?: stri
           {errorMsg && <span className="text-red-600 dark:text-red-400">{errorMsg}</span>}
         </div>
         <div className="flex items-center gap-3">
-          {status === "error" && (
+          {(status === "error" || status === "closed") && (
             <button
-              onClick={() => setConnectGen((g) => g + 1)}
+              onClick={() => {
+                setStatus("connecting");
+                setErrorMsg("");
+                setLines([]);
+                setAttempt(value => value + 1);
+              }}
               className="px-2 py-0.5 rounded border bg-background hover:bg-muted/50 font-medium"
             >
               Retry
@@ -343,7 +171,7 @@ function DepinNodeLogs({ nodeId, className }: { nodeId: string; className?: stri
               type="checkbox"
               checked={autoScroll}
               onChange={(e) => setAutoScroll(e.target.checked)}
-              className="accent-ember-600"
+              className="accent-foreground"
             />
             Auto-scroll
           </label>
@@ -351,10 +179,10 @@ function DepinNodeLogs({ nodeId, className }: { nodeId: string; className?: stri
       </div>
       <div
         ref={preRef}
-        className="h-[480px] overflow-y-auto bg-black text-cream/90 font-mono text-xs p-4 whitespace-pre-wrap break-all"
+        className="h-[480px] overflow-y-auto bg-background text-foreground font-mono text-xs p-4 whitespace-pre-wrap break-all"
       >
         {lines.length === 0 ? (
-          <div className="text-muted-foreground">Waiting for log data…</div>
+          <div className="text-muted-foreground">{status === "closed" || status === "error" ? "No logs received." : "Waiting for log data…"}</div>
         ) : (
           lines.map((l, i) => <div key={i}>{l}</div>)
         )}
@@ -378,7 +206,7 @@ function AwsProvisioningLogs({ nodeId, className }: { nodeId: string; className?
         const r = await getProvisioningLogs(nodeId, afterRef.current);
         if (cancelled) return;
         if (r.events.length) {
-          setEvents(prev => [...prev, ...r.events]);
+          setEvents(prev => [...prev, ...r.events].slice(-2000));
           if (r.next_after != null) {
             afterRef.current = r.next_after;
           }

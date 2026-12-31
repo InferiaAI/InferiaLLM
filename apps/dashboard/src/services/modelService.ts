@@ -17,16 +17,6 @@ export async function listModels(): Promise<CachedModel[]> {
   return r.data.models || [];
 }
 
-export async function addModel(body: {
-  source: string;
-  model_id: string;
-  revision?: string;
-  engine?: string;
-}) {
-  const r = await computeApi.post("/models", body);
-  return r.data;
-}
-
 export async function deleteModel(id: string): Promise<void> {
   await computeApi.delete(`/models/${id}`);
 }

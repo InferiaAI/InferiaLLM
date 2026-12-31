@@ -1,0 +1,11 @@
+# Optional public keys installed on EC2 workers. Paths are relative to the
+# repository's docker-compose.yml, the first file passed to Compose.
+services:
+  app:
+    volumes:
+      - type: bind
+        source: ${INFERIA_SSH_AUTHORIZED_KEYS_FILE:-./.ssh/authorized_keys}
+        target: /var/lib/inferia/ssh/authorized_keys
+        read_only: true
+        bind:
+          create_host_path: false

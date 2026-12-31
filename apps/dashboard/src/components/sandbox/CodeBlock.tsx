@@ -16,19 +16,19 @@ export function CodeBlock({ code, language }: { code: string; language?: string 
   };
 
   return (
-    <div className="my-2 overflow-hidden rounded-lg border border-border bg-[#0d1117]">
+    <div className="my-2 overflow-hidden border border-border bg-neutral-950">
       <div className="flex items-center justify-between border-b border-white/10 px-3 py-1">
-        <span className="text-[10px] uppercase tracking-wide text-slate-400">{language || "code"}</span>
+        <span className="text-[10px] uppercase tracking-wide text-neutral-400">{language || "code"}</span>
         <button
           type="button"
           onClick={handleCopy}
           aria-label="Copy code"
-          className="text-slate-400 transition-colors hover:text-slate-100"
+          className="text-neutral-400 transition-colors hover:text-neutral-100"
         >
           {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
         </button>
       </div>
-      <pre className="overflow-x-auto p-3 text-xs leading-relaxed text-slate-100">
+      <pre className="overflow-x-auto p-3 text-xs leading-relaxed text-neutral-100">
         <code>{code}</code>
       </pre>
     </div>

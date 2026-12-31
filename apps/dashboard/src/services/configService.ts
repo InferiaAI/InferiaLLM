@@ -1,4 +1,5 @@
 import api, { computeApi } from "@/lib/api";
+import { encodePathName } from "@/lib/pathName";
 
 export interface AWSConfig {
     access_key_id?: string;
@@ -15,36 +16,8 @@ export interface AWSConfig {
     worker_image_tag?: string;
 }
 
-export interface GCPConfig {
-    project_id?: string;
-    service_account_json?: string;
-    region?: string;
-}
-
-export interface NosanaApiKeyEntry {
-    name: string;
-    key: string;
-    is_active: boolean;
-}
-
-export interface NosanaConfig {
-    wallet_private_key?: string;
-    api_key?: string;  // Deprecated: kept for migration
-    api_keys?: NosanaApiKeyEntry[];
-}
-
-export interface AkashConfig {
-    mnemonic?: string;
-}
-
 export interface CloudConfig {
     aws: AWSConfig;
-    gcp: GCPConfig;
-}
-
-export interface DePINConfig {
-    nosana: NosanaConfig;
-    akash: AkashConfig;
 }
 
 export interface HuggingFaceConfig {
@@ -54,7 +27,6 @@ export interface HuggingFaceConfig {
 
 export interface ProvidersConfig {
     cloud: CloudConfig;
-    depin: DePINConfig;
     huggingface: HuggingFaceConfig;
 }
 
@@ -65,16 +37,14 @@ export interface ProviderConfigResponse {
 
 // Initial state helper
 export const initialProviderConfig: ProvidersConfig = {
-    cloud: { aws: {}, gcp: {} },
-    depin: { nosana: {}, akash: {} },
+    cloud: { aws: {} },
     huggingface: { token: "", tokens: [] }
 };
 
-// Universal Provider Credential Types (works for ANY provider)
 export interface ProviderCredentialResponse {
     provider: string;
     name: string;
-    credential_type: string;  // e.g., 'api_key', 'wallet', 'mnemonic', 'access_key'
+    credential_type: string;
     is_active: boolean;
     created_at?: string;
 }
@@ -83,19 +53,6 @@ export interface ProviderCredentialListResponse {
     credentials: ProviderCredentialResponse[];
 }
 
-// Legacy types for backward compatibility
-export interface NosanaApiKeyResponse {
-    name: string;
-    is_active: boolean;
-    created_at?: string;
-}
-
-export interface NosanaApiKeyListResponse {
-    api_keys: NosanaApiKeyResponse[];
-}
-
-// HuggingFace named tokens (managed via the universal credential system,
-// like Nosana API keys). Values are never returned by the API.
 export interface HfTokenResponse {
     name: string;
     is_active: boolean;
@@ -121,73 +78,45 @@ export const ConfigService = {
         return data;
     },
 
-    async updateProviderConfig(config: ProvidersConfig): Promise<void> {
+    async updateProviderConfig(config: {
+        cloud?: Partial<CloudConfig>;
+        huggingface?: HuggingFaceConfig;
+    }): Promise<void> {
         // Wrap in parent object to match backend expectation
         await api.post('/management/config/providers', { providers: config });
     },
 
-    // Universal Provider Credential Management (works for ANY provider: nosana, akash, aws, etc.)
     async listProviderCredentials(provider: string): Promise<ProviderCredentialResponse[]> {
         const { data } = await api.get<ProviderCredentialListResponse>(`/management/config/providers/${provider}/credentials`);
         return data.credentials;
     },
 
     async addProviderCredential(
-        provider: string, 
-        name: string, 
-        credentialType: string, 
+        provider: string,
+        name: string,
+        credentialType: string,
         value: string
     ): Promise<{ provider: string; name: string }> {
-        const { data } = await api.post(`/management/config/providers/${provider}/credentials`, { 
-            name, 
-            credential_type: credentialType, 
-            value 
+        const { data } = await api.post(`/management/config/providers/${provider}/credentials`, {
+            name,
+            credential_type: credentialType,
+            value
         });
         return data;
     },
 
     async updateProviderCredential(
-        provider: string, 
-        name: string, 
+        provider: string,
+        name: string,
         updates: { credential_type?: string; value?: string; is_active?: boolean }
     ): Promise<void> {
-        await api.put(`/management/config/providers/${provider}/credentials/${name}`, updates);
+        await api.put(`/management/config/providers/${provider}/credentials/${encodePathName(name)}`, updates);
     },
 
     async deleteProviderCredential(provider: string, name: string): Promise<void> {
-        await api.delete(`/management/config/providers/${provider}/credentials/${name}`);
+        await api.delete(`/management/config/providers/${provider}/credentials/${encodePathName(name)}`);
     },
 
-    // Legacy convenience methods for backward compatibility
-    async listNosanaApiKeys(): Promise<NosanaApiKeyResponse[]> {
-        const credentials = await this.listProviderCredentials('nosana');
-        // Filter only api_key type credentials and map to legacy format
-        return credentials
-            .filter(c => c.credential_type === 'api_key')
-            .map(c => ({
-                name: c.name,
-                is_active: c.is_active,
-                created_at: c.created_at
-            }));
-    },
-
-    async addNosanaApiKey(name: string, key: string): Promise<{ name: string }> {
-        return this.addProviderCredential('nosana', name, 'api_key', key);
-    },
-
-    async updateNosanaApiKey(name: string, updates: { key?: string; is_active?: boolean }): Promise<void> {
-        const mappedUpdates: any = {};
-        if (updates.key !== undefined) mappedUpdates.value = updates.key;
-        if (updates.is_active !== undefined) mappedUpdates.is_active = updates.is_active;
-        return this.updateProviderCredential('nosana', name, mappedUpdates);
-    },
-
-    async deleteNosanaApiKey(name: string): Promise<void> {
-        return this.deleteProviderCredential('nosana', name);
-    },
-
-    // HuggingFace named tokens — same universal credential system as Nosana
-    // (credential_type 'token'). Values are write-only: never returned on list.
     async listHfTokens(): Promise<HfTokenResponse[]> {
         const credentials = await this.listProviderCredentials('huggingface');
         return credentials

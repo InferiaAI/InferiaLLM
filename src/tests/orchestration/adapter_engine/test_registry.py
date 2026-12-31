@@ -43,9 +43,11 @@ def test_lambda_and_runpod_unregistered():
             get_adapter(name)
 
 
-def test_skypilot_module_removed():
-    with pytest.raises(ImportError):
-        import providers.skypilot  # noqa: F401
+@pytest.mark.parametrize("provider", ["skypilot", "akash"])
+def test_retired_providers_are_unavailable(provider):
+    assert provider not in ADAPTER_REGISTRY
+    with pytest.raises(ValueError):
+        get_adapter(provider)
 
 
 def test_boto3_aws_adapter_removed():
@@ -56,8 +58,8 @@ def test_boto3_aws_adapter_removed():
         )
 
 
-def test_nosana_akash_k8s_worker_still_registered():
-    for name in ("nosana", "akash", "k8s", "worker", "on_prem"):
+def test_available_adapters():
+    for name in ("nosana", "k8s", "worker", "on_prem"):
         assert name in ADAPTER_REGISTRY
 
 
@@ -78,7 +80,7 @@ def test_unknown_provider_raises_valueerror():
     [
         # DePIN / direct-provision providers stop an external paid job on delete.
         ("nosana", True),
-        ("akash", True),
+        ("akash", False),
         ("k8s", True),
         # Cloud providers tear down via the Pulumi reconciler (force_cancel),
         # NOT adapter.deprovision_node on the delete handler.

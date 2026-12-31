@@ -69,9 +69,7 @@ def get_adapter(engine: str) -> ProviderAdapter:
         "anthropic": AnthropicAdapter(),
         "cohere": CohereAdapter(),
         # Compute engines (OpenAI-compatible)
-        "vllm": ComputeAdapter(),
-        "ollama": ComputeAdapter(),
-        "generic": ComputeAdapter(),
+        **{name: ComputeAdapter() for name in TEXT_INFERENCE_ENGINES},
         # Speech engines (OpenAI-compatible /v1/audio/*)
         "speaches": ComputeAdapter(),
         # Embedding engines (OpenAI-compatible for embeddings)

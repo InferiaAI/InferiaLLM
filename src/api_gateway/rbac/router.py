@@ -32,6 +32,7 @@ from sqlalchemy import func
 from datetime import datetime, timezone
 import pyotp
 import qrcode
+from qrcode.image.pure import PyPNGImage
 import io
 import base64
 
@@ -693,9 +694,9 @@ async def totp_setup(request: Request, db: AsyncSession = Depends(get_db)):
         name=user_context.email, issuer_name="Inferia LLM"
     )
 
-    img = qrcode.make(uri)
+    img = qrcode.make(uri, image_factory=PyPNGImage)
     buffered = io.BytesIO()
-    img.save(buffered, format="PNG")
+    img.save(buffered)
     qr_b64 = base64.b64encode(buffered.getvalue()).decode()
 
     # Store secret temporarily or in DB?

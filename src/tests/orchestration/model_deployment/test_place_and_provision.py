@@ -254,7 +254,7 @@ async def test_coldstart_worker_pool_does_not_enqueue(monkeypatch):
 #
 # place_and_provision must dispatch each ColdStart by ``_provisioning_route``:
 #   - "reconciler"     (aws/gcp/azure)      -> jobs_repo.enqueue (UNCHANGED)
-#   - "direct_adapter" (nosana/akash/k8s)   -> _schedule_background(provision_direct_node(...))
+#   - "direct_adapter" (nosana/k8s/k8s)   -> _schedule_background(provision_direct_node(...))
 #   - "self_register"  (worker pool)        -> neither
 #
 # We patch the module-level ``_schedule_background`` with a synchronous spy so
@@ -418,8 +418,8 @@ async def test_coldstart_nosana_schedules_direct_not_enqueue(monkeypatch):
     assert kw["deps"] is deps
 
 
-async def test_coldstart_akash_schedules_direct_not_enqueue(monkeypatch):
-    """An akash (DEPIN) pool ColdStart behaves like nosana: direct background
+async def test_coldstart_k8s_schedules_direct_not_enqueue(monkeypatch):
+    """A k8s pool ColdStart behaves like nosana: direct background
     helper scheduled, no reconciler enqueue."""
     deploy_id = uuid4()
     pool_id = uuid4()
@@ -428,7 +428,7 @@ async def test_coldstart_akash_schedules_direct_not_enqueue(monkeypatch):
     pool_meta = {}
 
     sched_spy, direct_mock = _patch_direct(monkeypatch)
-    deps, jobs_repo = _route_deps(provider="akash", node_id=node_id)
+    deps, jobs_repo = _route_deps(provider="k8s", node_id=node_id)
 
     body, status = await place_and_provision(
         deploy_id=deploy_id,
@@ -449,7 +449,7 @@ async def test_coldstart_akash_schedules_direct_not_enqueue(monkeypatch):
     assert len(sched_spy.scheduled) == 1
     direct_mock.assert_called_once()
     kw = direct_mock.call_args.kwargs
-    assert kw["provider"] == "akash"
+    assert kw["provider"] == "k8s"
     assert kw["node_id"] == node_id
     assert kw["deploy_id"] == deploy_id
 
@@ -531,7 +531,7 @@ def _ami_gate_should_422(*, engine, provider, ami_id) -> bool:
         ("vllm", "aws", "", True),          # blank AMI counts as missing
         ("vllm", "aws", "ami-x", False),    # AWS vLLM with AMI -> ok
         ("vllm", "nosana", None, False),    # DePIN vLLM, no AMI -> NOT gated
-        ("vllm", "akash", None, False),     # DePIN vLLM, no AMI -> NOT gated
+        ("vllm", "k8s", None, False),     # DePIN vLLM, no AMI -> NOT gated
         ("vllm", "on_prem", None, False),   # worker pool vLLM -> NOT gated
         ("ollama", "aws", None, False),     # non-vLLM engine -> not gated
     ],
@@ -958,6 +958,7 @@ async def test_bind_to_ready_warm_path_ok_status_runs_and_publishes(monkeypatch)
       "quantization": "fp8", "enforce_eager": True},
      {"max_model_len": 8192, "gpu_memory_utilization": 0.8, "dtype": "bfloat16",
       "quantization": "fp8", "enforce_eager": True}),
+    ({"revision": "abc3" * 10}, {"revision": "abc3" * 10}),
     ({}, {}),
 ])
 async def test_bind_to_ready_warm_path_sends_vllm_settings(monkeypatch, configuration, expected):
@@ -965,7 +966,8 @@ async def test_bind_to_ready_warm_path_sends_vllm_settings(monkeypatch, configur
     async def _no_mirror(*a, **k):
         return None
 
-    async def _context_unknown(model_id, hf_token=None):
+    async def _context_unknown(model_id, hf_token=None, *, revision=None):
+        assert revision == configuration.get("revision")
         return None
 
     from orchestration.models.model_deployment import mirror_decision, preflight

@@ -1,0 +1,159 @@
+name: Dependency and image checks
+
+# test.yml calls this for pull requests, main and every publication path.
+# Rescan weekly even if the repository has been idle.
+on:
+  workflow_call:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 5 * * 2"
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.8"
+          python-version: "3.12"
+      - name: Verify the committed workspace lock
+        run: uv lock --check
+      - name: Audit core, optional dependencies, build tools and plugins
+        run: |
+          uv audit --locked
+          uv audit --locked --project plugins/hosted
+          uv audit --locked --project plugins/managed-endpoints
+
+  javascript:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        directory:
+          - apps/dashboard
+          - src/orchestration/services/depin-sidecar
+    defaults:
+      run:
+        working-directory: ${{ matrix.directory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+      - name: Verify the lock and block high or critical advisories
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm audit --audit-level=high
+
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: apps/worker/go.mod
+          cache-dependency-path: apps/worker/go.sum
+      - name: Verify modules and check reachable Go vulnerabilities
+        working-directory: apps/worker
+        run: |
+          go mod download
+          go mod verify
+          git diff --exit-code -- go.mod go.sum
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+  images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: core
+            context: .
+            file: deploy/Dockerfile
+            args: ""
+          - name: optional-components
+            context: .
+            file: deploy/Dockerfile
+            args: |
+              INFERIA_BUILD_EXTRAS=k8s
+              INFERIA_BUILD_PLUGINS=managed-endpoints,hosted
+              INFERIA_WITH_DEPIN=1
+          - name: worker
+            context: apps/worker
+            file: apps/worker/Dockerfile
+            args: ""
+    name: Image / ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/build-scan
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          build-args: ${{ matrix.args }}
+      - name: Exercise dashboard configuration under the runtime user
+        if: matrix.name != 'worker'
+        run: |
+          docker run --rm --network none --entrypoint inferiallm inferia-local:checked write-dashboard-config
+      - name: Verify optional SDKs and plugins are installed only when selected
+        if: matrix.name != 'worker'
+        env:
+          VARIANT: ${{ matrix.name }}
+        run: |
+          docker run --rm -i --network none --env VARIANT --entrypoint python inferia-local:checked - <<'PY'
+          import os, shutil
+          from importlib.util import find_spec
+          optional = os.environ["VARIANT"] == "optional-components"
+          for module in ("kubernetes", "inferia_hosted", "inferia_managed_endpoints"):
+              assert bool(find_spec(module)) == optional, module
+          assert bool(shutil.which("node")) == optional
+          assert not shutil.which("pulumi")
+          PY
+
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [postgres, redis, front-envoy]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read the pinned image from the deployment configuration
+        id: compose
+        env:
+          SERVICE: ${{ matrix.service }}
+        run: |
+          export INFERIA_ENV_FILE="$RUNNER_TEMP/compose.env"
+          echo POSTGRES_PASSWORD=render-only > "$INFERIA_ENV_FILE"
+          image=$(docker compose --env-file "$INFERIA_ENV_FILE" --profile '*' config --format json |
+            jq -er --arg service "$SERVICE" '.services[$service].image')
+          [[ "$image" =~ @sha256:[a-f0-9]{64}$ ]]
+          docker pull "$image"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+      - uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: ${{ steps.compose.outputs.image }}
+          grype-version: v0.124.0
+          output-format: table
+          severity-cutoff: high
+          only-fixed: true
+          fail-build: true

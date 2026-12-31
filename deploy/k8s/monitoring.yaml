@@ -1,0 +1,130 @@
+# Apply in the engine namespace. Ensure your Prometheus selectors include
+# both resources. The control plane's /inf/metrics scrape is configured separately.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: inferia-vllm
+  labels:
+    app.kubernetes.io/part-of: inferia
+spec:
+  selector:
+    matchLabels:
+      inferia-engine: vllm
+  podMetricsEndpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+      scrapeTimeout: 5s
+      relabelings:
+        - sourceLabels: [__meta_kubernetes_pod_label_inferia_instance]
+          targetLabel: inferia_instance
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: inferia-vllm
+  labels:
+    app.kubernetes.io/part-of: inferia
+spec:
+  groups:
+    - name: inferia.vllm
+      rules:
+        - alert: InferiaVllmScrapeFailed
+          expr: up{inferia_instance!=""} == 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: 'Check vLLM metrics for {{ $labels.namespace }}/{{ $labels.pod }}'
+            description: 'Check pod startup, the http port, /metrics and network access from Prometheus.'
+        - alert: InferiaVllmDemandMetricsMissing
+          expr: |
+            (up{inferia_instance!=""} == 1)
+            unless on (namespace, pod, inferia_instance)
+            (
+              vllm:num_requests_running{inferia_instance!=""}
+              and on (namespace, pod, inferia_instance, engine)
+              vllm:num_requests_waiting{inferia_instance!=""}
+            )
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: 'Missing KEDA demand gauges on {{ $labels.namespace }}/{{ $labels.pod }}'
+            description: 'The scrape succeeded. Verify both vLLM request gauges, metric filtering and label mappings before relying on autoscaling.'
+        - alert: InferiaVllmQueueBacklog
+          expr: sum by (namespace, inferia_instance) (vllm:num_requests_waiting{inferia_instance!=""}) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: 'Check KEDA and GPU capacity for {{ $labels.inferia_instance }}'
+            description: 'Compare desired and ready replicas. Check scaler errors, the replica ceiling, GPU quota and pending claims.'
+        # Example SLOs. Set these to measured values for the workload and
+        # align the sample floor and window with expected request volume.
+        - alert: InferiaVllmSlowFirstToken
+          expr: |
+            histogram_quantile(0.95,
+              sum by (namespace, inferia_instance, le) (
+                rate(vllm:time_to_first_token_seconds_bucket{inferia_instance!=""}[5m])
+              )
+            ) > 2
+            and
+            sum by (namespace, inferia_instance) (
+              increase(vllm:time_to_first_token_seconds_count{inferia_instance!=""}[5m])
+            ) >= 20
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: 'vLLM p95 first token latency exceeds 2s on {{ $labels.inferia_instance }}'
+            description: 'Compare prompt lengths, engine queue time and gateway first-token latency before raising capacity.'
+        - alert: InferiaVllmSlowDecode
+          expr: |
+            histogram_quantile(0.95,
+              sum by (namespace, inferia_instance, le) (
+                rate(vllm:inter_token_latency_seconds_bucket{inferia_instance!=""}[5m])
+              )
+            ) > 0.05
+            and
+            sum by (namespace, inferia_instance) (
+              increase(vllm:inter_token_latency_seconds_count{inferia_instance!=""}[5m])
+            ) >= 100
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: 'vLLM p95 inter-token latency exceeds 50ms on {{ $labels.inferia_instance }}'
+            description: 'Compare the running batch and cache pressure against the measured per-replica concurrency target.'
+    # Requires kube-state-metrics. Match all three namespace selectors to
+    # K8S_NAMESPACE. PrometheusRule metadata does not scope these queries.
+    - name: inferia.placement
+      rules:
+        - alert: InferiaReplicaShortfall
+          expr: |
+            (
+              max by (cluster, namespace, statefulset) (
+                kube_statefulset_replicas{namespace="inferia-models",statefulset=~"inferia-worker-[0-9a-f]+"}
+              )
+              -
+              max by (cluster, namespace, statefulset) (
+                kube_statefulset_status_replicas_ready{namespace="inferia-models",statefulset=~"inferia-worker-[0-9a-f]+"}
+              )
+            ) > 0
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: '{{ $labels.namespace }}/{{ $labels.statefulset }} is short by {{ $value }} replicas'
+            description: 'Compare desired and ready replicas. Check StatefulSet events for quota rejection, then inspect scheduling, volume claims, image pulls and model startup.'
+        - alert: InferiaPodUnschedulable
+          expr: |
+            max by (cluster, namespace, pod) (
+              kube_pod_status_unschedulable{namespace="inferia-models",pod=~"inferia-worker-[0-9a-f]+-[0-9]+"}
+            ) == 1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: 'Cannot schedule {{ $labels.namespace }}/{{ $labels.pod }}'
+            description: 'Inspect FailedScheduling events. Check allocatable CPU, memory and GPUs, node selectors, taints and volume placement before adding capacity.'

@@ -1,5 +1,8 @@
 from sqlalchemy import Column, String, Integer, DateTime, ForeignKey, func, JSON, Boolean, Float
 from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy import null, select
+from sqlalchemy.orm import with_expression
+from common.inference_privacy import client_ip_logging_enabled
 from ..database import Base
 import uuid
 
@@ -7,7 +10,7 @@ import uuid
 class InferenceLog(Base):
     __tablename__ = "inference_logs"
 
-    id = Column(String, primary_key=True, index=True, default=lambda: str(uuid.uuid4()))
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     deployment_id = Column(
         UUID(as_uuid=True),
         ForeignKey("model_deployments.deployment_id", ondelete="CASCADE"),
@@ -39,3 +42,11 @@ class InferenceLog(Base):
     applied_policies = Column(JSON, nullable=True)  # List of policies applied (e.g. rate_limit, quota)
     
     created_at = Column(DateTime, default=func.now(), index=True)
+
+    @classmethod
+    def select_for_reporting(cls):
+        """Avoid fetching historical addresses or triggering an ORM lazy load."""
+        query = select(cls)
+        if not client_ip_logging_enabled():
+            query = query.options(with_expression(cls.ip_address, null()))
+        return query

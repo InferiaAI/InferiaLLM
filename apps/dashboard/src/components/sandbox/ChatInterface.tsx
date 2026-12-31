@@ -5,13 +5,13 @@ import {
   Loader2,
   Settings2,
   ChevronDown,
-  MessageSquare,
   Trash2,
-  User,
-  Bot,
   Copy,
   Check,
 } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { TextSettings, type TextOptions } from "./TextSettings";
+import { readCompletion } from "./readCompletion";
 import { cn } from "@/lib/utils";
 import { INFERENCE_URL } from "@/lib/api";
 import { getToken } from "@/lib/tokenStore";
@@ -35,14 +35,16 @@ export function ChatInterface({ deployment }: { deployment: ChatDeployment }) {
   const [isLoading, setIsLoading] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
-  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const [options, setOptions] = useState<TextOptions>({});
+  const [draft, setDraft] = useState("");
+  const conversation = useRef<HTMLDivElement>(null);
+  const request = useRef<AbortController | null>(null);
+
+  useEffect(() => () => request.current?.abort(), [deployment.id]);
 
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages]);
-
-  // Reset the inline clear-confirm whenever the conversation or model changes.
-  useEffect(() => setConfirmClear(false), [deployment.id, messages.length]);
+    if (conversation.current) conversation.current.scrollTop = conversation.current.scrollHeight;
+  }, [messages, draft]);
 
   const handleClear = () => {
     if (!confirmClear) {
@@ -78,6 +80,9 @@ export function ChatInterface({ deployment }: { deployment: ChatDeployment }) {
     setMessages((prev) => [...prev, userMessage]);
     setInput("");
     setIsLoading(true);
+    setConfirmClear(false);
+    const controller = new AbortController();
+    request.current = controller;
 
     try {
       const inferenceBaseUrl = INFERENCE_URL.replace(/\/$/, "");
@@ -89,7 +94,8 @@ export function ChatInterface({ deployment }: { deployment: ChatDeployment }) {
           Authorization: `Bearer ${token}`,
           "x-sandbox": "true",
         },
-        body: JSON.stringify({ model: deployment.modelName, messages: fullMessages }),
+        signal: controller.signal,
+        body: JSON.stringify({ model: deployment.modelName, messages: fullMessages, ...options }),
       });
 
       if (!response.ok) {
@@ -97,103 +103,80 @@ export function ChatInterface({ deployment }: { deployment: ChatDeployment }) {
         throw new Error(err.detail || `API Error: ${response.status}`);
       }
 
-      const data = await response.json();
-      const choice = data.choices?.[0];
+      const result = await readCompletion(response, text => setDraft(parseThinking(text).answer));
       const assistantMessage: ChatMessage = {
         id: crypto.randomUUID(),
         role: "assistant",
-        // Store the raw content as-is; the empty/placeholder decision is made at
-        // render time so a reasoning-only response isn't mislabelled.
-        content: choice?.message?.content ?? "",
-        reasoning: choice?.message?.reasoning_content || undefined,
-        tokens: typeof data.usage?.completion_tokens === "number" ? data.usage.completion_tokens : undefined,
+        ...result,
         timestamp: new Date(),
       };
       setMessages((prev) => [...prev, assistantMessage]);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Failed to generate response");
+      if (!controller.signal.aborted) toast.error(error instanceof Error ? error.message : "Failed to generate response");
     } finally {
+      setDraft("");
       setIsLoading(false);
     }
   };
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex items-center justify-between border-b">
-        <button
-          onClick={() => setShowSettings(!showSettings)}
-          className="flex flex-1 items-center justify-between px-4 py-2 text-left text-sm hover:bg-muted/50"
-        >
-          <span className="flex items-center gap-2">
-            <Settings2 className="w-4 h-4" />
-            System Prompt
-          </span>
-          <ChevronDown className={cn("w-4 h-4 transition-transform", showSettings && "rotate-180")} />
-        </button>
-        <button
-          onClick={handleClear}
-          disabled={messages.length === 0 && !confirmClear}
-          className={cn(
-            "mx-2 flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-40",
-            confirmClear
-              ? "bg-red-500/15 text-red-600 hover:bg-red-500/25"
-              : "text-muted-foreground hover:bg-muted"
-          )}
-        >
-          <Trash2 className="h-3.5 w-3.5" />
-          {confirmClear ? "Confirm?" : "Clear"}
-        </button>
-      </div>
-      {showSettings && (
-        <div className="border-b px-4 pb-3 pt-2">
-          <textarea
-            value={systemPrompt}
-            onChange={(e) => setSystemPrompt(e.target.value)}
-            placeholder="Optional system prompt..."
-            className="h-20 w-full resize-none rounded-lg border bg-background px-3 py-2 text-sm"
-          />
+    <form onSubmit={handleSubmit} className="flex min-h-0 flex-auto flex-col">
+      {messages.length > 0 && (
+        <div ref={conversation} role="log" aria-label="Conversation"
+          className="min-h-0 flex-auto divide-y divide-border overflow-y-auto px-4 sm:px-6">
+          {messages.map(message => <ChatMessageItem key={message.id} message={message} />)}
+          {isLoading && <div className="whitespace-pre-wrap break-words py-4 text-sm">{draft || "Generating…"}</div>}
         </div>
       )}
-
-      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
-        {messages.length === 0 ? (
-          <div className="flex h-full flex-col items-center justify-center text-center">
-            <MessageSquare className="w-12 h-12 text-muted-foreground/20 mb-3" />
-            <p className="text-sm text-muted-foreground">Send a message to start the conversation</p>
-          </div>
-        ) : (
-          messages.map((message) => <ChatMessageItem key={message.id} message={message} />)
-        )}
-        {isLoading && (
-          <div className="flex items-center gap-2 text-sm text-muted-foreground">
-            <Loader2 className="w-4 h-4 animate-spin" />
-            Generating...
-          </div>
-        )}
-        <div ref={messagesEndRef} />
-      </div>
-
-      <form onSubmit={handleSubmit} className="border-t p-4">
-        <div className="flex gap-2">
-          <input
-            type="text"
+      <div className={cn("shrink-0 space-y-3 p-4 sm:p-6", messages.length ? "border-t" : "")}>
+        <div className="border border-input bg-background focus-within:ring-1 focus-within:ring-ring">
+          <textarea
+            aria-label="Message"
             value={input}
-            onChange={(e) => setInput(e.target.value)}
-            placeholder="Type your message..."
-            className="flex-1 px-4 py-2 rounded-lg border bg-background focus:ring-1 focus:ring-ember-500 outline-none"
+            onChange={event => setInput(event.target.value)}
+            onKeyDown={event => {
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                event.currentTarget.form?.requestSubmit();
+              }
+            }}
+            placeholder="Type your message…"
+            rows={messages.length ? 2 : 4}
+            className="block max-h-40 w-full resize-y bg-transparent px-4 py-3 text-sm outline-none"
             disabled={isLoading}
           />
-          <button
-            type="submit"
-            disabled={!input.trim() || isLoading}
-            aria-label="Send"
-            className="px-4 py-2 bg-ember-600 text-white rounded-lg hover:bg-ember-700 disabled:opacity-50 transition-colors"
-          >
-            {isLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-          </button>
+          <div className="flex flex-wrap items-center gap-2 px-2 pb-2">
+            <Button type="button" variant="ghost" size="sm" aria-expanded={showSettings}
+              className="gap-1.5 rounded-none text-muted-foreground" onClick={event => {
+                if (!showSettings || event.currentTarget.form?.reportValidity()) setShowSettings(!showSettings);
+              }}>
+              <Settings2 className="h-4 w-4" />
+              <span className="sr-only">System prompt and </span>Settings
+              <ChevronDown className={cn("h-3 w-3", showSettings && "rotate-180")} />
+            </Button>
+            {messages.length > 0 && (
+              <Button type="button" variant="ghost" size="sm" onClick={handleClear} disabled={isLoading}
+                className={cn("gap-1.5 rounded-none", confirmClear ? "text-destructive" : "text-muted-foreground")}>
+                <Trash2 className="h-3.5 w-3.5" />{confirmClear ? "Confirm?" : "Clear"}
+              </Button>
+            )}
+            <Button type="submit" size="sm" disabled={!input.trim() || isLoading} aria-label="Send"
+              className="ml-auto gap-2 rounded-none">
+              {isLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />} Send
+            </Button>
+          </div>
         </div>
-      </form>
-    </div>
+        {showSettings && (
+          <div className="max-h-[32dvh] space-y-3 overflow-y-auto">
+            <label className="block text-xs">System prompt
+              <textarea value={systemPrompt} onChange={event => setSystemPrompt(event.target.value)}
+                placeholder="Optional system prompt…" className="mt-1 block h-16 w-full resize-y border border-input bg-background px-3 py-2 text-sm" />
+            </label>
+            <TextSettings options={options} onChange={setOptions} />
+          </div>
+        )}
+      </div>
+    </form>
   );
 }
 
@@ -213,22 +196,9 @@ export function ChatMessageItem({ message }: { message: ChatMessage }) {
   };
 
   return (
-    <div className={cn("flex gap-3", isUser ? "flex-row-reverse" : "flex-row")}>
-      <div
-        className={cn(
-          "flex h-8 w-8 shrink-0 items-center justify-center rounded-full",
-          isUser ? "bg-ember-100 dark:bg-ember-900/30" : "bg-muted dark:bg-card"
-        )}
-      >
-        {isUser ? <User className="w-4 h-4 text-ember-600" /> : <Bot className="w-4 h-4 text-muted-foreground" />}
-      </div>
-      <div
-        className={cn(
-          "max-w-[85%] flex-1",
-          showBubble && "rounded-lg p-3",
-          showBubble && (isUser ? "border border-ember-500/20 bg-ember-500/10" : "border border-border bg-muted")
-        )}
-      >
+    <div className="min-w-0 space-y-2 break-words py-5">
+      <div className="text-xs font-medium text-muted-foreground">{isUser ? "You" : "Assistant"}</div>
+      <div>
         {isUser ? (
           <p className="whitespace-pre-wrap text-sm">{message.content}</p>
         ) : (
@@ -244,10 +214,10 @@ export function ChatMessageItem({ message }: { message: ChatMessage }) {
         {showBubble && (
           <div className="mt-2 flex items-center justify-end gap-2">
             {!isUser && typeof message.tokens === "number" && (
-              <span className="text-[10px] text-muted-foreground">{message.tokens} tok</span>
+              <span className="text-xs text-muted-foreground">{message.tokens} {message.tokens === 1 ? "token" : "tokens"}</span>
             )}
-            <button onClick={handleCopy} aria-label="Copy message" className="rounded p-1 hover:bg-accent">
-              {copied ? <Check className="w-3 h-3 text-ember-500" /> : <Copy className="w-3 h-3 text-muted-foreground" />}
+            <button type="button" onClick={handleCopy} aria-label="Copy message" className="p-1 hover:bg-accent">
+              {copied ? <Check className="w-3 h-3 text-foreground" /> : <Copy className="w-3 h-3 text-muted-foreground" />}
             </button>
           </div>
         )}

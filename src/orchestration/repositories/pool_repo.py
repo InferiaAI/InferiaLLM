@@ -52,20 +52,11 @@ class ComputePoolRepository:
                     return {}
                 providers = data.get("providers", data)
 
-                # Map provider to config path
-                config_paths = {
-                    "gcp": ("cloud", "gcp"),
-                    "aws": ("cloud", "aws"),
-                    "nosana": ("depin", "nosana"),
-                    "akash": ("depin", "akash"),
-                }
-                path = config_paths.get(provider)
-                if not path:
-                    return {}
-                section = providers
-                for key in path:
-                    section = section.get(key, {})
-                return section
+                for group in ("cloud", "depin"):
+                    section = (providers.get(group) or {}).get(provider)
+                    if isinstance(section, dict):
+                        return section
+                return {}
         except Exception as e:
             logger.warning(f"Could not read provider config from DB: {e}")
             return {}
@@ -127,9 +118,9 @@ class ComputePoolRepository:
             region_constraint,
             is_active,
             lifecycle_state,
-            gpu_count
+            gpu_count, max_nodes, org_id, metadata
         )
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb)
         RETURNING id
         """
         async with self.db.acquire() as conn:
@@ -151,6 +142,9 @@ class ComputePoolRepository:
                 data.get("is_active", True),
                 data.get("lifecycle_state", "running"),
                 data.get("gpu_count", 1),
+                data.get("max_nodes"),
+                data["owner_id"] if data["owner_type"] in ("organization", "org") else None,
+                json.dumps(data["metadata"]) if data.get("metadata") is not None else None,
             )
 
     async def update_pool(self, pool_id: UUID, data: dict):
@@ -273,6 +267,53 @@ class ComputePoolRepository:
 
         async with self.db.acquire() as conn:
             return await conn.fetch(query, *params)
+
+    async def list_page(self, owner_id: str, *, limit: int, offset: int, search: str = ""):
+        """Page the caller's active pools and look up only the requested GPU types."""
+        if not owner_id or not 1 <= limit <= 500 or offset < 0 or len(search) > 128:
+            raise ValueError("Invalid compute pool page")
+
+        # Match owns_pool, including legacy org-owned rows with owner_type user.
+        where = """
+            WHERE is_active AND owner_id = $1 AND owner_type IN ('organization', 'user')
+              AND ($2::text = '' OR strpos(lower(concat_ws(' ', pool_name, id::text,
+                  provider, pool_type, lifecycle_state, array_to_string(allowed_gpu_types, ' '))),
+                  lower($2)) > 0)
+        """
+        query = """
+            SELECT id::text AS pool_id, pool_name, provider, pool_type, is_active,
+                   owner_type, owner_id, COALESCE(allowed_gpu_types, '{}') AS allowed_gpu_types,
+                   COALESCE(max_cost_per_hour, 0)::float8 AS max_cost_per_hour,
+                   COALESCE(is_dedicated, false) AS is_dedicated,
+                   scheduling_policy::text AS scheduling_policy_json,
+                   COALESCE(provider_pool_id, '') AS provider_pool_id,
+                   COALESCE(provider_credential_name, '') AS provider_credential_name,
+                   COALESCE(cluster_id, '') AS cluster_id, COALESCE(NULLIF(gpu_count, 0), 1) AS gpu_count,
+                   lifecycle_state, COALESCE(region_constraint, '{}') AS region_constraint,
+                   max_nodes, created_at, updated_at,
+                   (SELECT count(*) FROM model_deployments d
+                     WHERE d.org_id = $1 AND d.pool_id = compute_pools.id) AS deployment_count,
+                   ARRAY(SELECT i.id::text FROM compute_inventory i
+                         WHERE i.pool_id = compute_pools.id AND i.agent_kind = 'worker'
+                           AND i.state IS DISTINCT FROM 'terminated') AS worker_ids
+            FROM compute_pools
+        """ + where + " ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4"
+        async with self.db.acquire() as conn:
+            async with conn.transaction(isolation="repeatable_read", readonly=True):
+                rows = await conn.fetch(query, owner_id, search, limit, offset)
+                if len(rows) < limit and (rows or not offset):
+                    total = offset + len(rows)
+                else:
+                    total = await conn.fetchval(
+                        "SELECT count(*) FROM compute_pools " + where, owner_id, search,
+                    )
+                types = {gpu.upper() for row in rows for gpu in row["allowed_gpu_types"] if gpu}
+                resources = await conn.fetch(
+                    """SELECT upper(gpu_type), min(gpu_memory_gb)
+                       FROM provider_resources WHERE upper(gpu_type) = ANY($1::text[])
+                       GROUP BY upper(gpu_type)""", list(types),
+                ) if types else []
+        return [dict(row) for row in rows], total, dict(resources)
 
     async def update_pool_cluster_id(self, pool_id: UUID, cluster_id: str):
         """Update the cluster_id for a cluster-based pool."""

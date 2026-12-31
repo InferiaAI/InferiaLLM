@@ -515,6 +515,7 @@ async def test_resume_impl_unbinds_and_places(monkeypatch):
     pool_repo = AsyncMock(spec=ComputePoolRepository)
     pool_repo.get.return_value = {
         "id": pool_id,
+        "provider": "aws",
         "lifecycle_state": "running",
         "metadata": {},
         "allowed_gpu_types": ["g6.xlarge"],
@@ -642,6 +643,7 @@ async def test_resume_reads_ami_id_from_configuration(monkeypatch):
     pool_repo = AsyncMock(spec=ComputePoolRepository)
     pool_repo.get.return_value = {
         "id": pool_id,
+        "provider": "aws",
         "lifecycle_state": "running",
         "metadata": {},
         "allowed_gpu_types": ["g6.xlarge"],
@@ -756,6 +758,7 @@ async def test_resume_ami_id_from_configuration_json_string(monkeypatch):
     pool_repo = AsyncMock(spec=ComputePoolRepository)
     pool_repo.get.return_value = {
         "id": pool_id,
+        "provider": "aws",
         "lifecycle_state": "running",
         "metadata": {},
         "allowed_gpu_types": ["g6.xlarge"],
@@ -864,6 +867,7 @@ async def test_resume_no_ami_id_in_configuration_passes_none(monkeypatch):
     pool_repo = AsyncMock(spec=ComputePoolRepository)
     pool_repo.get.return_value = {
         "id": pool_id,
+        "provider": "aws",
         "lifecycle_state": "running",
         "metadata": {},
         "allowed_gpu_types": ["g6.xlarge"],
@@ -904,7 +908,7 @@ async def test_resume_no_ami_id_in_configuration_passes_none(monkeypatch):
 #      - provision_direct_node IS scheduled via _schedule_background
 #      - the response is 202 PENDING_NODE
 #
-#   2. An akash resume behaves identically.
+#   2. An k8s resume behaves identically.
 #
 #   3. An aws resume still enqueues a reconciler ProvisioningJob (regression
 #      lock so the nosana path change doesn't silently break AWS).
@@ -1079,15 +1083,15 @@ async def test_resume_nosana_schedules_direct_not_enqueue(monkeypatch):
     assert kw["gpu_per_replica"] == 2
 
 
-async def test_resume_akash_schedules_direct_not_enqueue(monkeypatch):
-    """Resuming an akash deployment behaves identically to nosana: direct
+async def test_resume_k8s_schedules_direct_not_enqueue(monkeypatch):
+    """Resuming a k8s deployment behaves identically to nosana: direct
     background helper scheduled, no reconciler enqueue."""
     node_id = uuid4()
     sched_spy, direct_mock = _patch_direct_start(monkeypatch)
     (
         deploy_id, pool_id, org_id, pool_row, pool_meta,
         deploys, pool_repo, inventory, jobs_repo, controller, db_pool, placer,
-    ) = _make_start_mocks("akash", node_id)
+    ) = _make_start_mocks("k8s", node_id)
 
     body, status = await deployment_server._start_deployment_impl(
         deployment_id=str(deploy_id),
@@ -1107,7 +1111,7 @@ async def test_resume_akash_schedules_direct_not_enqueue(monkeypatch):
     assert len(sched_spy.scheduled) == 1
     direct_mock.assert_called_once()
     kw = direct_mock.call_args.kwargs
-    assert kw["provider"] == "akash"
+    assert kw["provider"] == "k8s"
     assert kw["node_id"] == node_id
     assert kw["deploy_id"] == deploy_id
 

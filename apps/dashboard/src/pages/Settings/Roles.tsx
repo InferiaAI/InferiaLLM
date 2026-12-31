@@ -6,6 +6,7 @@ import { Plus, Trash2, Edit, ShieldCheck, RefreshCw } from "lucide-react";
 import { Pagination } from "@/components/ui/Pagination";
 import type { AxiosError } from "axios";
 import { useAuth } from "@/context/AuthContext";
+import { validPathName, pathNameHelp } from "@/lib/pathName";
 
 type ApiErrorResponse = {
   detail?: string;
@@ -100,6 +101,7 @@ export default function Roles() {
   const canCreateRole = isSuperadmin && hasPermission("role:create");
   const canUpdateRole = isSuperadmin && hasPermission("role:update");
   const canDeleteRole = isSuperadmin && hasPermission("role:delete");
+  const invalidName = !editingRole && !validPathName(formData.name);
 
   const getErrorDetail = (error: unknown, fallback: string): string | null => {
     const apiError = error as AxiosError<ApiErrorResponse>;
@@ -140,6 +142,7 @@ export default function Roles() {
 
   const handleSave = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (invalidName) return;
     if (editingRole && !canUpdateRole) {
       toast.error("You don't have permission to update roles");
       return;
@@ -153,7 +156,7 @@ export default function Roles() {
         await rbacService.updateRole(editingRole.name, formData);
         toast.success("Role updated");
       } else {
-        await rbacService.createRole(formData);
+        await rbacService.createRole({ ...formData, name: formData.name.trim() });
         toast.success("Role created");
       }
       dispatch({ type: 'CLOSE_MODAL' });
@@ -314,8 +317,11 @@ export default function Roles() {
                   value={formData.name}
                   onChange={(event) => dispatch({ type: 'SET_FIELD', field: 'formData', value: { ...formData, name: event.target.value } })}
                   disabled={!!editingRole}
+                  aria-invalid={!!formData.name && invalidName}
+                  aria-describedby={formData.name && invalidName ? "role-name-error" : undefined}
                   required
                 />
+                {formData.name && invalidName && <p id="role-name-error" role="alert" className="mt-1 text-xs text-destructive">{pathNameHelp}</p>}
               </div>
               <div>
                 <label htmlFor="role-description" className="block text-sm font-medium mb-1">Description</label>
@@ -351,7 +357,7 @@ export default function Roles() {
                 >
                   Cancel
                 </button>
-                <button type="submit" className="px-4 py-2 text-sm font-medium bg-primary text-primary-foreground rounded-md hover:opacity-90">
+                <button type="submit" disabled={invalidName} className="px-4 py-2 text-sm font-medium bg-primary text-primary-foreground rounded-md hover:opacity-90 disabled:opacity-50">
                   Save
                 </button>
               </div>

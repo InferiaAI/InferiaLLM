@@ -1,7 +1,7 @@
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Optional, List, Literal
 from enum import Enum
-from api_gateway.schemas.common import UTCDateTime
+from api_gateway.schemas.common import NewPathName, UTCDateTime
 
 
 class PermissionEnum(str, Enum):
@@ -146,7 +146,7 @@ class UserInfoResponse(BaseModel):
 
 
 class RoleCreate(BaseModel):
-    name: str  # e.g. "admin"
+    name: NewPathName
     description: Optional[str] = None
     permissions: List[str] = []
 

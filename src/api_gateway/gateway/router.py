@@ -6,6 +6,7 @@ Handles request routing to the orchestration layer.
 from typing import Dict, Optional
 
 from api_gateway.db.database import get_db
+from common.inference_privacy import inference_client_ip
 from fastapi import (
     APIRouter,
     Depends,
@@ -22,7 +23,7 @@ from api_gateway.models import (
 from api_gateway.rbac.router import router as auth_router
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from api_gateway.db.models import Deployment
+from api_gateway.db.models import Deployment, Organization
 
 from api_gateway.gateway.rate_limiter import rate_limiter
 from api_gateway.gateway.http_client import gateway_http_client
@@ -51,8 +52,7 @@ if settings.log_encryption_key:
         )
 elif settings.is_production:
     logger.warning(
-        "LOG_ENCRYPTION_KEY not set in production! Inference logs will NOT be encrypted. "
-        "Set LOG_ENCRYPTION_KEY environment variable to enable encryption."
+        "LOG_ENCRYPTION_KEY is unset. Request payloads will be omitted from inference logs."
     )
 
 router = APIRouter(prefix="/internal", tags=["Internal Inference"])
@@ -61,6 +61,7 @@ router.include_router(auth_router)
 
 # --- Policy Engine: Internal Endpoints ---
 from api_gateway.policy.engine import policy_engine
+from api_gateway.policy.replicas import worker_replicas
 from pydantic import BaseModel
 
 
@@ -121,58 +122,50 @@ from api_gateway.db.models import InferenceLog
 from api_gateway.models import InferenceLogCreate
 
 
-async def _persist_log_background(log_data: InferenceLogCreate, log_id: str):
-    """
-    Background task to persist inference log.
+def prepare_inference_log(log_data: InferenceLogCreate, log_id: str) -> InferenceLog:
+    """Prepare the same redacted row for single and bulk writes."""
+    fields = log_data.model_dump(exclude={"request_payload"})
+    fields["ip_address"] = inference_client_ip(fields["ip_address"])
+    payload = None
+    if log_data.request_payload and encryption_available and encryption_service:
+        payload = {
+            "encrypted": True,
+            "ciphertext": encryption_service.encrypt(log_data.request_payload),
+        }
+    # Never downgrade to plaintext when the encryption key is unavailable.
+    return InferenceLog(id=log_id, request_payload=payload, **fields)
 
-    Creates its own DB session instead of reusing the request-scoped one,
-    which FastAPI closes before the background task runs.
-    """
+
+async def enforce_payload_preference(db: AsyncSession, rows: list[InferenceLog]) -> None:
+    """Discard cached opt-ins revoked while a request streamed or waited in a batch."""
+    deployment_ids = {row.deployment_id for row in rows if row.request_payload}
+    if not deployment_ids:
+        return
+    # Resolve ownership from the stored deployment. One query per batch, and
+    # no additional database work for the default metadata-only path.
+    allowed = await db.scalars(
+        select(Deployment.id)
+        .join(Organization, Deployment.org_id == Organization.id)
+        .where(Deployment.id.in_(deployment_ids), Organization.log_payloads.is_(True))
+    )
+    enabled = {str(deployment_id) for deployment_id in allowed}
+    for row in rows:
+        if row.request_payload and str(row.deployment_id) not in enabled:
+            row.request_payload = None
+
+
+async def _persist_log_background(log_data: InferenceLogCreate, log_id: str):
+    """Split services use an independent session after the HTTP response."""
     from api_gateway.db.database import AsyncSessionLocal
 
     try:
         async with AsyncSessionLocal() as db:
-            # Handle encryption based on availability
-            if encryption_available and encryption_service and log_data.request_payload:
-                request_payload = {
-                    "encrypted": True,
-                    "ciphertext": encryption_service.encrypt(log_data.request_payload),
-                }
-            elif log_data.request_payload:
-                logger.warning(
-                    f"Storing inference log {log_id} WITHOUT encryption - "
-                    "LOG_ENCRYPTION_KEY not configured"
-                )
-                request_payload = {
-                    "encrypted": False,
-                    "plaintext": log_data.request_payload,
-                }
-            else:
-                request_payload = None
-
-            log = InferenceLog(
-                id=log_id,
-                deployment_id=log_data.deployment_id,
-                user_id=log_data.user_id,
-                ip_address=log_data.ip_address,
-                request_id=log_data.request_id,
-                model=log_data.model,
-                request_payload=request_payload,
-                latency_ms=log_data.latency_ms,
-                ttft_ms=log_data.ttft_ms,
-                tokens_per_second=log_data.tokens_per_second,
-                prompt_tokens=log_data.prompt_tokens,
-                completion_tokens=log_data.completion_tokens,
-                total_tokens=log_data.total_tokens,
-                status_code=log_data.status_code,
-                error_message=log_data.error_message,
-                is_streaming=log_data.is_streaming,
-                applied_policies=log_data.applied_policies,
-            )
-            db.add(log)
+            row = prepare_inference_log(log_data, log_id)
+            await enforce_payload_preference(db, [row])
+            db.add(row)
             await db.commit()
-    except Exception as e:
-        logger.error(f"Failed to persist inference log in background: {e}")
+    except Exception as exc:
+        logger.error("Inference log %s was not persisted (%s)", log_id, type(exc).__name__)
 
 
 @router.post("/logs/create")
@@ -264,46 +257,43 @@ async def list_models(
         return ModelsListResponse(data=[])
 
     # Check cache after authentication (include org_id to avoid cross-org leaks)
-    cache_key = (key_record.org_id, skip, limit)
+    bound_id = key_record.deployment_id
+    cache_key = (key_record.org_id, bound_id, skip, limit)
     if cache_key in models_cache:
         return models_cache[cache_key]
 
     # Get this org's models from the database (real deployments) with
     # pagination. Only return models in a 'running' state (READY or RUNNING).
-    result = await db.execute(
-        select(Deployment)
-        .where(
-            (Deployment.org_id == key_record.org_id)
-            & (Deployment.state.in_(["RUNNING", "READY", "ready"]))
-        )
-        .offset(skip)
-        .limit(limit)
+    query = select(Deployment).where(
+        (Deployment.org_id == key_record.org_id)
+        & Deployment.auto_replica_parent_id.is_(None)
+        & (Deployment.state.in_(["RUNNING", "READY", "ready"]))
     )
+    if bound_id:
+        query = query.where(Deployment.id == bound_id)
+    result = await db.execute(query.order_by(Deployment.id).offset(skip).limit(limit))
     all_deployments = result.scalars().all()
 
-    # Health Check for Nosana deployments
     async def check_health(
         client: httpx.AsyncClient, d: Deployment
     ) -> Optional[Deployment]:
-        # Perform health check for Nosana and various inference engines
-        # Often Nosana deployments use vllm, ollama, etc.
-        is_nosana_link = d.endpoint and "nos.ci" in d.endpoint
-        supported_engines = ["nosana", "vllm", "vllm-omni", "ollama", "triton"]
-        if d.engine not in supported_engines and not is_nosana_link:
+        # Orchestration owns pooled readiness. A probe using the deployment
+        # credential cannot authenticate to a worker's pool proxy and a
+        # single parent endpoint says nothing about its serving replicas.
+        if d.pool_id or d.engine not in {"vllm", "vllm-omni", "ollama", "triton"}:
             return d
 
         if (
             not d.endpoint
-            or not d.endpoint.startswith("http")
-            or d.endpoint == "job-running-confidential"
+            or not d.endpoint.startswith(("http://", "https://"))
         ):
             return None
 
         try:
             headers = _health_check_headers(d)
 
-            # 2. Perform health check to /v1/models as requested
-            health_url = f"{d.endpoint.rstrip('/')}/v1/models"
+            base = d.endpoint.rstrip("/").removesuffix("/v1")
+            health_url = f"{base}/v1/models"
             resp = await client.get(health_url, headers=headers, timeout=5.0)
 
             # Validate status code AND that response is valid JSON
@@ -326,7 +316,7 @@ async def list_models(
                 )
         except Exception as e:
             logger.warning(
-                f"Health check failed for Nosana model {d.model_name} at {d.endpoint}: {e}"
+                "Health check failed for deployment %s (%s)", d.id, type(e).__name__
             )
 
         return None
@@ -393,7 +383,7 @@ class ResolveContextResponse(BaseModel):
     rate_limit_config: Optional[Dict] = None
     user_id_context: Optional[str] = None
     org_id: Optional[str] = None
-    log_payloads: bool = True
+    log_payloads: bool = False
 
 
 @router.post("/context/resolve", response_model=ResolveContextResponse)
@@ -433,11 +423,12 @@ async def resolve_inference_context(
             # dashboard-facing deployment API.
             "inference_token": deployment.get("inference_token"),
             "pool_id": deployment.get("pool_id"),
+            "worker_replicas": await worker_replicas(db, deployment),
         },
         rate_limit_config=config.get("rate_limit"),
         user_id_context=user_id_context,
         org_id=deployment["org_id"],
-        log_payloads=result.get("log_payloads", True),
+        log_payloads=result.get("log_payloads") is True,
     )
 
 

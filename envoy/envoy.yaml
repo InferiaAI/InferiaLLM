@@ -68,8 +68,9 @@ static_resources:
                   cluster_header: "x-inferia-route-cluster"
                   timeout: 1800s
                   retry_policy:
-                    retry_on: "5xx,reset,connect-failure"
-                    num_retries: 3
+                    # Never replay a generation after it may have been accepted.
+                    retry_on: "connect-failure,refused-stream"
+                    num_retries: 1
                     per_try_timeout: 0s
           http_filters:
           - name: envoy.filters.http.cors

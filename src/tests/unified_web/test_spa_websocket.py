@@ -39,6 +39,7 @@ async def test_http_still_serves_index(tmp_path):
 
     scope = {
         "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
         "method": "GET",
         "path": "/deep/spa/route",
         "headers": [],

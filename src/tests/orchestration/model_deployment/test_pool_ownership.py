@@ -3,8 +3,6 @@ deployments are recorded under the caller's org, never one named in the body.
 """
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
-from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -109,21 +107,16 @@ def test_a_system_pool_belongs_to_no_org(monkeypatch, method, path, body, attr):
 def listing(monkeypatch):
     asked = []
 
-    class _Stub:
-        def __init__(self, _channel):
-            pass
+    async def _page(self, owner_id, *, limit, offset, search):
+        asked.append((owner_id, limit, offset, search))
+        return [{
+            "pool_id": POOL, "allowed_gpu_types": ["A100"],
+            "provider": "on_prem", "worker_ids": ["not-connected"], "deployment_count": 0,
+        }], 106, {"A100": 80}
 
-        async def ListPools(self, req):
-            asked.append(req.owner_id)
-            return SimpleNamespace(pools=[])
-
-    @asynccontextmanager
-    async def _channel():
-        yield None
-
-    monkeypatch.setattr(ds, "_auth_channel", _channel)
-    monkeypatch.setattr(ds.compute_pool_pb2_grpc, "ComputePoolManagerStub", _Stub)
+    monkeypatch.setattr(pool_repo_mod.ComputePoolRepository, "list_page", _page)
     app = FastAPI()
+    app.state.pool = None
     app.include_router(ds.router)
     return app, asked
 
@@ -133,7 +126,74 @@ def test_list_pools_uses_the_callers_org_not_the_path(listing):
 
     _call(app, "GET", "/deployment/listPools/org-b", None, OWNER)
 
-    assert asked == [OWNER]
+    assert asked == [(OWNER, 100, 0, "")]
+
+
+def test_pool_page_forwards_search_and_preserves_gpu_specs(listing):
+    app, asked = listing
+    response = _call(
+        app, "GET", "/deployment/listPools/org-b?offset=100&limit=20&q=%20rack%20", None, OWNER,
+    )
+    assert asked == [(OWNER, 20, 100, "rack")]
+    assert response.json()["total"] == 106
+    pool = response.json()["pools"][0]
+    assert pool["provider_enabled"] is True
+    assert pool["worker_count"] == 1 and "worker_ids" not in pool
+    assert "connected_workers" not in pool  # No registry, so connectivity is unknown.
+    assert response.json()["pools"][0]["gpu_specs"] == [{"gpu_type": "A100", "vram": 80}]
+
+
+def test_pool_stays_visible_when_provider_disabled(listing, monkeypatch):
+    app, _ = listing
+    monkeypatch.setattr(ds, "ADAPTER_REGISTRY", {})
+    response = _call(app, "GET", "/deployment/listPools/org-a", None, OWNER)
+    pool, = response.json()["pools"]
+    assert pool["provider_enabled"] is False
+    assert "worker_ids" not in pool
+
+
+def test_worker_pool_specs_require_current_connected_telemetry(listing, monkeypatch):
+    from types import SimpleNamespace
+    from orchestration.workers.worker_controller import gpu_inventory as gpu
+    from orchestration.workers.worker_controller.registry import WorkerConn
+
+    async def page(self, owner_id, **kwargs):
+        return [{
+            "pool_id": POOL, "allowed_gpu_types": ["any"], "provider": "on_prem",
+            "worker_ids": ["a", "b"],
+        }], 1, {}
+
+    monkeypatch.setattr(pool_repo_mod.ComputePoolRepository, "list_page", page)
+    monkeypatch.setattr(gpu, "monotonic", lambda: 1000)
+    app, _ = listing
+    registry = {"a": WorkerConn(ws=None, pool_id=POOL)}
+    app.state.worker_controller = SimpleNamespace(registry=registry)
+
+    def specs():
+        result = _call(app, "GET", "/deployment/listPools/org-a", None, OWNER)
+        return result.json()["pools"][0]["gpu_specs"]
+
+    assert specs() == []
+    cards = gpu.reported_cards([
+        {"index": i, "name": "A100", "mem_total_mib": 81408} for i in (0, 1)
+    ], 2)
+    registry["a"].extras["gpu_inventory"] = (990, cards)
+    assert specs() == [{"gpu_type": "A100", "vram": 79.5}]
+    registry["b"] = WorkerConn(ws=None, pool_id=POOL)
+    assert specs() == []  # A connected host without measurements could have smaller cards.
+    registry.pop("b")
+    registry["a"].extras["gpu_inventory"] = (930, cards)
+    assert specs() == []
+    registry.clear()
+    assert specs() == []
+
+
+@pytest.mark.parametrize("params", ["limit=0", "limit=501", "offset=-1", "q=" + "x" * 129])
+def test_invalid_pool_page_does_not_reach_repository(listing, params):
+    app, asked = listing
+    response = _call(app, "GET", "/deployment/listPools/org-a?" + params, None, OWNER)
+    assert response.status_code == 422
+    assert asked == []
 
 
 @pytest.mark.parametrize("org", ["", "None", None], ids=["empty", "None", "no-header"])

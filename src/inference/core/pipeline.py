@@ -42,7 +42,7 @@ class RequestContext:
     user_context_id: str = ""
     org_id: Optional[str] = None
     rate_limit_config: Optional[Dict] = None
-    log_payloads: bool = True
+    log_payloads: bool = False
 
     # --- Populated by Pipeline.resolve_provider ---
     adapter: Optional[ProviderAdapter] = None
@@ -75,7 +75,7 @@ class Pipeline:
         ctx.user_context_id = context["user_id_context"]
         ctx.org_id = context.get("org_id")
         ctx.rate_limit_config = context.get("rate_limit_config")
-        ctx.log_payloads = context.get("log_payloads", True)
+        ctx.log_payloads = context.get("log_payloads") is True
 
     @staticmethod
     async def check_rate_limit(ctx: RequestContext) -> None:
@@ -113,10 +113,11 @@ class Pipeline:
         """
         deployment = ctx.deployment
         engine = deployment.get("engine", default_engine)
-        ctx.engine = engine
+        proxy_url = None if deployment.get("inference_token") else settings.external_proxy_url
+        ctx.engine = "openai" if proxy_url and is_external_engine(engine) else engine
         raw_endpoint = deployment.get("endpoint", "")
         ctx.adapter, ctx.endpoint_url = resolve_upstream(
-            engine, raw_endpoint, settings.external_proxy_url,
+            engine, raw_endpoint, proxy_url,
         )
         ctx.resolve_names = GatewayService.resolves_names_for(deployment)
 

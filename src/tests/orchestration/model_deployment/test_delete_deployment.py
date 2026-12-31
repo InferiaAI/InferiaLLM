@@ -89,6 +89,9 @@ async def test_delete_allows_terminal_states(state):
     assert r.status_code == 200, r.text
     assert r.json()["status"] == "DELETED"
     assert any("DELETE FROM model_deployments" in s for s in conn.executed)
+    assert "DELETE FROM policies WHERE deployment_id = $1" in conn.executed
+    assert ("UPDATE api_keys SET is_active = FALSE, deployment_id = NULL "
+            "WHERE deployment_id = $1") in conn.executed
 
 
 @pytest.mark.parametrize("state", ["CREATED", "PENDING"])

@@ -31,7 +31,10 @@ export function useReadyDeployments(refetchInterval: number | false = false) {
   return useQuery<Deployment[]>({
     queryKey: ["sandbox-deployments"],
     queryFn: async () => {
-      const res = await computeApi.get<DeploymentResponse>("/deployment/deployments");
+      // Match the dashboard list so links beyond the API's first 100 rows work.
+      const res = await computeApi.get<DeploymentResponse>("/deployment/deployments", {
+        params: { limit: 500, offset: 0 },
+      });
       return (res.data.deployments || [])
         .filter((d) => d.state === "READY" || d.state === "RUNNING")
         .map((d) => ({

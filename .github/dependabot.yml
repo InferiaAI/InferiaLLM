@@ -1,0 +1,48 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # uv.lock covers the core project, optional extras, plugins and build tools.
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      python-patches:
+        update-types: [patch]
+
+  - package-ecosystem: npm
+    directories:
+      - /apps/dashboard
+      - /src/orchestration/services/depin-sidecar
+    schedule:
+      interval: weekly
+    groups:
+      npm-patches:
+        update-types: [patch]
+
+  - package-ecosystem: gomod
+    directory: /apps/worker
+    schedule:
+      interval: weekly
+    groups:
+      go-patches:
+        update-types: [patch]
+
+  - package-ecosystem: docker
+    directories:
+      - /deploy
+      - /apps/worker
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly

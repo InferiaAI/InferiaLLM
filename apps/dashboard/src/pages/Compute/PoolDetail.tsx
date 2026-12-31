@@ -1,4 +1,7 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, type ReactNode } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { Button } from "@/components/ui/button";
+import { InfoHint } from "@/components/ui/info-hint";
 import {
   useParams,
   Link,
@@ -10,6 +13,7 @@ import {
 import { RefreshCw, ChevronRight, ScrollText, Terminal, Activity, Trash2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
+import { providerForPool, useComputeProviders, usesWorkerRegistration } from "@/hooks/useComputeProviders";
 import { useAuth } from "@/context/AuthContext";
 import { getPool, deletePool, type PoolView } from "@/services/poolService";
 import { listNodes, deleteNode, type NodeView } from "@/services/nodeService";
@@ -29,9 +33,36 @@ type Tab = "overview" | "nodes" | "workers" | "deployments" | "settings";
 
 interface DeploymentRow {
   deployment_id: string;
+  pool_id?: string;
   model_name?: string;
   state?: string;
   status?: string;
+}
+
+const deploymentPageSize = 25;
+
+function usePoolDeployments(org: string | undefined, id: string | undefined, offset: number) {
+  return useQuery({
+    queryKey: ["deployments", org, "pool", id, offset],
+    enabled: !!id,
+    retry: false,
+    staleTime: 0,
+    gcTime: 0,
+    queryFn: async ({ signal }) => {
+      const { data } = await computeApi.get<{ deployments: DeploymentRow[]; total: number }>(
+        "/deployment/deployments",
+        { params: { pool_id: id, limit: deploymentPageSize, offset }, signal },
+      );
+      if (!Array.isArray(data?.deployments) || !Number.isSafeInteger(data.total) || data.total < 0 ||
+          data.deployments.length > deploymentPageSize || data.deployments.length > data.total ||
+          data.deployments.some(row => typeof row?.deployment_id !== "string" || !row.deployment_id ||
+            (row.pool_id !== undefined && row.pool_id !== id) ||
+            [row.state, row.status, row.model_name].some(value => value != null && typeof value !== "string"))) {
+        throw new Error("Invalid deployment page");
+      }
+      return data;
+    },
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -39,6 +70,7 @@ interface DeploymentRow {
 // ---------------------------------------------------------------------------
 export default function PoolDetail() {
   const location = useLocation();
+  const { id } = useParams<{ id: string }>();
 
   // If the current URL is inside a node sub-route, render NodeDetail as full
   // content-area takeover so deep-links and refreshes work regardless of
@@ -53,15 +85,41 @@ export default function PoolDetail() {
       </Routes>
     );
   }
-  return <PoolDetailContent />;
+  return <PoolDetailContent key={id} />;
+}
+
+// Registration reports device count and whole GiB of system RAM. A zero
+// can also be a missing measurement in the inventory, including placeholders.
+function capacity(worker: WorkerView, key: "gpu" | "memory_gb") {
+  const raw = worker.allocatable?.[key];
+  if (typeof raw !== "string" || !/^[0-9]+$/.test(raw)) return null;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+function connected(worker: WorkerView) {
+  return worker.connected && worker.state !== "terminated";
+}
+
+function poolRestriction(pool: PoolView) {
+  switch (pool.lifecycle_state?.toLowerCase()) {
+    case "error":
+    case "failed": return "Failed";
+    case "stopping": return "Stopping";
+    case "stopped": return "Stopped";
+    case "terminating": return "Terminating";
+    case "terminated": return "Terminated";
+    default: return pool.is_active ? null : "Inactive";
+  }
 }
 
 function PoolDetailContent() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const location = useLocation();
-  const { hasPermission } = useAuth();
+  const { user, hasPermission } = useAuth();
   const canDelete = hasPermission("deployment:delete");
+  const canAdd = hasPermission("deployment:create");
   const canShell = hasPermission("node:shell");
 
   // A pool is created and then linked straight to /pools/:id/workers, so the
@@ -72,34 +130,63 @@ function PoolDetailContent() {
       ? tabFromUrl
       : "overview",
   );
-  const [workers, setWorkers] = useState<WorkerView[]>([]);
+  const [revoking, setRevoking] = useState<string>();
   const [showAddWorker, setShowAddWorker] = useState(false);
   const [pool, setPool] = useState<PoolView | null>(null);
 
-  // Only self-hosted pools take workers; every other provider creates its own
-  // nodes, so there is nothing to list and nothing to poll for.
-  const isWorkerPool = pool?.provider === "on_prem";
+  const catalog = useComputeProviders(!!pool);
+  const adapter = providerForPool(catalog.data, pool?.provider);
+  const isWorkerPool = usesWorkerRegistration(adapter);
+  const existingService = adapter?.capabilities?.features?.existing_endpoint === true;
+  const showHardware = !!adapter && !existingService;
   const [nodes, setNodes] = useState<NodeView[]>([]);
-  const [deployments, setDeployments] = useState<DeploymentRow[]>([]);
+  const [nodesLoaded, setNodesLoaded] = useState(false);
+  const [offset, setOffset] = useState(0);
+  const page = usePoolDeployments(user?.org_id, id, offset);
+  const deployments = page.isSuccess ? page.data.deployments : [];
+  const total = page.isSuccess ? page.data.total : undefined;
   const [loading, setLoading] = useState(true);
   const [deleting, setDeleting] = useState(false);
 
   // Tracks whether the last fetchNodes call errored, so we only toast on an
   // error transition (not on every 15s poll while the backend stays down).
   const nodesErroredRef = useRef(false);
-  const workersErroredRef = useRef(false);
+  const workerList = useQuery({
+    queryKey: ["pool-workers", user?.org_id, id],
+    enabled: !!id && isWorkerPool,
+    queryFn: () => listWorkers(id!),
+    retry: false,
+    gcTime: 0,
+    refetchInterval: 15_000,
+  });
+  const workers = workerList.isSuccess ? workerList.data : [];
+  const online = workers.filter(connected);
+  const gpuCounts = online.map(worker => capacity(worker, "gpu")).filter(n => n !== null);
+  const reported = gpuCounts.reduce((sum, value) => sum + value, 0);
+  const gpuCapacity = !gpuCounts.length ? "—"
+    : gpuCounts.length < online.length ? `≥ ${reported}` : String(reported);
+
+  async function revoke(worker: WorkerView) {
+    if (revoking || !window.confirm(`Revoke ${worker.node_name || worker.node_id}? This disconnects the host and can interrupt active deployments.`)) return;
+    setRevoking(worker.node_id);
+    try {
+      await revokeWorker(worker.node_id);
+      toast.success("Worker revoked");
+      await workerList.refetch();
+    } catch {
+      toast.error("Could not revoke the worker. Refresh the pool and try again.");
+    } finally {
+      setRevoking(undefined);
+    }
+  }
 
   // ---------------------------------------------------------------------------
   // Fetch
   // ---------------------------------------------------------------------------
   const fetchPool = useCallback(
-    async (silent = false) => {
+    (silent = false) => {
       if (!id) return;
-      if (!silent) setLoading(true);
-      try {
-        const p = await getPool(id);
-        setPool(p);
-      } catch (e: unknown) {
+      return getPool(id).then(setPool).catch((e: unknown) => {
         const status = (e as { response?: { status?: number } })?.response
           ?.status;
         if (status === 404) {
@@ -108,72 +195,37 @@ function PoolDetailContent() {
           return;
         }
         if (!silent) toast.error("Failed to load pool");
-      } finally {
+      }).finally(() => {
         if (!silent) setLoading(false);
-      }
+      });
     },
     [id, navigate],
   );
 
-  const fetchWorkers = useCallback(async () => {
-    if (!id || !isWorkerPool) return;
-    try {
-      // A malformed response must not put undefined in state: the table reads
-      // workers.length, so that blanks the whole page.
-      setWorkers((await listWorkers(id)) ?? []);
-      workersErroredRef.current = false;
-    } catch {
-      // Latched like fetchNodes: without this a persistent failure toasts on
-      // every 15s poll.
-      if (!workersErroredRef.current) {
-        workersErroredRef.current = true;
-        toast.error("Failed to load workers");
-      }
-    }
-  }, [id, isWorkerPool]);
-
-  const fetchNodes = useCallback(async () => {
+  const fetchNodes = useCallback(() => {
     if (!id) return;
-    try {
-      const allNodes = await listNodes();
+    return listNodes().then(allNodes => {
       setNodes(allNodes.filter((n) => n.pool_id === id));
-      // Successful fetch (including a legitimately empty pool) clears the error
-      // latch so a future failure toasts again.
+      setNodesLoaded(true);
       nodesErroredRef.current = false;
-    } catch {
-      // Only toast on the transition into an errored state to avoid spamming
-      // a notification on every 15s poll while the backend stays unreachable.
+    }).catch(() => {
+      setNodesLoaded(false);
       if (!nodesErroredRef.current) {
         nodesErroredRef.current = true;
         toast.error("Failed to load nodes");
       }
-    }
-  }, [id]);
-
-  const fetchDeployments = useCallback(async () => {
-    if (!id) return;
-    try {
-      const res = await computeApi.get<{ deployments?: DeploymentRow[] }>(
-        `/deployment/list?pool_id=${id}`,
-      );
-      setDeployments(res.data?.deployments || []);
-    } catch {
-      /* swallow */
-    }
+    });
   }, [id]);
 
   useEffect(() => {
     void fetchPool();
     void fetchNodes();
-    void fetchDeployments();
-    void fetchWorkers();
     const interval = window.setInterval(() => {
       void fetchPool(true);
       void fetchNodes();
-      void fetchWorkers();
     }, 15_000);
     return () => window.clearInterval(interval);
-  }, [fetchPool, fetchNodes, fetchDeployments, fetchWorkers]);
+  }, [fetchPool, fetchNodes]);
 
   // ---------------------------------------------------------------------------
   // Delete
@@ -217,14 +269,71 @@ function PoolDetailContent() {
       </div>
     );
   }
-  if (!pool) return null;
+  if (!pool) return (
+    <p role="alert">Could not load the pool. <button className="underline" onClick={() => void fetchPool()}>Retry</button></p>
+  );
+  const restriction = poolRestriction(pool);
+  const canRegister = canAdd && !restriction;
+  const registered = workers.filter(worker => worker.state !== "terminated").length;
+  const hasReadyGpu = online.some(worker => worker.state === "ready" && capacity(worker, "gpu"));
 
-  const nodeCount = nodes.length;
+  function connectionStatus() {
+    if (catalog.isLoading) return "Checking pool…";
+    if (catalog.isError || !adapter) return "Provider unavailable";
+    if (!isWorkerPool) return "Configured";
+    if (workerList.isError) return "Worker status unavailable";
+    if (!workerList.isSuccess) return "Checking workers…";
+    if (!registered) return "Awaiting worker";
+    if (!online.length) return "Disconnected";
+    return registered === 1 ? "1 worker connected" : `${online.length} of ${registered} workers connected`;
+  }
+
+  function workerGuidance() {
+    if (!isWorkerPool || restriction || !workerList.isSuccess) return null;
+    let hint: string;
+    if (!registered) {
+      hint = canRegister
+        ? "Connect a GPU host before deploying a model."
+        : "Ask a deployment administrator to connect a GPU host.";
+    } else if (!online.length) {
+      hint = "Check the worker logs and control plane address on the host.";
+    } else if (!gpuCounts.length) {
+      hint = "No connected worker has reported GPUs yet.";
+    } else if (!hasReadyGpu) {
+      hint = "Waiting for a worker with GPUs to become ready.";
+    } else if (canRegister && total === 0) {
+      return <>Choose an approved recipe for this pool. <Link to="/dashboard/deployments/new" className="font-medium underline underline-offset-4">Deploy a recipe</Link></>;
+    } else {
+      return <>Check which models are serving. <button className="font-medium underline underline-offset-4" onClick={() => setActiveTab("deployments")}>View deployments</button></>;
+    }
+    return <>{hint} <button className="font-medium underline underline-offset-4" onClick={() => setActiveTab("workers")}>
+      {!registered && canRegister ? "Set up a worker" : "View workers"}
+    </button></>;
+  }
+  const guidance = workerGuidance();
+
+  const workerStatus = workerList.isError ? (
+    <span role="alert" className="flex flex-wrap items-center gap-3 text-sm">
+      Could not load workers.
+      <Button size="sm" variant="outline" disabled={workerList.isFetching}
+        onClick={() => void workerList.refetch()}>Retry</Button>
+    </span>
+  ) : <span role="status" className="text-sm">Checking workers…</span>;
+  const nodeCount = nodesLoaded ? nodes.length : "—";
+  const knownTotals = nodesLoaded && nodes.length > 0 && nodes.every(n => n.gpu_total != null && n.gpu_total >= 0);
+  const knownFree = knownTotals && nodes.every(n => n.gpu_allocated != null && n.gpu_allocated >= 0 &&
+    n.gpu_allocated <= n.gpu_total! && n.state === "ready" && !n.terminating);
   const gpuFree = nodes.reduce(
     (s, n) => s + ((n.gpu_total ?? 0) - (n.gpu_allocated ?? 0)),
     0,
   );
   const gpuTotal = nodes.reduce((s, n) => s + (n.gpu_total ?? 0), 0);
+  const deploymentStatus = page.isError ? (
+    <span role="alert" className="flex flex-wrap items-center gap-3 text-sm">
+      Unavailable
+      <Button size="sm" variant="outline" disabled={page.isFetching} onClick={() => void page.refetch()}>Retry</Button>
+    </span>
+  ) : <span role="status">Loading…</span>;
 
   const tabs: { label: string; value: Tab }[] = [
     { label: "Overview", value: "overview" },
@@ -256,30 +365,25 @@ function PoolDetailContent() {
           <h1 className="text-3xl font-bold tracking-tight mb-2">
             {pool.pool_name || "Unnamed Pool"}
           </h1>
-          <div className="flex items-center gap-2 text-sm text-muted-foreground font-mono flex-wrap">
-            <span>ID:</span>
-            <span className="px-2 py-0.5 rounded border bg-muted/50 text-foreground">
-              {pool.pool_id}
-            </span>
-            <span
-              className={cn(
-                "px-2 py-0.5 rounded border text-xs font-medium capitalize",
-                pool.lifecycle_state === "active" ||
-                  pool.lifecycle_state === "ready"
-                  ? "border-ember-500/20 text-ember-600 dark:text-ember-400 bg-ember-500/10"
-                  : pool.lifecycle_state === "terminated" ||
-                      pool.lifecycle_state === "failed"
-                    ? "border-red-500/20 text-red-600 dark:text-red-400 bg-red-500/10"
-                    : "border-muted-foreground/20 text-muted-foreground bg-muted-foreground/10",
-              )}
-            >
-              {pool.lifecycle_state || "unknown"}
-            </span>
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <span role="status" className="font-medium">{restriction ?? connectionStatus()}</span>
+            <InfoHint label="Pool status">
+              {isWorkerPool
+                ? "Connected workers have an open connection to the control plane. Check Deployments to see which models are serving."
+                : "A configured pool stores the compute settings. Check Deployments to see which models are serving."}
+            </InfoHint>
+            <span className="break-all font-mono text-xs text-muted-foreground">ID {pool.pool_id}</span>
           </div>
         </div>
         <div className="flex items-center gap-2">
           <button
-            onClick={() => void fetchPool()}
+            onClick={() => {
+              void fetchPool();
+              void fetchNodes();
+              void page.refetch();
+              if (isWorkerPool) void workerList.refetch();
+              if (catalog.isError) void catalog.refetch();
+            }}
             className="h-9 px-4 flex items-center gap-2 border rounded-md bg-background hover:bg-muted/50 transition-colors text-sm font-medium"
           >
             <RefreshCw className="w-4 h-4" /> Refresh
@@ -288,7 +392,7 @@ function PoolDetailContent() {
       </div>
 
       {/* Tabs */}
-      <div className="flex items-center gap-1 mb-6">
+      <div className="flex flex-wrap items-center gap-1 mb-6">
         {tabs.map((t) => (
           <button
             key={t.value}
@@ -312,39 +416,35 @@ function PoolDetailContent() {
         {/* ----------------------------------------------------------------- */}
         {activeTab === "overview" && (
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <StatCard label="Nodes" value={String(nodeCount)} />
-            <StatCard
-              label="GPU Free / Total"
-              value={`${gpuFree} / ${gpuTotal}`}
-            />
-            <StatCard label="Deployments" value={String(deployments.length)} />
+            {guidance && <p className="sm:col-span-3 text-sm">{guidance}</p>}
+            {isWorkerPool
+              ? <StatCard label="Connected workers" value={workerList.isSuccess ? online.length : workerStatus} />
+              : <StatCard label="Nodes" value={String(nodeCount)} />}
+            {isWorkerPool
+              ? <StatCard label="Reported GPUs on connected workers" value={gpuCapacity} />
+              : showHardware
+              ? <StatCard label="GPU Free / Total" value={`${knownFree ? gpuFree : "—"} / ${knownTotals ? gpuTotal : "—"}`} />
+              : <StatCard label="Capacity" value={existingService ? "Existing service" : "—"} />}
+            <StatCard label="Deployments" value={total ?? deploymentStatus} />
             <div className="sm:col-span-3 rounded-xl border bg-card text-card-foreground shadow-sm p-6">
               <h3 className="font-mono text-sm font-semibold mb-4">
                 Pool Information
               </h3>
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-6 text-sm">
-                <InfoField label="Provider" value={pool.provider || "—"} />
-                <InfoField label="Type" value={pool.pool_type || "—"} />
-                <InfoField
-                  label="GPU Count"
-                  value={String(pool.gpu_count ?? "—")}
-                />
-                <InfoField
-                  label="Max Cost/hr"
-                  value={
-                    pool.max_cost_per_hour
-                      ? `$${pool.max_cost_per_hour.toFixed(2)}`
-                      : "—"
-                  }
-                />
-                <InfoField
-                  label="GPU Types"
-                  value={(pool.allowed_gpu_types || []).join(", ") || "—"}
-                />
-                <InfoField
-                  label="Dedicated"
-                  value={pool.is_dedicated ? "Yes" : "No"}
-                />
+                <InfoField label="Provider" value={adapter?.display_name || pool.provider || "—"} />
+                {existingService && <InfoField label="Resource ID" value={pool.provider_pool_id || "—"} />}
+                {showHardware && <InfoField label="Type" value={pool.pool_type || "—"} />}
+                <InfoField label="Region" value={pool.region_constraint?.join(", ") || "Any"} />
+                <InfoField label="Max nodes" value={pool.max_nodes?.toString() ?? "No pool limit"} />
+                {isWorkerPool && <InfoField label="GPU limit per model copy" value={String(pool.gpu_count ?? "—")} />}
+                {showHardware && !isWorkerPool && (
+                  <>
+                    <InfoField label="GPU Count" value={String(pool.gpu_count ?? "—")} />
+                    <InfoField label="Max Cost/hr" value={pool.max_cost_per_hour ? `$${pool.max_cost_per_hour.toFixed(2)}` : "—"} />
+                    <InfoField label="GPU Types" value={(pool.allowed_gpu_types || []).join(", ") || "—"} />
+                    <InfoField label="Dedicated" value={pool.is_dedicated ? "Yes" : "No"} />
+                  </>
+                )}
                 <InfoField
                   label="Created"
                   value={
@@ -384,102 +484,83 @@ function PoolDetailContent() {
         {/* ----------------------------------------------------------------- */}
         {/* Workers tab                                                        */}
         {/* ----------------------------------------------------------------- */}
-        {activeTab === "workers" && (
-          <div className="space-y-4">
-            <div className="flex items-center justify-between">
-              <p className="text-sm text-muted-foreground">
-                Each host runs the inferia-worker agent and registers itself
-                with a bootstrap token. Each token registers one host, once,
-                and is short-lived; mint a fresh one per host.
-              </p>
-              <button
-                onClick={() => setShowAddWorker(true)}
-                className="shrink-0 px-4 py-1.5 rounded-md bg-ember-600 hover:bg-ember-700 text-white text-sm font-medium transition-colors"
-              >
-                Add worker
-              </button>
+        {activeTab === "workers" && !isWorkerPool && (
+          catalog.isError ? <p role="alert">Could not check worker registration. <button className="underline"
+            onClick={() => void catalog.refetch()}>Retry</button></p>
+            : <p className="text-sm text-muted-foreground">{catalog.isLoading ? "Checking pool…" : "Worker registration is unavailable for this pool."}</p>
+        )}
+        {activeTab === "workers" && isWorkerPool && (
+          <div className="space-y-4 text-sm">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              {workerList.isSuccess ? (
+                <p className="tabular-nums">
+                  <strong>{online.length}</strong> connected
+                  {online.length > 0 && <> · {gpuCounts.length ? <strong>{gpuCapacity} reported GPU{reported === 1 ? "" : "s"}</strong> : "GPU count unavailable"}</>}
+                </p>
+              ) : workerStatus}
+              {canRegister && (
+                <Button onClick={() => setShowAddWorker(true)}>Add worker</Button>
+              )}
             </div>
-
-            <div className="rounded-xl border bg-card overflow-hidden shadow-sm">
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead className="bg-muted/40 text-xs text-muted-foreground uppercase tracking-wider">
-                    <tr>
-                      <th className="px-6 py-3 text-left font-mono">Node</th>
-                      <th className="px-6 py-3 text-left font-mono">State</th>
-                      <th className="px-6 py-3 text-left font-mono">Connected</th>
-                      <th className="px-6 py-3 text-left font-mono">Models</th>
-                      {canDelete && <th className="px-6 py-3" />}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y">
-                    {workers.length === 0 ? (
-                      <tr>
-                        <td
-                          colSpan={canDelete ? 5 : 4}
-                          className="px-6 py-8 text-center text-muted-foreground"
-                        >
-                          No workers yet. Add one to get an{" "}
-                          <span className="font-mono">.env</span> snippet for
-                          the GPU host.
-                        </td>
-                      </tr>
-                    ) : (
-                      workers.map((w) => (
-                        <tr
-                          key={w.node_id}
-                          className="bg-background hover:bg-muted/50 transition-colors"
-                        >
-                          <td className="px-6 py-4 font-mono text-xs">
-                            {w.node_name || w.node_id.slice(0, 8)}
-                          </td>
-                          <td className="px-6 py-4 text-xs">{w.state}</td>
-                          <td className="px-6 py-4">
-                            <span
-                              className={cn(
-                                "inline-flex items-center px-2 py-0.5 rounded border text-xs font-medium",
-                                w.connected
-                                  ? "border-ember-500/20 text-ember-600 bg-ember-500/10"
-                                  : "border-muted-foreground/20 text-muted-foreground bg-muted-foreground/10",
-                              )}
-                            >
-                              {w.connected ? "online" : "offline"}
-                            </span>
-                          </td>
-                          <td className="px-6 py-4 text-xs font-mono">
-                            {w.loaded_models.length
-                              ? w.loaded_models.join(", ")
-                              : "—"}
-                          </td>
-                          {canDelete && (
-                            <td className="px-6 py-4 text-right">
-                              {/* A revoked worker keeps its row as a record,
-                                  but there is nothing left to revoke. */}
-                              {w.state !== "terminated" && (
-                              <button
-                                onClick={async () => {
-                                  try {
-                                    await revokeWorker(w.node_id);
-                                    toast.success("Worker revoked");
-                                    fetchWorkers();
-                                  } catch {
-                                    toast.error("Failed to revoke worker");
-                                  }
-                                }}
-                                className="text-xs text-red-600 hover:text-red-700"
-                              >
-                                Revoke
-                              </button>
-                              )}
-                            </td>
-                          )}
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
+            {workerList.isSuccess && !workers.length && (
+              <div className="space-y-2 border-t py-10 text-center">
+                <p className="font-semibold">No workers yet</p>
+                <p className="text-muted-foreground">{canRegister
+                  ? "Use Add worker to get the two setup files for your first GPU host."
+                  : restriction ? "This pool cannot accept new workers." : "Ask a deployment administrator to connect a GPU host."}</p>
               </div>
-            </div>
+            )}
+            {workers.length > 0 && (
+              <>
+                <ul aria-label="Workers" className="divide-y border-y">
+                  {workers.map(worker => {
+                    const live = connected(worker);
+                    const gpu = live && capacity(worker, "gpu");
+                    const ram = live && capacity(worker, "memory_gb");
+                    return (
+                      <li key={worker.node_id} className="grid items-center gap-3 py-4 sm:grid-cols-[1.5fr_1fr_1.5fr_1fr_auto]">
+                        <div className="min-w-0 break-all">
+                          <p className="font-semibold">{worker.node_name || worker.node_id.slice(0, 8)}</p>
+                          <span className="text-xs text-muted-foreground">{worker.state}</span>
+                        </div>
+                        <span className="flex items-center gap-2">
+                          <span aria-hidden className={cn("size-2", live ? "bg-foreground" : "border border-muted-foreground")} />
+                          {live ? "online" : "offline"}
+                        </span>
+                        <div className="space-y-1 tabular-nums">
+                          {live ? (
+                            <>
+                              <p>{gpu ? `${gpu} GPU${gpu === 1 ? "" : "s"}` : "No GPUs reported"}</p>
+                              {ram && <p className="text-xs text-muted-foreground">{ram} GiB host RAM</p>}
+                            </>
+                          ) : "—"}
+                        </div>
+                        <span className="break-all text-xs">{live && worker.loaded_models.length ? <><span className="sr-only">Loaded models </span>{worker.loaded_models.join(", ")}</> : "—"}</span>
+                        <div className="flex gap-3">
+                          {live && <Link className="underline underline-offset-4"
+                            to={`/dashboard/compute/pools/${id}/nodes/${worker.node_id}/metrics`}>Metrics</Link>}
+                          {canDelete && worker.state !== "terminated" && (
+                            <button onClick={() => void revoke(worker)} disabled={!!revoking} className="text-muted-foreground hover:underline">
+                              {revoking === worker.node_id ? "Revoking…" : "Revoke"}
+                            </button>
+                          )}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+                {online.length > 0 && (
+                  <p className="text-xs text-muted-foreground">
+                    Counts show registered capacity. Check Metrics for GPU memory use when available.
+                    {gpuCounts.length < online.length && " For missing GPUs, check the NVIDIA driver and container toolkit on that host."}
+                  </p>
+                )}
+                {hasReadyGpu && canRegister && (
+                  <Link to="/dashboard/deployments/new" className="console-button">Deploy a recipe</Link>
+                )}
+                {registered > 0 && !online.length && !restriction && <p className="text-muted-foreground">On the host, check <code>docker compose logs --tail=60 worker</code> and confirm the control plane address.</p>}
+              </>
+            )}
           </div>
         )}
 
@@ -506,7 +587,8 @@ function PoolDetailContent() {
                         colSpan={3}
                         className="px-6 py-8 text-center text-muted-foreground"
                       >
-                        No deployments on this pool.
+                        {total === undefined ? deploymentStatus : total === 0
+                          ? "No deployments on this pool." : "No deployments on this page."}
                       </td>
                     </tr>
                   ) : (
@@ -532,8 +614,8 @@ function PoolDetailContent() {
                             <span
                               className={cn(
                                 "inline-flex items-center px-2 py-0.5 rounded border text-xs font-medium",
-                                dState === "RUNNING" || dState === "ACTIVE"
-                                  ? "border-ember-500/20 text-ember-600 bg-ember-500/10"
+                                dState === "RUNNING" || dState === "ACTIVE" || dState === "READY"
+                                  ? "border-green-500/20 text-green-700 dark:text-green-400 bg-green-500/10"
                                   : dState === "FAILED" ||
                                       dState === "TERMINATED"
                                     ? "border-red-500/20 text-red-600 bg-red-500/10"
@@ -550,6 +632,18 @@ function PoolDetailContent() {
                 </tbody>
               </table>
             </div>
+            {(offset > 0 || total !== undefined && total > 0) && (
+              <nav aria-label="Deployment pages" className="flex flex-wrap items-center gap-2 border-t px-5 py-3 text-sm">
+                <span className="mr-auto text-muted-foreground">
+                  {total !== undefined && (deployments.length
+                    ? `${offset + 1}–${offset + deployments.length} of ${total}` : `${total} total`)}
+                </span>
+                <Button size="sm" variant="outline" disabled={!offset}
+                  onClick={() => setOffset(offset - deploymentPageSize)}>Previous</Button>
+                <Button size="sm" variant="outline" disabled={total === undefined || offset + deploymentPageSize >= total}
+                  onClick={() => setOffset(offset + deploymentPageSize)}>Next</Button>
+              </nav>
+            )}
           </div>
         )}
 
@@ -561,25 +655,16 @@ function PoolDetailContent() {
             <div className="rounded-xl border bg-card text-card-foreground shadow-sm p-6 space-y-4">
               <h3 className="font-mono text-sm font-semibold">Pool Settings</h3>
               <div className="grid grid-cols-2 gap-4 text-sm">
-                <InfoField
-                  label="Max nodes"
-                  value={
-                    (pool as unknown as { max_nodes?: number | null })
-                      ?.max_nodes != null
-                      ? String(
-                          (pool as unknown as { max_nodes?: number }).max_nodes,
-                        )
-                      : "unlimited"
-                  }
-                />
-                <InfoField
+                <InfoField label="Region" value={pool.region_constraint?.join(", ") || "Any"} />
+                <InfoField label="Max nodes" value={pool.max_nodes?.toString() ?? "No pool limit"} />
+                {showHardware && <InfoField
                   label="$/hr cap"
                   value={
                     pool.max_cost_per_hour
                       ? `$${pool.max_cost_per_hour.toFixed(2)}`
                       : "—"
                   }
-                />
+                />}
               </div>
             </div>
 
@@ -610,13 +695,13 @@ function PoolDetailContent() {
         )}
       </div>
 
-      {showAddWorker && (
+      {showAddWorker && isWorkerPool && canRegister && (
         <AddWorkerModal
           poolId={id ?? ""}
           poolName={pool?.pool_name}
           onClose={() => {
             setShowAddWorker(false);
-            void fetchWorkers();
+            void workerList.refetch();
           }}
         />
       )}
@@ -628,7 +713,7 @@ function PoolDetailContent() {
 // Helper sub-components
 // ---------------------------------------------------------------------------
 
-function StatCard({ label, value }: { label: string; value: string }) {
+function StatCard({ label, value }: { label: string; value: ReactNode }) {
   return (
     <div className="rounded-xl border bg-card text-card-foreground shadow-sm p-5">
       <div className="text-xs text-muted-foreground uppercase tracking-wider mb-1">

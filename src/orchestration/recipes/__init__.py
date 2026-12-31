@@ -14,10 +14,10 @@ from __future__ import annotations
 import logging
 import os
 from importlib import resources
-from typing import Dict, Optional
+from typing import Dict, Literal, Optional
 
 import yaml
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 logger = logging.getLogger(__name__)
 
@@ -43,33 +43,37 @@ def _stringify(value):
     return {str(k): str(v) for k, v in value.items()}
 
 
-class EngineProfile(BaseModel):
+class RecipeSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+
+class EngineProfile(RecipeSettings):
     """Per-profile overrides. Empty means the engine's own values apply."""
 
-    port: Optional[int] = None
+    port: Optional[int] = Field(None, ge=1, le=65535)
     image: Optional[str] = None
     model_dir: Optional[str] = None
     health_path: Optional[str] = None
-    image_pull_policy: Optional[str] = None
+    image_pull_policy: Optional[Literal["Always", "Never", "IfNotPresent"]] = None
     cpu_request: Optional[str] = None
     # A boolean rather than an optional cpu_limit, because null would have to
     # mean both "inherit" and "deliberately no ceiling".
     cpu_burstable: Optional[bool] = None
-    memory_gb: Optional[int] = None
+    memory_gb: Optional[int] = Field(None, ge=1)
     env: Dict[str, str] = Field(default_factory=dict)
 
     _env_str = field_validator("env", mode="before")(_stringify)
 
 
-class EngineRecipe(BaseModel):
-    port: int
+class EngineRecipe(RecipeSettings):
+    port: int = Field(ge=1, le=65535)
     image: Optional[str] = None
     model_dir: Optional[str] = None
     health_path: Optional[str] = None
-    image_pull_policy: Optional[str] = None
+    image_pull_policy: Optional[Literal["Always", "Never", "IfNotPresent"]] = None
     cpu_request: Optional[str] = None
     cpu_burstable: Optional[bool] = None
-    memory_gb: Optional[int] = None
+    memory_gb: Optional[int] = Field(None, ge=1)
     env: Dict[str, str] = Field(default_factory=dict)
     profiles: Dict[str, EngineProfile] = Field(default_factory=dict)
 
@@ -88,19 +92,21 @@ class ResolvedRecipe(BaseModel):
     image_pull_policy: str = "IfNotPresent"
     cpu_request: Optional[str] = None
     cpu_burstable: bool = True
-    memory_gb: Optional[int] = None
+    memory_gb: Optional[int] = Field(None, ge=1)
     env: Dict[str, str] = Field(default_factory=dict)
 
 
-class RecipeFile(BaseModel):
-    version: int
+class RecipeFile(RecipeSettings):
+    version: Literal[1]
     default: EngineRecipe
     engines: Dict[str, EngineRecipe] = Field(default_factory=dict)
 
 
 def _read(text: str) -> dict:
     data = yaml.safe_load(text)
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        raise ValueError("Expected a YAML object")
+    return data
 
 
 def _load() -> RecipeFile:
@@ -120,10 +126,19 @@ def _load() -> RecipeFile:
             try:
                 with open(path, encoding="utf-8") as fh:
                     extra = _read(fh.read())
-            except OSError:
-                logger.exception("recipes: could not read %s", path)
-                continue
-            for engine, recipe in (extra.get("engines") or {}).items():
+                if extra.get("version", 1) != 1 or extra.keys() - {"engines", "version"}:
+                    raise ValueError
+                engines = extra.get("engines")
+                if not isinstance(engines, dict) or not engines:
+                    raise ValueError
+                for engine, record in engines.items():
+                    if not isinstance(engine, str) or not engine or engine.lower() != engine:
+                        raise ValueError
+                    if not EngineRecipe.model_validate(record).profiles:
+                        raise ValueError
+            except (OSError, ValueError, yaml.YAMLError):
+                raise ValueError(f"Invalid engine recipe in {name}. Check version, fields and profiles.") from None
+            for engine, recipe in engines.items():
                 builtin.setdefault("engines", {})[engine] = recipe
                 logger.info("recipes: %s overridden by %s", engine, name)
 
@@ -157,11 +172,7 @@ def resolve(engine: Optional[str], profile: str) -> ResolvedRecipe:
     A recognised engine missing the requested profile raises, because that is
     a request for something real that we do not ship.
     """
-    try:
-        recipes = _recipes()
-    except (ValidationError, yaml.YAMLError):
-        logger.exception("recipes: could not load, falling back to defaults")
-        return ResolvedRecipe(engine=str(engine or ""), profile=profile, port=8000)
+    recipes = _recipes()
 
     name = str(engine or "").lower()
     recipe = recipes.engines.get(name)
@@ -203,7 +214,4 @@ def resolve(engine: Optional[str], profile: str) -> ResolvedRecipe:
 
 
 def known_engines() -> list:
-    try:
-        return sorted(_recipes().engines)
-    except (ValidationError, yaml.YAMLError):
-        return []
+    return sorted(_recipes().engines)

@@ -133,8 +133,8 @@ async def create_db_pool():
     """Create database connection pool."""
     return await asyncpg.create_pool(
         dsn=settings.postgres_dsn,
-        min_size=10,
-        max_size=50,
+        min_size=settings.db_pool_min,
+        max_size=settings.db_pool_max,
         command_timeout=60,
     )
 
@@ -327,18 +327,9 @@ async def serve():
     # router accepts an injectable permission factory so we can tighten this
     # later (e.g. by having the gateway forward a permission claim header).
     #
-    # The orchestration Settings model does not declare a jwt_secret_key
-    # field, so we read it from env directly (it's the same value the
-    # api_gateway loads via its own Settings). Fall back to the internal
-    # API key if JWT_SECRET_KEY isn't set — anything ≥32 chars works for
-    # signing worker JWTs in MVP.
-    _worker_jwt_secret = (
-        os.getenv("JWT_SECRET_KEY")
-        or getattr(settings, "internal_api_key", "")
-        or "inferia-worker-secret-placeholder-please-set-JWT_SECRET_KEY-env-var"
-    )
-    if len(_worker_jwt_secret) < 32:
-        _worker_jwt_secret = (_worker_jwt_secret + "_" * 32)[:32]
+    _worker_jwt_secret = os.environ.get("INFERIA_WORKER_JWT_SECRET") or os.getenv("JWT_SECRET_KEY")
+    if not _worker_jwt_secret or len(_worker_jwt_secret) < 32:
+        raise RuntimeError("Set INFERIA_WORKER_JWT_SECRET or JWT_SECRET_KEY to at least 32 characters")
     worker_auth = WorkerAuth(
         secret_key=_worker_jwt_secret,
         algorithm=os.getenv("JWT_ALGORITHM", "HS256"),
@@ -359,28 +350,19 @@ async def serve():
         worker_registry=worker_registry,
         inventory_repo=inventory_repo,
         pool_repo=pool_repo,
-        control_plane_external_url=os.getenv(
-            "CONTROL_PLANE_EXTERNAL_URL", ""
-        ),
+        control_plane_external_url=settings.control_plane_external_url,
         require_permission=_permit_all,
         db_pool=db_pool,
     )
     admin_engine_ami_api.configure(require_permission=_permit_all)
     admin_aws_discovery_api.configure(require_permission=_permit_all)
 
-    # /v1/nodes/* — the new node-centric API. Wires only those adapters that
-    # implement provision_single_node (Nosana, Akash); the worker adapter is
-    # special-cased by the dedicated /add/worker route. k8s adapter is left
-    # absent from this map until its single-node path lands.
+    # Only initialize adapters that expose a node management API. In
+    # particular a catalog lookup must never connect to Kubernetes.
     nodes_adapters = {}
-    for name in ("nosana", "akash"):
-        cls = ADAPTER_REGISTRY.get(name)
-        if cls is None:
-            continue
-        try:
+    for name, cls in ADAPTER_REGISTRY.items():
+        if hasattr(cls, "provision_single_node") or cls.POOL_MODE == "aws":
             nodes_adapters[name] = cls()
-        except Exception as e:
-            logger.warning("could not instantiate %s adapter for /v1/nodes: %s", name, e)
 
     from orchestration.repositories.node_provisioning_repo import (
         NodeProvisioningRepo,
@@ -400,20 +382,11 @@ async def serve():
     provisioning_repo = ProvisioningJobRepository(db_pool)
     node_events_repo = NodeProvisioningRepo(inventory_repo.db)
 
-    # /v1/nodes/{id}/ec2-console requires an AWS adapter instance to
-    # proxy boto3 console_output fetches. Best-effort instantiation.
-    aws_cls = ADAPTER_REGISTRY.get("aws")
-    if aws_cls is not None:
-        try:
-            nodes_adapters["aws"] = aws_cls()
-        except Exception as e:
-            logger.warning("could not instantiate aws adapter for /v1/nodes: %s", e)
-
     nodes_api.configure(
         inventory_repo=inventory_repo,
         pool_repo=pool_repo,
         worker_auth=worker_auth,
-        control_plane_external_url=os.getenv("CONTROL_PLANE_EXTERNAL_URL", ""),
+        control_plane_external_url=settings.control_plane_external_url,
         adapters=nodes_adapters,
         require_permission=_permit_all,
         provisioning_repo=provisioning_repo,
@@ -453,10 +426,11 @@ async def serve():
     app.include_router(deployment_engine_router)
     app.include_router(workers_api.router)
     app.include_router(admin_workers_api.router)
-    app.include_router(admin_engine_ami_api.router)
-    app.include_router(admin_aws_discovery_api.router)
+    if "aws" in ADAPTER_REGISTRY:
+        app.include_router(admin_engine_ami_api.router)
+        app.include_router(admin_aws_discovery_api.router)
+        app.include_router(providers_api.router)
     app.include_router(nodes_api.router)
-    app.include_router(providers_api.router)
     app.include_router(xds_api.router)
 
     # ---------------- Model Cache wiring ----------------
@@ -580,21 +554,12 @@ async def serve():
 
     # Start uvicorn (HTTP)
     config = uvicorn.Config(
-        app, host=settings.host, port=settings.http_port, log_level="info"
+        app, host=settings.host, port=settings.http_port, log_level="info", access_log=False
     )
     http_server = uvicorn.Server(config)
 
-    # Add shutdown handler
-    shutdown_event = asyncio.Event()
-
-    async def shutdown():
-        logger.info("Shutting down servers...")
-        shutdown_event.set()
-        await event_bus.close()
-        await db_pool.close()
-        await http_server.shutdown()
-
-    asyncio.create_task(http_server.serve())
+    # Uvicorn handles SIGINT/SIGTERM. Its task is the shutdown signal.
+    http_task = asyncio.create_task(http_server.serve())
     logger.info(f"HTTP server started on port {settings.http_port}")
 
     # ---------------- Co-located Deployment Dispatcher ----------------
@@ -604,6 +569,8 @@ async def serve():
     # the live WS connections held by this process). Disable with
     # INFERIA_INPROC_DEPLOYMENT_WORKER=0 if you intend to run worker_main
     # standalone via a different bridging mechanism.
+    consumers = []
+    in_flight = set()
     if os.getenv("INFERIA_INPROC_DEPLOYMENT_WORKER", "1") != "0":
         try:
             placement_repo = PlacementRepository(db_pool)
@@ -636,61 +603,37 @@ async def serve():
             from uuid import UUID as _UUID
 
             max_concurrent = int(os.getenv("MAX_CONCURRENT_DEPLOYS", "8"))
+            if max_concurrent < 1:
+                raise ValueError("MAX_CONCURRENT_DEPLOYS must be positive")
             deploy_sem = asyncio.Semaphore(max_concurrent)
 
-            async def _consume_deploy_requests():
-                async def _process(msg_id, event):
-                    async with deploy_sem:
-                        try:
-                            deployment_id = _UUID(event["deployment_id"])
-                            await inproc_worker.handle_deploy_requested(deployment_id)
-                            await event_bus.redis.xack(
-                                "model.deploy.requested",
-                                "deployment-workers",
-                                msg_id,
-                            )
-                        except Exception:
-                            logger.exception(
-                                "in-proc deploy dispatcher failed"
-                            )
+            async def dispatch(stream, handler, msg_id, event):
+                try:
+                    await handler(_UUID(event["deployment_id"]))
+                    await event_bus.redis.xack(stream, "deployment-workers", msg_id)
+                except Exception:
+                    logger.exception("Could not process %s message %s", stream, msg_id)
+                finally:
+                    deploy_sem.release()
 
+            async def consume(stream, handler):
                 async for msg_id, event in event_bus.consume(
-                    stream="model.deploy.requested",
-                    group="deployment-workers",
-                    consumer="inproc-worker-1",
+                    stream=stream, group="deployment-workers", consumer="inproc-worker-1",
                 ):
-                    asyncio.create_task(_process(msg_id, event))
+                    # Acquire before spawning so backlog stays in Redis.
+                    await deploy_sem.acquire()
+                    task = asyncio.create_task(dispatch(stream, handler, msg_id, event))
+                    in_flight.add(task)
+                    task.add_done_callback(in_flight.discard)
 
-            async def _consume_terminate_requests():
-                async def _process(msg_id, event):
-                    async with deploy_sem:
-                        try:
-                            deployment_id = _UUID(event["deployment_id"])
-                            await inproc_worker.handle_terminate_requested(deployment_id)
-                            await event_bus.redis.xack(
-                                "model.terminate.requested",
-                                "deployment-workers",
-                                msg_id,
-                            )
-                        except Exception:
-                            logger.exception(
-                                "in-proc terminate dispatcher failed"
-                            )
-
-                async for msg_id, event in event_bus.consume(
-                    stream="model.terminate.requested",
-                    group="deployment-workers",
-                    consumer="inproc-worker-1",
-                ):
-                    asyncio.create_task(_process(msg_id, event))
-
-            asyncio.create_task(_consume_deploy_requests())
-            asyncio.create_task(_consume_terminate_requests())
+            consumers = [
+                asyncio.create_task(consume("model.deploy.requested", inproc_worker.handle_deploy_requested)),
+                asyncio.create_task(consume("model.terminate.requested", inproc_worker.handle_terminate_requested)),
+            ]
             logger.info("In-process model deployment dispatcher started")
-        except Exception as e:
-            logger.warning(
-                "Failed to start in-process deployment dispatcher: %s", e
-            )
+        except Exception:
+            http_server.should_exit = True
+            raise
 
     # ---------------- Provisioning Reconciler ----------------
     # Single-active reconciler loop: advisory-lock-guarded so only one
@@ -701,7 +644,7 @@ async def serve():
     # rollback scenario.
     reconciler_stop: asyncio.Event | None = None
     reconciler_task: asyncio.Task | None = None
-    if os.getenv("INFERIA_DISABLE_PROVISIONING_RECONCILER", "0") != "1":
+    if "aws" in ADAPTER_REGISTRY and os.getenv("INFERIA_DISABLE_PROVISIONING_RECONCILER", "0") != "1":
         try:
             from orchestration.state_machine.events import (
                 emit_event as _emit_event_to_db,
@@ -832,11 +775,12 @@ async def serve():
         logger.info("Model-cache eviction loop started")
 
     # ---------------- DePIN liveness reconciler ----------------
-    # Periodically polls the real Nosana/Akash job state for RUNNING
+    # Periodically polls the real Nosana job state for RUNNING
     # direct-adapter deployments and fails+deprovisions ones whose container
     # has exited, closing the stale-RUNNING-with-dead-endpoint gap. Disabled
     # via INFERIA_DISABLE_DEPIN_LIVENESS=1 for local dev / unit tests.
-    if os.getenv("INFERIA_DISABLE_DEPIN_LIVENESS", "0") != "1":
+    if (any(cls.POOL_MODE == "direct" for cls in ADAPTER_REGISTRY.values())
+            and os.getenv("INFERIA_DISABLE_DEPIN_LIVENESS", "0") != "1"):
         try:
             from orchestration.workers.depin_liveness_worker import (
                 DepinLivenessWorker,
@@ -866,12 +810,25 @@ async def serve():
             logger.warning("Failed to start DePIN liveness reconciler: %s", e)
 
     # Start gRPC
-    server.add_insecure_port(f"[::]:{settings.grpc_port}")
+    grpc_host = f"[{settings.host}]" if ":" in settings.host else settings.host
+    server.add_insecure_port(f"{grpc_host}:{settings.grpc_port}")
     await server.start()
     logger.info(f"gRPC server started on port {settings.grpc_port}")
 
-    # Wait for shutdown signal
-    await shutdown_event.wait()
+    # A broken dispatcher must not leave a healthy-looking API behind.
+    done, _ = await asyncio.wait([http_task, *consumers], return_when=asyncio.FIRST_COMPLETED)
+    failed = [task for task in consumers if task in done]
+    if failed:
+        http_server.should_exit = True
+    await http_task
+    for task in consumers:
+        task.cancel()
+    await asyncio.gather(*consumers, return_exceptions=True)
+    if in_flight:
+        _, pending = await asyncio.wait(in_flight, timeout=30)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
 
     # Graceful shutdown — signal the reconciler first so its in-flight
     # handlers get the full 30s drain budget before we tear down gRPC + DB.
@@ -897,6 +854,10 @@ async def serve():
         pass
 
     await server.stop(grace=5)
+    await event_bus.close()
+    await db_pool.close()
+    if failed:
+        raise RuntimeError("Deployment dispatcher stopped unexpectedly") from failed[0].exception()
     logger.info("Servers stopped gracefully")
 
 

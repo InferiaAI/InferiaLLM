@@ -134,6 +134,10 @@ class PulumiUpHandler:
         )
         from orchestration.config import settings
 
+        from common.worker_compose import require_registry_image
+
+        image_tag = str(spec.get("worker_image_tag") or settings.worker_image_tag or "")
+        require_registry_image(settings.worker_image, image_tag)
         node_name = None
         async with ctx.db.acquire() as conn:
             row = await conn.fetchrow(
@@ -177,7 +181,7 @@ class PulumiUpHandler:
             node_name=node_name,
             pool_id=str(job.pool_id),
             image=settings.worker_image,
-            image_tag=str(spec.get("worker_image_tag") or settings.worker_image_tag or ""),
+            image_tag=image_tag,
             inference_token=inference_token,
             instance_class=str(spec.get("instance_class") or "normal_gpu"),
             gpu_count=int(spec.get("gpu_count") or 1),

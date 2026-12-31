@@ -1,15 +1,20 @@
-from pydantic import BaseModel, ConfigDict
-from typing import Optional, Dict, Any, Union, List
+from pydantic import BaseModel, BeforeValidator, ConfigDict
+from typing import Annotated, Optional, Dict, Any, Union, List
 from datetime import datetime
 from uuid import UUID
 from api_gateway.schemas.common import UTCDateTime
+from common.inference_privacy import inference_client_ip
+
+
+# Apply at ingestion and when serializing older rows, without editing audit data.
+InferenceClientIP = Annotated[Optional[str], BeforeValidator(inference_client_ip)]
 
 
 class InferenceLogCreate(BaseModel):
     deployment_id: str
     user_id: str
     model: str
-    ip_address: Optional[str] = None
+    ip_address: InferenceClientIP = None
     request_id: Optional[str] = None
     request_payload: Optional[Dict[str, Any]] = None
     latency_ms: Optional[int] = None
@@ -31,7 +36,7 @@ class InferenceLogResponse(BaseModel):
     deployment_id: Union[str, UUID]
     user_id: str
     model: str
-    ip_address: Optional[str] = None
+    ip_address: InferenceClientIP = None
     request_id: Optional[str] = None
     request_payload: Optional[Dict[str, Any]] = None
     latency_ms: Optional[int] = None

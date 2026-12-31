@@ -14,7 +14,7 @@ of four cases:
   - raises PoolAtCapacity:        compute_pools.max_nodes was reached and
                                     no existing node has capacity.
 
-The single SQL query inspects both 'ready' and 'provisioning' rows.
+The first SQL query inspects both 'ready' and 'provisioning' rows.
 Ready wins ties (warm bind > cold co-wait). Within a state, best-fit
 ordering by smallest free GPU count packs concurrent deploys tightly.
 FOR UPDATE SKIP LOCKED prevents two concurrent placers from picking
@@ -97,6 +97,40 @@ class PoolPlacer:
         pool_id: UUID,
         gpu_required: int,
     ) -> PlacementDecision:
+        from orchestration.provisioning.engine.registry import ADAPTER_REGISTRY
+
+        # Direct services own one model binding. They cannot accept a second
+        # worker load command even if the inventory reports spare GPUs.
+        direct = [key for key, cls in ADAPTER_REGISTRY.items() if cls.POOL_MODE == "direct"]
+        match = await self._candidate(conn, pool_id, gpu_required, direct)
+        if match:
+            return match
+
+        # No row exists to lock in an empty pool. Serialize only cold starts
+        # within this pool, then use fresh READ COMMITTED snapshots to see
+        # any placeholder committed while we waited.
+        meta = await conn.fetchrow(
+            "SELECT provider, gpu_count, max_nodes FROM compute_pools "
+            "WHERE id=$1 FOR NO KEY UPDATE", pool_id,
+        )
+        if meta is None:
+            raise ValueError(f"pool not found: {pool_id}")
+        if meta["provider"] not in direct:
+            match = await self._candidate(conn, pool_id, gpu_required, direct)
+            if match:
+                return match
+        if meta["max_nodes"] is not None:
+            count = await conn.fetchval(
+                """SELECT COUNT(*) FROM compute_inventory
+                   WHERE pool_id=$1 AND state IN ('ready', 'provisioning')
+                     AND (metadata->>'terminating') IS DISTINCT FROM 'true'""", pool_id,
+            )
+            if count >= meta["max_nodes"]:
+                raise PoolAtCapacity(current_nodes=count, max_nodes=meta["max_nodes"])
+        return ColdStart(gpu_total_per_node=int(meta["gpu_count"]), provider=meta["provider"])
+
+    @staticmethod
+    async def _candidate(conn, pool_id: UUID, gpu_required: int, direct: list[str]):
         # 1. Try to bind onto an existing node (ready preferred,
         #    provisioning accepted, both must have capacity).
         row = await conn.fetchrow(
@@ -104,6 +138,7 @@ class PoolPlacer:
             SELECT id, state
               FROM compute_inventory
              WHERE pool_id = $1
+               AND provider <> ALL($3::text[])
                AND state IN ('ready', 'provisioning')
                AND (metadata->>'terminating') IS DISTINCT FROM 'true'
                AND gpu_total - gpu_allocated >= $2
@@ -112,41 +147,10 @@ class PoolPlacer:
              LIMIT 1
                FOR UPDATE SKIP LOCKED
             """,
-            pool_id, gpu_required,
+            pool_id, gpu_required, direct,
         )
         if row is not None:
             if row["state"] == "ready":
                 return BindToReady(node_id=row["id"])
             return CoWaitOnProvisioning(node_id=row["id"])
-
-        # 2. No slot — would adding a new node exceed max_nodes?
-        pool_meta = await conn.fetchrow(
-            """
-            SELECT p.provider,
-                   p.gpu_count,
-                   p.max_nodes,
-                   (SELECT COUNT(*) FROM compute_inventory ci
-                     WHERE ci.pool_id = p.id
-                       AND ci.state IN ('ready', 'provisioning')
-                       AND (ci.metadata->>'terminating') IS DISTINCT FROM 'true'
-                   ) AS current_nodes
-              FROM compute_pools p
-             WHERE p.id = $1
-            """,
-            pool_id,
-        )
-        if pool_meta is None:
-            raise ValueError(f"pool not found: {pool_id}")
-
-        max_nodes = pool_meta["max_nodes"]
-        current = int(pool_meta["current_nodes"])
-        if max_nodes is not None and current >= max_nodes:
-            raise PoolAtCapacity(
-                current_nodes=current,
-                max_nodes=max_nodes,
-            )
-
-        return ColdStart(
-            gpu_total_per_node=int(pool_meta["gpu_count"]),
-            provider=str(pool_meta["provider"]),
-        )
+        return None

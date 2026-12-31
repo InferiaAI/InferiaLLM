@@ -2,8 +2,8 @@
 
 The dashboard and API store them at the top of ``configuration``. The nested
 ``config`` block is the older form the worker reads, so it wins where both set
-a key. An unset, ``auto`` or off value is left out, so the engine or the
-worker's GPU profile decides it.
+a key. Leave automatic precision to the engine. Preserve an explicit opt-out
+of prefix caching because the worker enables it by default.
 """
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import json
 import logging
 import re
 from typing import Any, Optional
+from orchestration.messaging.uri_validation import validate_hf_revision
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +58,8 @@ def _flag(value: Any) -> bool:
 _FIELDS = {
     "max_model_len": ("max_model_len", _positive_int, "a positive whole number"),
     "max_num_seqs": ("max_num_seqs", _positive_int, "a positive whole number"),
+    "max_num_batched_tokens": ("max_num_batched_tokens", _positive_int, "a positive whole number"),
+    "enable_prefix_caching": ("enable_prefix_caching", _flag, "true or false"),
     "gpu_memory_utilization": ("gpu_memory_utilization", _fraction, "a number above 0, up to 1"),
     "gpu_util": ("gpu_memory_utilization", _fraction, "a number above 0, up to 1"),
     "dtype": ("dtype", _name, "a data type name"),
@@ -76,9 +79,33 @@ def _as_dict(configuration: Any) -> dict:
     return configuration if isinstance(configuration, dict) else {}
 
 
+def revision_from(configuration: Any) -> str | None:
+    """Worker specs nest settings in config. A nested override cannot replace a pin."""
+    cfg = _as_dict(configuration)
+    nested = cfg.get("config")
+    if not isinstance(nested, dict):
+        nested = {}
+    if "revision" in cfg:
+        revision = validate_hf_revision(cfg["revision"])
+        if "revision" in nested and nested["revision"] != revision:
+            raise ValueError("revision conflicts with config.revision")
+        return revision
+    if "revision" in nested:
+        return validate_hf_revision(nested["revision"])
+    return None
+
+
 def _parse(configuration: Any) -> tuple[dict, list[str]]:
     cfg = _as_dict(configuration)
-    settings: dict = {}
+    revision = revision_from(cfg)
+    nested = cfg.get("config")
+    if not isinstance(nested, dict):
+        nested = {}
+    # Legacy overrides must go through the same validation as top-level fields.
+    cfg = {**cfg, **nested}
+    settings = {key: value for key, value in nested.items() if key not in _FIELDS}
+    if revision is not None:
+        settings["revision"] = revision
     errors: list[str] = []
     for key, (target, parse, expected) in _FIELDS.items():
         raw = cfg.get(key)
@@ -89,7 +116,10 @@ def _parse(configuration: Any) -> tuple[dict, list[str]]:
         except (TypeError, ValueError):
             errors.append(f"{key} must be {expected}")
             continue
-        if value is False:
+        if target == "kv_cache_dtype" and value == "int8":
+            errors.append("kv_cache_dtype int8 is unsupported by the pinned vLLM image")
+            continue
+        if value is False and target != "enable_prefix_caching" and key not in nested:
             continue
         settings.setdefault(target, value)
     return settings, errors
@@ -97,17 +127,19 @@ def _parse(configuration: Any) -> tuple[dict, list[str]]:
 
 def invalid_settings(configuration: Any) -> list[str]:
     """What is wrong with a configuration's settings; empty when it can be used."""
-    return _parse(configuration)[1]
+    try:
+        return _parse(configuration)[1]
+    except ValueError as exc:
+        return [str(exc)]
 
 
 def settings_from(configuration: Any) -> dict:
     """The settings to hand the engine. Rows from before validation may hold a
-    bad value: it is skipped, because failing here would strand the deployment."""
+    bad value. Skip invalid tuning hints, but never discard a revision pin."""
     settings, errors = _parse(configuration)
     if errors:
         logger.warning("Ignoring invalid vLLM settings: %s", "; ".join(errors))
-    nested = _as_dict(configuration).get("config")
-    return {**settings, **nested} if isinstance(nested, dict) else settings
+    return settings
 
 
 async def settings_for_dispatch(
@@ -121,8 +153,13 @@ async def settings_for_dispatch(
     settings = settings_from(configuration)
     scheme, _, model_id = str(artifact_uri).rpartition("://")
     if scheme not in ("", "hf"):  # only Hugging Face can be asked
+        if "revision" in settings:
+            raise ValueError("revision requires a Hugging Face model")
         return settings
-    native = await fetch_native_max_len(model_id, hf_token)
+    if "revision" in settings:
+        native = await fetch_native_max_len(model_id, hf_token, revision=settings["revision"])
+    else:
+        native = await fetch_native_max_len(model_id, hf_token)
     if not native:
         return settings
     settings["native_max_model_len"] = native

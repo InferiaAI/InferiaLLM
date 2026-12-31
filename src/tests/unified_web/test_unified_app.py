@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
-from starlette.routing import Mount
+from starlette.routing import Match, Mount
 
 # NOTE: ``unified_web/__init__.py`` does ``from unified_web.app import app``,
 # which rebinds the package attribute ``unified_web.app`` to the FastAPI
@@ -58,14 +58,17 @@ def test_routing_structure_mounts_and_root_v2(monkeypatch, tmp_path):
     # SPA catch-all present when a dash dir exists (root mount path is "").
     assert any(_is_root_mount(r) for r in routes)
 
-    # /v2/{path} lives at the parent ROOT (NOT a Mount, NOT under /api).
-    v2_routes = [r for r in routes if "/v2/" in _route_path(r)]
-    assert v2_routes, "expected a /v2/{path} route at the parent root"
-    for r in v2_routes:
-        assert not isinstance(r, Mount)
-        # The literal root path, never /api/v2 or /inf/v2.
-        assert not _route_path(r).startswith("/api")
-        assert not _route_path(r).startswith("/inf")
+    assert app.url_path_for("proxy_v2_registry", path="catalog") == "/v2/catalog"
+
+
+def _handler_index(app, path):
+    """Match a real request, including routers grouped by FastAPI."""
+    scope = {"type": "http", "method": "GET", "path": path}
+    for index, route in enumerate(app.routes):
+        if route.matches(scope)[0] is Match.FULL:
+            assert not isinstance(route, Mount), f"{path} was shadowed by a mount"
+            return index
+    pytest.fail(f"Missing route {path}")
 
 
 def test_v2_registered_before_spa_catchall(monkeypatch, tmp_path):
@@ -89,9 +92,7 @@ def test_v2_registered_before_spa_catchall(monkeypatch, tmp_path):
         for i, r in enumerate(app.routes)
         if isinstance(r, Mount) and _route_path(r) == "/inf"
     )
-    v2_index = min(
-        i for i, r in enumerate(app.routes) if "/v2/" in _route_path(r)
-    )
+    v2_index = _handler_index(app, "/v2/catalog")
 
     # Everything specific is registered before the "/" catch-all.
     assert v2_index < spa_index
@@ -113,7 +114,7 @@ def test_no_spa_mount_without_dashboard_dir(monkeypatch, tmp_path):
     # Sub-apps + root /v2 are still wired.
     assert "/api" in mount_paths
     assert "/inf" in mount_paths
-    assert any("/v2/" in _route_path(r) for r in app.routes)
+    _handler_index(app, "/v2/catalog")
 
 
 def test_parent_routes_do_not_echo_the_submitted_value(monkeypatch, tmp_path):
@@ -158,29 +159,9 @@ def test_auth_routes_at_root_before_spa(monkeypatch, tmp_path):
     monkeypatch.setenv("INFERIA_DASHBOARD_DIR", str(tmp_path))
 
     app = uw.build_unified_app()
-    auth_routes = [
-        r for r in app.routes if _route_path(r) in ("/auth/start", "/auth/callback")
-    ]
-    assert {_route_path(r) for r in auth_routes} == {"/auth/start", "/auth/callback"}
-    for r in auth_routes:
-        assert not isinstance(r, Mount)
-        assert not _route_path(r).startswith("/api")
-        assert not _route_path(r).startswith("/inf")
-
     spa_index = next(i for i, r in enumerate(app.routes) if _is_root_mount(r))
-    for r in auth_routes:
-        assert app.routes.index(r) < spa_index
-
-
-# ---------------------------------------------------------------------------
-# 2) Request dispatch + SPA — real ASGI round-trip with a neutralised lifespan.
-# ---------------------------------------------------------------------------
-#
-# Starlette 0.35 + httpx 0.28 break ``fastapi.testclient.TestClient`` (it
-# forwards ``app=`` to ``httpx.Client``, which httpx 0.28 removed). Use the
-# repo's own pattern — ``httpx.AsyncClient`` over ``ASGITransport`` — and drive
-# the unified app's OWN ``combined_lifespan`` via ``lifespan_context`` so the
-# real startup/shutdown path (with its side effects neutralised) is exercised.
+    for path in ("/auth/start", "/auth/callback"):
+        assert _handler_index(app, path) < spa_index
 
 
 @pytest_asyncio.fixture

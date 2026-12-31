@@ -55,7 +55,7 @@ class ProviderCapabilities:
     requires_sidecar: bool = False
     supports_direct_provisioning: bool = True
     supports_cluster_mode: bool = (
-        False  # Persistent cluster (SkyPilot) vs job-based (Nosana)
+        False  # Persistent cluster vs job-based (Nosana)
     )
     # When True, this provider's nodes fetch model weights straight from the
     # origin (e.g. huggingface.co) rather than through the control plane's HF
@@ -106,6 +106,12 @@ class ProviderAdapter(ABC):
     3. Implement all abstract methods
     """
 
+    # Lifecycle is independent of location. A cloud can serve a complete
+    # inference job directly, or supply machines that register as workers.
+    DISPLAY_NAME = ""
+    DESCRIPTION = ""
+    POOL_MODE = "direct"
+    CREDENTIAL_MODE = "operator"
     ADAPTER_TYPE: AdapterType = AdapterType.CLOUD
     CAPABILITIES: ProviderCapabilities = ProviderCapabilities()
 
@@ -212,7 +218,7 @@ class ProviderAdapter(ABC):
         raise NotImplementedError
 
     # -------------------------------------------------
-    # CLUSTER MODE (Optional - for SkyPilot-style persistent clusters)
+    # CLUSTER MODE (Optional - for persistent clusters)
     # -------------------------------------------------
     async def provision_cluster(
         self,
@@ -225,7 +231,7 @@ class ProviderAdapter(ABC):
         provider_credential_name: Optional[str] = None,
     ) -> Dict:
         """
-        Provision a persistent cluster (for cluster-based providers like SkyPilot).
+        Provision a persistent cluster.
 
         This is called when creating a pool, not when starting a deployment.
         The cluster persists until the pool is deleted.
@@ -250,7 +256,7 @@ class ProviderAdapter(ABC):
         provider_credential_name: Optional[str] = None,
     ) -> None:
         """
-        Terminate a persistent cluster (for cluster-based providers like SkyPilot).
+        Terminate a persistent cluster.
 
         This is called when deleting a pool.
         """

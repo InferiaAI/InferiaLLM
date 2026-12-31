@@ -1,8 +1,8 @@
 # Inference Gateway
 
-The Inference Gateway is the data plane for InferiaLLM. It handles routing inference requests to upstream model providers, applying policies (rate limiting, quotas, guardrails, PII, RAG), and returning OpenAI-compatible responses.
+The Inference Gateway resolves a deployment, checks access and quotas, then forwards the request to a worker, an inference engine or an external provider.
 
-**Port**: `8001`
+Use `http://localhost:8000/inf` as the base URL for the paths below in unified mode. A standalone inference service defaults to port 8001. See [routing and admission control](../../docs/operations/gateway-routing.md) for prefix affinity, external proxies, concurrency limits and monitoring.
 
 ---
 
@@ -355,7 +355,7 @@ Poll this endpoint after initiating video generation, edits, or extensions.
 
 ## Error Responses
 
-All endpoints return errors in this format:
+Before streaming begins, a typical error response looks like this.
 
 ```json
 {
@@ -371,21 +371,20 @@ All endpoints return errors in this format:
 | 429 | Rate limit exceeded (includes `Retry-After` header) |
 | 500 | Internal server error / generation failed |
 | 502 | Upstream provider error |
+| 503 | No eligible worker or upstream unavailable |
 | 504 | Request timed out |
+
+Once HTTP headers have been sent, an upstream failure can arrive as an SSE error event. Treat the stream as incomplete. The gateway does not replay a partially served request.
 
 ---
 
 ## Policy Pipeline
 
-Requests pass through these policies (where applicable):
-
-1. **Rate Limiting** — RPM-based per deployment
-2. **Quota Check** — User consumption limits
-3. **Guardrails** — Input/output safety scanning (text only)
-4. **PII Handling** — Anonymize/de-anonymize (text only)
-5. **RAG** — Knowledge base context injection (text only)
-6. **Prompt Templates** — Template expansion (text only)
-7. **Logging** — Background audit logging after response
+1. The control plane authenticates the request and resolves the organization and deployment.
+2. The gateway enforces the configured deployment RPM and user quota.
+3. Installed request extensions can decline chat requests. The Anthropic `/v1/messages` surface goes through the same chat pipeline.
+4. Routing picks the upstream and admission control bounds active and queued requests.
+5. Background logging records usage and latency according to the payload logging policy.
 
 ---
 

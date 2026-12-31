@@ -6,8 +6,6 @@ org's deployment with the same 404 as a missing one, before doing anything.
 """
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
-from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -104,21 +102,15 @@ def test_an_unknown_deployment_is_not_found(app, monkeypatch):
 def listing(monkeypatch):
     asked = []
 
-    class _Stub:
-        def __init__(self, _channel):
-            pass
+    from orchestration.repositories.model_deployment_repo import ModelDeploymentRepository
 
-        async def ListDeployments(self, req):
-            asked.append(req.org_id)
-            return SimpleNamespace(deployments=[])
+    async def list_page(self, org_id, *, limit, offset, pool_id=None):
+        asked.append(org_id)
+        return {"deployments": [], "total": 0}
 
-    @asynccontextmanager
-    async def _channel():
-        yield None
-
-    monkeypatch.setattr(ds, "_auth_channel", _channel)
-    monkeypatch.setattr(ds.model_deployment_pb2_grpc, "ModelDeploymentServiceStub", _Stub)
+    monkeypatch.setattr(ModelDeploymentRepository, "list_page", list_page)
     app = FastAPI()
+    app.state.pool = object()
     app.include_router(ds.router)
     return app, asked
 

@@ -3,73 +3,109 @@ name: Publish Python Package to PyPI
 on:
   release:
     types: [published]
-  push:
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
       dry-run:
         description: "Dry run (build only, don't publish)"
         required: false
-        default: "false"
+        default: "true"
         type: choice
         options:
           - "false"
           - "true"
 
+permissions:
+  contents: read
+
 jobs:
   test:
     uses: ./.github/workflows/test.yml
 
-  pypi-publish:
+  build:
     needs: test
-    name: Build and publish to PyPI
+    name: Build Python distributions
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.10"
+          persist-credentials: false
 
-      - name: Install build dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install build
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.8"
+          python-version: "3.12"
+          enable-cache: false
+
+      - name: Install locked build tools
+        run: uv sync --locked --only-group build
 
       - name: Install Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "20"
+          node-version: "22"
+          package-manager-cache: false
 
       - name: Build Dashboard
         run: |
           cd apps/dashboard
           npm ci
           npm run build
-          rm -rf ../../src/dashboard
-          cp -r dist ../../src/dashboard
+          mkdir -p ../../src/dashboard
+          cp -r dist/. ../../src/dashboard/
+          touch ../../src/dashboard/__init__.py
 
       - name: Build Sidecar
         run: |
-          cd src/orchestration/services/depin-sidecar
+          # Keep npm's dependency tree outside setuptools' package search path.
+          sidecar="$GITHUB_WORKSPACE/src/orchestration/services/depin-sidecar"
+          cp -R "$sidecar" "$RUNNER_TEMP/sidecar"
+          cd "$RUNNER_TEMP/sidecar"
           npm ci
           npm run build
+          cp -R dist "$sidecar/dist"
 
       - name: Build package
-        working-directory: .
-        run: python -m build
+        run: uv run --no-sync python -m build --no-isolation
 
-      - name: Show built artifacts
-        run: ls -la dist/
+      - name: Check wheel contents
+        run: |
+          uv run --no-sync python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          wheel, = Path("dist").glob("*.whl")
+          with ZipFile(wheel) as archive:
+              entries = set(archive.namelist())
+          for asset in ("dashboard/index.html", "infra/schema/global_schema.sql",
+                        "unified_web/maintenance.py", "startup_ui.py",
+                        "orchestration/services/depin-sidecar/dist/server.js"):
+              assert asset in entries, f"Missing {asset}"
+          for name in entries:
+              assert not {"node_modules", "__pycache__", "tests", ".env"} & set(Path(name).parts), name
+              assert not name.startswith(("providers/akash/", "orchestration/provisioning/skypilot.")), name
+          PY
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-distributions
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  pypi-publish:
+    needs: build
+    if: inputs.dry-run != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-distributions
+          path: dist/
 
       - name: Publish to PyPI
-        if: inputs.dry-run != 'true'
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           password: ${{ secrets.PYPI_API_TOKEN }}
           packages-dir: dist/
-          skip-existing: true

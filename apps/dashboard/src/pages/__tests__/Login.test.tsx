@@ -55,10 +55,11 @@ describe("Login page — VITE_AUTH_PROVIDER=external", () => {
   });
   afterEach(() => vi.unstubAllEnvs());
 
-  it("renders the 'Sign in with Inferia' button", () => {
+  it("offers single sign-on without local enrollment instructions", () => {
     renderLogin();
+    expect(screen.queryByText(/connect an authenticator app/i)).not.toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: /sign in with inferia/i }),
+      screen.getByRole("button", { name: /continue with single sign-on/i }),
     ).toBeInTheDocument();
   });
 
@@ -77,7 +78,7 @@ describe("Login page — VITE_AUTH_PROVIDER=external", () => {
     const user = userEvent.setup();
     renderLogin();
     await user.click(
-      screen.getByRole("button", { name: /sign in with inferia/i }),
+      screen.getByRole("button", { name: /continue with single sign-on/i }),
     );
     expect(startExternalLoginMock).toHaveBeenCalledTimes(1);
   });
@@ -95,8 +96,10 @@ describe("Login page — VITE_AUTH_PROVIDER=local (or unset)", () => {
     vi.stubEnv("VITE_AUTH_PROVIDER", "");
     renderLogin();
     expect(screen.getByLabelText(/work email/i)).toBeVisible();
+    expect(screen.getByText(/connect an authenticator app/i)).toBeInTheDocument();
+    expect(screen.queryByText(/hardware/i)).not.toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: /sign in with inferia/i }),
+      screen.queryByRole("button", { name: /continue with single sign-on/i }),
     ).toBeNull();
   });
 
@@ -105,7 +108,7 @@ describe("Login page — VITE_AUTH_PROVIDER=local (or unset)", () => {
     renderLogin();
     expect(screen.getByLabelText(/work email/i)).toBeVisible();
     expect(
-      screen.queryByRole("button", { name: /sign in with inferia/i }),
+      screen.queryByRole("button", { name: /continue with single sign-on/i }),
     ).toBeNull();
   });
 
@@ -114,7 +117,7 @@ describe("Login page — VITE_AUTH_PROVIDER=local (or unset)", () => {
     renderLogin();
     expect(screen.getByLabelText(/work email/i)).toBeVisible();
     expect(
-      screen.queryByRole("button", { name: /sign in with inferia/i }),
+      screen.queryByRole("button", { name: /continue with single sign-on/i }),
     ).toBeNull();
   });
 
@@ -123,7 +126,7 @@ describe("Login page — VITE_AUTH_PROVIDER=local (or unset)", () => {
     renderLogin();
     expect(screen.getByLabelText(/work email/i)).toBeVisible();
     expect(
-      screen.queryByRole("button", { name: /sign in with inferia/i }),
+      screen.queryByRole("button", { name: /continue with single sign-on/i }),
     ).toBeNull();
   });
 });

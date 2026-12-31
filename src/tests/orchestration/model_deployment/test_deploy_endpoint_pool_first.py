@@ -377,6 +377,15 @@ async def test_deploy_to_worker_pool_pending_no_provisioning_job(app_and_pool):
     body = resp.json()
     assert body["state"] == "PENDING_NODE"
     assert body.get("message") == "waiting for worker registration"
+    assert body["target_node_id"] is None
+    async with pool.acquire() as c:
+        assert await c.fetchval(
+            "SELECT count(*) FROM compute_inventory WHERE pool_id=$1", pool_id,
+        ) == 0
+        assert await c.fetchval(
+            "SELECT count(*) FROM model_deployments WHERE target_pool_id=$1 "
+            "AND target_node_id IS NULL AND state='PENDING_NODE'", pool_id,
+        ) == 1
 
     async with pool.acquire() as c:
         job_count = await c.fetchval(

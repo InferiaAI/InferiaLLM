@@ -34,6 +34,30 @@ def gateway_client(mock_settings):
 
 
 @pytest.mark.asyncio
+async def test_disconnected_owner_does_not_cancel_other_or_mix_auth_modes(gateway_client):
+    barrier = asyncio.Event()
+    calls = []
+
+    async def resolve(api_key, model, model_type, sandbox):
+        calls.append(sandbox)
+        await barrier.wait()
+        return {"sandbox": sandbox}
+
+    gateway_client._resolve_context_uncached = resolve
+    owner = asyncio.create_task(gateway_client.resolve_context("key", "m", sandbox=True))
+    await asyncio.sleep(0)
+    owner.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+    sibling = asyncio.create_task(gateway_client.resolve_context("key", "m", sandbox=True))
+    ordinary = asyncio.create_task(gateway_client.resolve_context("key", "m"))
+    await asyncio.sleep(0)
+    barrier.set()
+    assert await asyncio.gather(sibling, ordinary) == [{"sandbox": True}, {"sandbox": False}]
+    assert calls == [True, False]
+
+
+@pytest.mark.asyncio
 async def test_concurrent_check_quota_calls_single_task(gateway_client):
     """Multiple concurrent check_quota calls for the same key must create only one task."""
     call_count = 0

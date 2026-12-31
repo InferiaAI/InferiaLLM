@@ -8,7 +8,6 @@ interface DeploymentData {
     target_node_id?: string
     node_ids?: string[]
     engine?: string
-    [key: string]: any
 }
 
 interface DeploymentMetricsProps {

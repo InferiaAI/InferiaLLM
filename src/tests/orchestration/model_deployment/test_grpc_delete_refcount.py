@@ -331,8 +331,7 @@ async def test_grpc_aws_terminate_with_other_deploy_keeps_node(db_pool):
 # reconciler providers.
 @pytest.mark.parametrize("provider", ["aws", "gcp", "azure", "on_prem"])
 async def test_grpc_reconciler_providers_never_deprovision(db_pool, provider):
-    """Every reconciler-managed provider routes through the core (force_cancel)
-    and never the legacy deprovision_node."""
+    """Only EC2 has an active machine reconciler. Registered hosts stay up."""
     pool_id = await _seed_pool(db_pool, provider=provider)
     node_id = await _seed_ready_node(db_pool, pool_id, gpu_total=4, gpu_allocated=1)
     deploy_id = await _seed_deploy(
@@ -361,7 +360,10 @@ async def test_grpc_reconciler_providers_never_deprovision(db_pool, provider):
          ):
         await worker.handle_terminate_requested(deploy_id)
 
-    mock_force_cancel.assert_awaited_once()
+    if provider == "aws":
+        mock_force_cancel.assert_awaited_once()
+    else:
+        mock_force_cancel.assert_not_awaited()
     mock_adapter.deprovision_node.assert_not_awaited()
 
 

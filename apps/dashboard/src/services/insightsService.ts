@@ -36,6 +36,13 @@ export interface InsightsThroughput {
 }
 
 export interface InsightsSummaryResponse {
+    targets?: {
+        success_pct: number;
+        first_token_ms: number;
+        first_token_pct: number;
+        on_time_streams: number;
+    };
+    recent_latency_ms?: number[];
     totals: InsightsTotals;
     latency_ms: InsightsLatency;
     ttft_ms: InsightsLatency;
@@ -99,6 +106,8 @@ export interface InsightsDeploymentFilterOption {
 }
 
 export interface InsightsFiltersResponse {
+    /** Absent on older gateways. Only explicit true permits client address analytics. */
+    client_ip_logging?: boolean;
     deployments: InsightsDeploymentFilterOption[];
     models: string[];
     ip_addresses: string[];
@@ -138,34 +147,40 @@ export interface InsightsTimeseriesQueryParams extends InsightsQueryParams {
     granularity: InsightsGranularity;
 }
 
+// One tab should fit even the smallest reporting pool. Avoid queuing stale
+// filters when the operator changes the window, organization or page.
+let pending = Promise.resolve();
+
+function report<T>(name: string, params: InsightsQueryParams, signal?: AbortSignal): Promise<T> {
+    const request = pending.then(async () => {
+        signal?.throwIfAborted();
+        const { data } = await api.get<T>(`/management/insights/${name}`, {
+            params, signal, timeout: 15_000,
+        });
+        return data;
+    });
+    // Keep a failure local to its chart. History can still succeed.
+    pending = request.then(() => undefined, () => undefined);
+    return request;
+}
+
 export const insightsService = {
-    async getSummary(params: InsightsQueryParams): Promise<InsightsSummaryResponse> {
-        const { data } = await api.get<InsightsSummaryResponse>("/management/insights/summary", { params });
-        return data;
+    getSummary(params: InsightsQueryParams & { include_samples?: boolean }, signal?: AbortSignal) {
+        return report<InsightsSummaryResponse>("summary", params, signal);
     },
-
-    async getTimeseries(params: InsightsTimeseriesQueryParams): Promise<InsightsTimeseriesResponse> {
-        const { data } = await api.get<InsightsTimeseriesResponse>("/management/insights/timeseries", { params });
-        return data;
+    getTimeseries(params: InsightsTimeseriesQueryParams, signal?: AbortSignal) {
+        return report<InsightsTimeseriesResponse>("timeseries", params, signal);
     },
-
-    async getLogs(params: InsightsLogsQueryParams): Promise<InsightsLogsResponse> {
-        const { data } = await api.get<InsightsLogsResponse>("/management/insights/logs", { params });
-        return data;
+    getLogs(params: InsightsLogsQueryParams, signal?: AbortSignal) {
+        return report<InsightsLogsResponse>("logs", params, signal);
     },
-
-    async getFilters(params: Pick<InsightsQueryParams, "start_time" | "end_time" | "deployment_type">): Promise<InsightsFiltersResponse> {
-        const { data } = await api.get<InsightsFiltersResponse>("/management/insights/filters", { params });
-        return data;
+    getFilters(params: Pick<InsightsQueryParams, "start_time" | "end_time" | "deployment_type">, signal?: AbortSignal) {
+        return report<InsightsFiltersResponse>("filters", params, signal);
     },
-
-    async getTopIps(params: InsightsQueryParams): Promise<InsightsTopIpsResponse> {
-        const { data } = await api.get<InsightsTopIpsResponse>("/management/insights/top-ips", { params });
-        return data;
+    getTopIps(params: InsightsQueryParams, signal?: AbortSignal) {
+        return report<InsightsTopIpsResponse>("top-ips", params, signal);
     },
-
-    async getTopModels(params: InsightsQueryParams): Promise<InsightsTopModelsResponse> {
-        const { data } = await api.get<InsightsTopModelsResponse>("/management/insights/top-models", { params });
-        return data;
+    getTopModels(params: InsightsQueryParams, signal?: AbortSignal) {
+        return report<InsightsTopModelsResponse>("top-models", params, signal);
     },
 };

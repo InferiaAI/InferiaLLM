@@ -1,0 +1,72 @@
+"""Operator-owned policy for vLLM pods. No cluster or SDK needed for validation."""
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+class VllmProfile(BaseModel):
+    """The engine recipe supplies the container. This file describes its cluster."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+
+    version: int = Field(ge=1, le=1)
+    image: str | None = Field(default=None, pattern=r"^\S+@sha256:[0-9a-f]{64}$")
+    gpu_resource: str = Field(
+        default="nvidia.com/gpu",
+        pattern=r"^[a-z0-9][a-z0-9.-]*/[a-zA-Z0-9][a-zA-Z0-9_.-]*$",
+    )
+    node_selector: dict[str, str] = Field(default_factory=dict)
+    storage_class: str | None = Field(default=None, min_length=1)
+    min_replicas: int = Field(default=1, ge=1, le=50)
+    max_replicas: int = Field(default=3, ge=1, le=50)
+    scale_down_seconds: int = Field(default=300, ge=0, le=3600)
+    lmcache_cpu_gb: int = Field(default=0, ge=0, le=1024)
+
+    @model_validator(mode="after")
+    def validate_limits(self):
+        if self.min_replicas > self.max_replicas:
+            raise ValueError("min_replicas exceeds max_replicas")
+        if self.lmcache_cpu_gb and not self.image:
+            raise ValueError("LMCache needs a digest-pinned image with LMCache installed")
+        return self
+
+    @staticmethod
+    def configure_parallelism(settings: dict, deployment: dict, gpus: int) -> None:
+        """Use all allocated GPUs. Nested engine settings retain precedence."""
+        tp, pp = "tensor_parallel_size", "pipeline_parallel_size"
+        for key in (tp, pp):
+            if key not in settings and key in deployment:
+                settings[key] = deployment[key]
+            if key in settings and (type(settings[key]) is not int or settings[key] < 1):
+                raise ValueError(f"{key} must be a positive integer")
+        if pp not in settings:
+            settings.setdefault(tp, gpus)
+        if settings.get(tp, 1) * settings.get(pp, 1) != gpus:
+            raise ValueError("tensor × pipeline parallel size must equal the GPU allocation")
+
+
+def load_profile(path: str | None = None) -> VllmProfile | None:
+    path = path or os.environ.get("INFERIA_K8S_PROFILE_FILE")
+    if not path:
+        return None
+    try:
+        raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise ValueError(f"Cannot read Kubernetes profile {path}") from exc
+    return VllmProfile.model_validate(raw)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("profile", help="path to the vLLM profile YAML")
+    args = parser.parse_args()
+    try:
+        profile = load_profile(args.profile)
+    except ValueError as exc:
+        parser.error(str(exc))
+    print(profile.model_dump_json(indent=2))

@@ -9,7 +9,9 @@ from __future__ import annotations
 
 from urllib.parse import urlparse
 
+from orchestration.messaging.uri_validation import validate_hf_revision
 from orchestration.models.model_cache import deps as cache_deps
+from orchestration.models.model_deployment.vllm_settings import VLLM_ENGINES, revision_from
 
 _HF_RECIPES = ("vllm", "tei", "infinity", "inferia-diffusion")
 _MIRROR_STATES = ("cached", "downloading", "pending")
@@ -17,7 +19,7 @@ _MIRROR_STATES = ("cached", "downloading", "pending")
 MIRRORED_RECIPES = _HF_RECIPES + ("ollama",)
 
 
-def derive_cache_key(recipe: str, artifact_uri: str) -> tuple[str, str, str]:
+def derive_cache_key(recipe: str, artifact_uri: str, revision: str | None = None) -> tuple[str, str, str]:
     """Map (recipe, artifact_uri) -> (source, model_id, revision) — the SAME
     natural key the deploy pre-warm uses (deployment_server.deploy_model).
 
@@ -29,7 +31,7 @@ def derive_cache_key(recipe: str, artifact_uri: str) -> tuple[str, str, str]:
     if recipe == "ollama":
         name, _, tag = raw.partition(":")
         return ("ollama", name, tag or "latest")
-    return ("hf", raw, "main")
+    return ("hf", raw, "main" if revision is None else validate_hf_revision(revision))
 
 
 def choose_fetch_source(cache_row: dict | None) -> str:
@@ -80,6 +82,7 @@ def apply_mirror_to_spec(
 
 async def blocking_uncached_model(
     *, recipe: str, artifact_uri: str | None, cache_repo, cache_paths=None,
+    revision: str | None = None,
 ) -> str | None:
     """The model id a no-egress deploy cannot load, or None if it can.
 
@@ -88,11 +91,13 @@ async def blocking_uncached_model(
     ``cached`` after eviction removed its files, so a settled row is also
     checked against the disk.
     """
-    if cache_deps.egress_allowed() or cache_repo is None:
+    if cache_deps.egress_allowed():
         return None
     if not artifact_uri or (recipe or "").lower() not in MIRRORED_RECIPES:
         return None
-    source, model_id, revision = derive_cache_key(recipe, str(artifact_uri))
+    source, model_id, revision = derive_cache_key(recipe, str(artifact_uri), revision)
+    if cache_repo is None:
+        return model_id if source == "hf" and revision != "main" else None
     row = await cache_repo.get_by_key(
         source=source, model_id=model_id, revision=revision,
     )
@@ -100,8 +105,10 @@ async def blocking_uncached_model(
         return model_id
     # HF is served offline only from recorded metadata, which an import writes
     # and a download does not; the mirror would answer with no X-Repo-Commit.
-    if source == "hf" and row.get("status") == "cached" and not row.get("commit_sha"):
-        return model_id
+    if source == "hf" and row.get("status") == "cached":
+        commit = row.get("commit_sha")
+        if not commit or (revision != "main" and commit != revision):
+            return model_id
     # A download in flight has not written its files yet.
     if (
         cache_paths is not None
@@ -135,10 +142,15 @@ async def resolve_and_apply_mirror(
         )
         if provider_prefers_origin_model_fetch(provider):
             return
-    source, model_id, revision = derive_cache_key(recipe, artifact_uri)
+    # Direct Kubernetes metadata carries the revision at top level. Worker
+    # load specs place it in config. Both must address the same cache row.
+    pin = revision_from(spec) if (recipe or "").lower() in VLLM_ENGINES else None
+    source, model_id, revision = derive_cache_key(recipe, artifact_uri, pin)
     try:
         row = await cache_repo.get_by_key(source=source, model_id=model_id, revision=revision)
     except Exception:
         row = None  # cache lookup failure -> behave as 'origin' (never block deploy)
+    if pin and row and row.get("status") == "cached" and row.get("commit_sha") != pin:
+        return
     if choose_fetch_source(row) == "mirror":
         apply_mirror_to_spec(spec, recipe=recipe, mirror_base=mirror_base, pool_id=pool_id)

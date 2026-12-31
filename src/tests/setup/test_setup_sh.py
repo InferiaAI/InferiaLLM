@@ -26,7 +26,9 @@ def test_help_runs(tmp_path):
     assert "--build" in r.stdout and "--force" in r.stdout
 
 
-def test_no_up_generates_env(tmp_path):
+def test_no_up_generates_env(tmp_path, monkeypatch):
+    monkeypatch.delenv("INFERIA_WORKER_IMAGE", raising=False)
+    monkeypatch.delenv("INFERIA_WORKER_IMAGE_TAG", raising=False)
     envf = tmp_path / "gen.env"
     r = _run(["--no-up", "--yes", "--public-url", "https://h.io",
               "--superadmin-email", "admin@h.io",
@@ -35,10 +37,23 @@ def test_no_up_generates_env(tmp_path):
     assert r.returncode == 0, r.stderr + r.stdout
     text = envf.read_text()
     assert 'AUTH_PROVIDER="local"' in text
+    assert 'INFERIA_WORKER_IMAGE="inferia-worker"' in text
+    assert 'INFERIA_WORKER_IMAGE_TAG="local"' in text
     assert 'DATABASE_URL="postgresql://inferia:' in text
     assert "+asyncpg" not in text
     # never the repo's real .env
     assert envf.resolve() != (REPO / ".env").resolve()
+
+
+def test_no_up_accepts_worker_registry(tmp_path):
+    envf = tmp_path / "gen.env"
+    r = _run(["--no-up", "--yes", "--public-url", "https://h.io",
+              "--superadmin-email", "admin@h.io", "--env-file", str(envf),
+              "--worker-image", "registry.internal:5050/team/worker",
+              "--worker-image-tag", "build-123"], tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert 'INFERIA_WORKER_IMAGE="registry.internal:5050/team/worker"' in envf.read_text()
+    assert 'INFERIA_WORKER_IMAGE_TAG="build-123"' in envf.read_text()
 
 
 def test_no_up_generates_password_when_omitted(tmp_path):
@@ -304,7 +319,7 @@ def test_detect_os_uname_fallback_when_no_os_release(tmp_path):
     r = _bash(snippet)
     assert r.returncode == 0, r.stderr
     out = r.stdout.lower()
-    assert "osid=" in out and "linux" in out  # lowercased `uname -s`
+    assert f"osid={os.uname().sysname.lower()}" in out
 
 
 def test_detect_os_fedora_direct_is_fedora_not_rhel(tmp_path):

@@ -1,25 +1,23 @@
 # =============================================================================
-# InferiaLLM Deployment - Unified (Monolithic) Mode
-# =============================================================================
-# Usage:
-# 1. Copy .env.example to .env and fill in your secrets.
-# 2. Run: docker compose up -d
+# Generate .env and start the core services with ./setup.sh
+# For optional providers and service profiles see docs/operations/containers.md.
 # =============================================================================
 
 name: deploy
 
 services:
   postgres:
-    image: postgres:15
-#    container_name: inferia-postgres
+    image: postgres:15@sha256:5d4ebd8c2a83b1322d09de54bbc5cf9aa452dad0437209204f6410603599b538
     restart: unless-stopped
-    env_file: .env
+    stop_grace_period: 60s
     environment:
-      POSTGRES_DB: inferia
+      POSTGRES_DB: ${INFERIA_DB:-inferia}
+      POSTGRES_USER: ${POSTGRES_USER:-inferia}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Generate a deployment environment with ./setup.sh}
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-inferia}"]
+      test: ["CMD-SHELL", 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
       interval: 5s
       timeout: 5s
       retries: 5
@@ -34,9 +32,12 @@ services:
       - inferia-net
 
   redis:
-    image: redis:7
- #   container_name: inferia-redis
+    image: redis:7@sha256:19f8c410eb398a34e767a57c9fd37cb9fb6e8c7b34439db8e8b856d861c10669
     restart: unless-stopped
+    stop_grace_period: 30s
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    volumes:
+      - redisdata:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -56,18 +57,24 @@ services:
     build:
       context: .
       dockerfile: deploy/Dockerfile
+      args:
+        INFERIA_BUILD_EXTRAS: "${INFERIA_BUILD_EXTRAS:-}"
+        INFERIA_BUILD_PLUGINS: "${INFERIA_BUILD_PLUGINS:-}"
+        INFERIA_WITH_DEPIN: "${INFERIA_WITH_DEPIN:-0}"
     container_name: inferia-app
+    init: true
     restart: unless-stopped
-    env_file: .env
+    stop_grace_period: ${APP_STOP_GRACE_PERIOD:-120s}
+    env_file: ${INFERIA_ENV_FILE:-.env}
     environment:
       - SERVICE_TYPE=unified
+      - INFERIA_COMPUTE_PROVIDERS=${INFERIA_COMPUTE_PROVIDERS:-worker}
       # Dashboard frontend URLs (DASHBOARD_ prefix avoids colliding with
       # backend service URL env vars like INFERENCE_URL used by Pydantic config)
       - DASHBOARD_API_GATEWAY_URL=${DASHBOARD_API_GATEWAY_URL:-}
       - DASHBOARD_INFERENCE_URL=${DASHBOARD_INFERENCE_URL:-}
       - DASHBOARD_WEB_SOCKET_URL=${DASHBOARD_WEB_SOCKET_URL:-}
       - DASHBOARD_SIDECAR_URL=${DASHBOARD_SIDECAR_URL:-}
-      - DASHBOARD_LLMFIT_SERVER_URL=${DASHBOARD_LLMFIT_SERVER_URL:-}
       - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-}
       - INFERIA_MODEL_CACHE_DIR=${INFERIA_MODEL_CACHE_DIR:-/var/lib/inferia/models}
       - INFERIA_MODEL_CACHE_MAX_GB=${INFERIA_MODEL_CACHE_MAX_GB:-100}
@@ -77,15 +84,35 @@ services:
       # fallback. Defaulted rather than left blank because it parses as a bool.
       - INFERIA_MODEL_EGRESS=${INFERIA_MODEL_EGRESS:-true}
       - APP_PORT=${APP_PORT:-8000}
+      - HTTP_PORT=${HTTP_PORT:-8080}
     volumes:
       - appdata:/data
+      - ./deploy/recipes:/etc/inferia/recipes:ro
       - modelcache:/var/lib/inferia/models
       - pulumistate:/var/lib/inferia/pulumi-state
-      # SSH authorized_keys to install on every provisioned EC2 worker.
-      - ${INFERIA_SSH_AUTHORIZED_KEYS_FILE:-./.ssh/authorized_keys}:/var/lib/inferia/ssh/authorized_keys:ro
     ports:
-      - "${APP_PORT:-8000}:${APP_PORT:-8000}"   # Unified web: /api gateway, /inf inference, /v2 OCI mirror, / dashboard
-      - "127.0.0.1:8080:8080"                       # Orchestration, host only: the CLI uses it, nothing remote should
+      # Only the unified web listener may be exposed on a selected interface.
+      - host_ip: "${APP_BIND_ADDRESS:-127.0.0.1}"
+        published: "${APP_PORT:-8000}"
+        target: ${APP_PORT:-8000}
+      # The orchestration CLI endpoint must stay on the local host.
+      - host_ip: "127.0.0.1"
+        published: "${HTTP_PORT:-8080}"
+        target: ${HTTP_PORT:-8080}
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import http.client, os
+          conn = http.client.HTTPConnection("127.0.0.1", int(os.environ["APP_PORT"]), timeout=4)
+          conn.request("GET", "/readyz")
+          raise SystemExit(conn.getresponse().status != 200)
+      interval: 10s
+      timeout: 5s
+      start_period: 60s
+      retries: 6
     deploy:
       resources:
         limits:
@@ -101,16 +128,9 @@ services:
     networks:
       - inferia-net
 
-  llmfit:
-    image: ghcr.io/alexsjones/llmfit
-    container_name: inferia-llmfit
-    restart: unless-stopped
-    command: serve --host 0.0.0.0 --port ${LLMFIT_PORT:-8787}
-    networks:
-      - inferia-net
-
   front-envoy:
-    image: envoyproxy/envoy:v1.38.2
+    profiles: ["envoy"]
+    image: envoyproxy/envoy:v1.38.2@sha256:af7c3dfdbe10de65cb2db5839ce1adf8904ee41c9d372076d62acab43af6ec41
     container_name: inferia-envoy
     restart: unless-stopped
     ports:
@@ -126,6 +146,7 @@ services:
 
 volumes:
   pgdata:
+  redisdata:
   appdata:
   modelcache:
   pulumistate:

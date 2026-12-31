@@ -14,6 +14,7 @@ from uuid import UUID
 
 import pulumi.automation
 
+from common.worker_compose import require_registry_image
 from orchestration.config import settings
 from providers.aws.bootstrap_builder import (
     build_user_data,
@@ -49,6 +50,10 @@ PROJECT_NAME = "inferia-azure"
 
 
 class PulumiAzureAdapter(PulumiProvisioningBase, ProviderAdapter):
+    DISPLAY_NAME = "Microsoft Azure"
+    DESCRIPTION = "Use an Azure worker pool."
+    POOL_MODE = "cluster"
+    CREDENTIAL_MODE = "none"
     ADAPTER_TYPE = AdapterType.CLOUD
     CAPABILITIES = ProviderCapabilities(
         supports_multi_gpu=True,
@@ -89,6 +94,7 @@ class PulumiAzureAdapter(PulumiProvisioningBase, ProviderAdapter):
         cfg = await load_providers_config()
         env_vars = resolve_azure_env(cfg)
 
+        require_registry_image(settings.worker_image, settings.worker_image_tag)
         self.ensure_state_dir()
         token, bootstrap_id = await mint_bootstrap_token(
             self._db,

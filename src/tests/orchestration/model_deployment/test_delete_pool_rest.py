@@ -125,9 +125,9 @@ async def test_delete_pool_202_cascade_deletes_deployments():
         "DELETE FROM model_deployments" in s and "pool_id = $1" in s
         for s in sqls
     )
-    # Detaches dependents that lack ON DELETE behavior before the delete.
-    assert any("UPDATE policies SET deployment_id = NULL" in s for s in sqls)
-    assert any("UPDATE api_keys SET deployment_id = NULL" in s for s in sqls)
+    # Scope removal must never turn these records into organization-wide grants.
+    assert any("DELETE FROM policies WHERE deployment_id IN" in s for s in sqls)
+    assert any("UPDATE api_keys SET is_active = FALSE, deployment_id = NULL" in s for s in sqls)
     assert any("DELETE FROM inference_logs" in s for s in sqls)
     # Must NOT leave them as TERMINATED rows.
     assert not any("state = 'TERMINATED'" in s for s in sqls)

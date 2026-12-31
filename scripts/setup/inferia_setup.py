@@ -33,7 +33,8 @@ from urllib.parse import urlparse
 MAX_PASSWORD_BYTES = 72
 MIN_PASSWORD_BYTES = 8
 
-DEFAULT_WORKER_IMAGE_TAG = "0.2.11"
+DEFAULT_WORKER_IMAGE = "inferia-worker"
+DEFAULT_WORKER_IMAGE_TAG = "local"
 AUTH_MODES = ("local", "inferiaauth", "oidc")
 
 _FORBIDDEN_PW = set("$\"'`")
@@ -155,6 +156,7 @@ def build_env(
     secrets_map: dict,
     external_auth_url: str | None = None,
     oauth_client_id: str | None = None,
+    worker_image: str = DEFAULT_WORKER_IMAGE,
     worker_image_tag: str = DEFAULT_WORKER_IMAGE_TAG,
     hf_token: str = "",
 ) -> dict:
@@ -169,6 +171,10 @@ def build_env(
     validate_no_env_breaking(email, "email")
     validate_password(password)
     validate_no_env_breaking(hf_token, "hf-token")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._:/-]*", worker_image) or ":" in worker_image.split("/")[-1]:
+        raise SetupError("worker-image must be a repository without a tag")
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", worker_image_tag):
+        raise SetupError("invalid worker-image-tag")
 
     is_sso = auth_mode in ("inferiaauth", "oidc")
     if is_sso and not (external_auth_url and oauth_client_id):
@@ -180,13 +186,15 @@ def build_env(
         validate_no_env_breaking(oauth_client_id, "oauth-client-id")
 
     urls = derive_urls(origin)
-    ext_auth = external_auth_url if is_sso else "http://inferia-auth:3000"
+    ext_auth = external_auth_url if is_sso else ""
     ext_issuer = external_auth_url if is_sso else ""
 
     env: dict[str, str] = {}
     # --- Application Core ---
     env["ENVIRONMENT"] = "production"
     env["LOG_LEVEL"] = "INFO"
+    env["INFERIA_LOG_CLIENT_IPS"] = "false"
+    env["INFERIA_DEPLOYMENT_RECIPES_FILE"] = "/etc/inferia/recipes/approved.json"
     # --- Secrets / superadmin ---
     env["SUPERADMIN_EMAIL"] = email
     env["SUPERADMIN_PASSWORD"] = password
@@ -206,13 +214,15 @@ def build_env(
     env["VERIFY_SSL"] = "true"
     env["SSL_CA_BUNDLE"] = ""
     env["JWT_SECRET_KEY"] = secrets_map["JWT_SECRET_KEY"]
+    env["INFERIA_WORKER_JWT_SECRET"] = gen_hex()
     env["INTERNAL_API_KEY"] = secrets_map["INTERNAL_API_KEY"]
     env["SECRET_ENCRYPTION_KEY"] = secrets_map["SECRET_ENCRYPTION_KEY"]
     env["LOG_ENCRYPTION_KEY"] = secrets_map["LOG_ENCRYPTION_KEY"]
-    env["ENABLE_2FA"] = "false"
     env["INFERIA_SSH_AUTHORIZED_KEYS_FILE"] = "./.ssh/authorized_keys"
     # --- Single-port web ---
     env["APP_PORT"] = str(app_port)
+    env["APP_BIND_ADDRESS"] = "127.0.0.1"
+    env["APP_STOP_GRACE_PERIOD"] = "120s"
     # Trust no proxy until the operator names theirs: "*" let any client set
     # its own IP with X-Forwarded-For.
     env["FORWARDED_ALLOW_IPS"] = ""
@@ -224,6 +234,25 @@ def build_env(
     env["INFERIA_CONTROL_PLANE_EXTERNAL_URL"] = urls["INFERIA_CONTROL_PLANE_EXTERNAL_URL"]
     env["INFERIA_MODEL_MIRROR_BASE"] = urls["INFERIA_MODEL_MIRROR_BASE"]
     # --- Internal service ports (loopback) ---
+    env["INFERIA_COMPUTE_PROVIDERS"] = "worker"
+    env["INFERIA_WORKER_ROUTING"] = "default"
+    env["MAX_CONCURRENT_DEPLOYS"] = "8"
+    env["DATABASE_POOL_SIZE"] = "8"
+    env["DATABASE_MAX_OVERFLOW"] = "0"
+    env["INSIGHTS_CONCURRENCY"] = "2"
+    env["INSIGHTS_TIMEOUT_MS"] = "5000"
+    env["INFERIA_TARGET_SUCCESS_PCT"] = "99.9"
+    env["INFERIA_TARGET_FIRST_TOKEN_MS"] = "2000"
+    env["INFERIA_TARGET_FIRST_TOKEN_PCT"] = "95"
+    env["INFERIA_ACCOUNTING_BATCH_SIZE"] = "64"
+    env["INFERIA_ACCOUNTING_WAIT_MS"] = "4"
+    env["ORCHESTRATION_DB_POOL_MIN"] = "2"
+    env["ORCHESTRATION_DB_POOL_MAX"] = "20"
+    env["REDIS_MAX_CONNECTIONS"] = "20"
+    env["REDIS_POOL_WAIT_SECONDS"] = "2"
+    env["UPSTREAM_PER_DEPLOYMENT_MAX_IN_FLIGHT"] = "100"
+    env["UPSTREAM_PER_DEPLOYMENT_MAX_QUEUED"] = "128"
+    env["UPSTREAM_MAX_QUEUED"] = "1024"
     env["HTTP_PORT"] = "8080"
     env["GRPC_PORT"] = "50051"
     env["DEPIN_SIDECAR_PORT"] = "3000"
@@ -233,7 +262,7 @@ def build_env(
     env["UPSTREAM_HTTP_TIMEOUT_SECONDS"] = "600"
     env["UPSTREAM_HTTP_CONNECT_TIMEOUT_SECONDS"] = "20"
     # --- Worker / AWS ---
-    env["INFERIA_WORKER_IMAGE"] = "ghcr.io/inferiaai/inferia-worker"
+    env["INFERIA_WORKER_IMAGE"] = worker_image
     env["INFERIA_WORKER_IMAGE_TAG"] = worker_image_tag
     env["INFERIA_BAKE_SSM_INSTANCE_PROFILE"] = "inferia-engine-ami-builder"
     env["INFERIA_HF_TOKEN"] = hf_token
@@ -263,6 +292,8 @@ def build_env(
 # key would orphan encrypted DB rows; rotating the Postgres password would lock
 # out the existing pgdata volume.
 _PRESERVE_KEYS = (
+    "INFERIA_DEPLOYMENT_RECIPES_FILE",
+    "INFERIA_WORKER_JWT_SECRET",
     "SECRET_ENCRYPTION_KEY",
     "LOG_ENCRYPTION_KEY",
     "POSTGRES_PASSWORD",
@@ -277,6 +308,10 @@ def merge_preserve(existing: dict, fresh: dict) -> dict:
     for k in _PRESERVE_KEYS:
         if existing.get(k):
             out[k] = existing[k]
+    if existing.get("JWT_SECRET_KEY") and not existing.get("INFERIA_WORKER_JWT_SECRET"):
+        # Older installations enrolled workers using the original user key.
+        # Preserve those registrations while rotating the user-session key.
+        out["INFERIA_WORKER_JWT_SECRET"] = existing["JWT_SECRET_KEY"]
     return out
 
 
@@ -383,6 +418,10 @@ def _cmd_generate_env(a: argparse.Namespace) -> int:
             "SECRET_ENCRYPTION_KEY": gen_fernet_key(),
             "LOG_ENCRYPTION_KEY": gen_hex(32),
         }
+        existing = {}
+        if a.merge and os.path.isfile(a.merge):
+            with open(a.merge, "r", encoding="utf-8") as fh:
+                existing = parse_env_text(fh.read())
         env = build_env(
             origin=origin,
             app_port=int(a.app_port),
@@ -393,12 +432,12 @@ def _cmd_generate_env(a: argparse.Namespace) -> int:
             secrets_map=secrets_map,
             external_auth_url=a.external_auth_url,
             oauth_client_id=a.oauth_client_id,
-            worker_image_tag=a.worker_image_tag,
+            worker_image=a.worker_image or existing.get("INFERIA_WORKER_IMAGE") or DEFAULT_WORKER_IMAGE,
+            worker_image_tag=a.worker_image_tag or existing.get("INFERIA_WORKER_IMAGE_TAG") or DEFAULT_WORKER_IMAGE_TAG,
             hf_token=a.hf_token,
         )
-        if a.merge and os.path.isfile(a.merge):
-            with open(a.merge, "r", encoding="utf-8") as fh:
-                env = merge_preserve(parse_env_text(fh.read()), env)
+        if existing:
+            env = merge_preserve(existing, env)
 
         # Resolve the template to mirror: explicit --template wins, else the
         # repo-root .env.example next to this helper, if present.
@@ -439,7 +478,8 @@ def main(argv=None) -> int:
     g.add_argument("--password", default="")
     g.add_argument("--external-auth-url", default=None)
     g.add_argument("--oauth-client-id", default=None)
-    g.add_argument("--worker-image-tag", default=DEFAULT_WORKER_IMAGE_TAG)
+    g.add_argument("--worker-image", default=os.getenv("INFERIA_WORKER_IMAGE"))
+    g.add_argument("--worker-image-tag", default=os.getenv("INFERIA_WORKER_IMAGE_TAG"))
     g.add_argument("--hf-token", default="")
     g.add_argument("--merge", default=None, help="existing .env to preserve secrets from")
     g.add_argument("--template", default=None,

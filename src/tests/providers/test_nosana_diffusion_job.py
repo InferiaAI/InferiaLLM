@@ -1,4 +1,19 @@
+import pytest
+from providers.nosana.nosana_adapter import _diffusion_job_overrides
 from providers.nosana.job_builder import create_inferia_diffusion_job, build_job_definition
+
+
+@pytest.fixture(autouse=True)
+def site_engine(monkeypatch):
+    monkeypatch.setenv("INFERIA_IMAGE_INFERIA_DIFFUSION", "mirror.example/media@sha256:" + "1" * 64)
+
+
+def test_optional_engine_has_no_implicit_image(monkeypatch):
+    monkeypatch.delenv("INFERIA_IMAGE_INFERIA_DIFFUSION")
+    with pytest.raises(ValueError, match="digest-pinned"):
+        build_job_definition(engine="inferia-diffusion", model_id="site/model")
+    with pytest.raises(ValueError, match="digest-pinned"):
+        create_inferia_diffusion_job(image="mirror.example/media:latest")
 
 
 def test_diffusion_job_emits_model_type_and_flags():
@@ -45,9 +60,6 @@ def test_build_job_definition_threads_diffusion_flags():
     )
     cmd = full["ops"][0]["args"]["cmd"]
     assert "--model-type" in cmd and "--trust-remote-code" in cmd
-
-
-from providers.nosana.nosana_adapter import _diffusion_job_overrides
 
 
 def test_diffusion_overrides_reads_nested_config():

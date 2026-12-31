@@ -841,7 +841,7 @@ def create_localai_job(
 
 def create_inferia_diffusion_job(
     model_id: str = "sdxl-turbo",
-    image: str = "docker.io/inferiaai/inferiadiffusion:latest",
+    image: Optional[str] = None,
     api_key: Optional[str] = None,
     hf_token: Optional[str] = None,
     port: int = 8000,
@@ -872,6 +872,9 @@ def create_inferia_diffusion_job(
     Returns:
         Dict with 'op' (container operation) and 'meta' (job metadata)
     """
+    image = image or os.environ.get("INFERIA_IMAGE_INFERIA_DIFFUSION", "")
+    if not re.fullmatch(r"[a-z0-9][a-zA-Z0-9._:/-]*@sha256:[0-9a-f]{64}", image):
+        raise ValueError("A digest-pinned image is required for this optional engine")
     effective_api_key = api_key
 
     health_headers: Dict[str, str] = {}
@@ -1085,7 +1088,7 @@ def build_job_definition(
     elif engine in ("inferia-diffusion",):
         job = create_inferia_diffusion_job(
             model_id=model_id,
-            image=image or "docker.io/inferiaai/inferiadiffusion:latest",
+            image=image,
             api_key=api_key,
             hf_token=hf_token,
             **{

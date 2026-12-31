@@ -2,12 +2,9 @@
 Adapter for InferaDiffusion image generation.
 """
 
-import logging
 from typing import Dict, Any
 
 from ..base import ProviderAdapter
-
-logger = logging.getLogger(__name__)
 
 
 class _DiffusionBaseMixin:
@@ -59,6 +56,8 @@ class _DiffusionBaseMixin:
           - input_reference (image for image-to-video)
           - image (for image-to-image)
           - mask (for inpainting)
+          - video (for edits and extensions)
+          - negative_prompt (content to avoid)
         """
         transformed = {}
 
@@ -73,7 +72,14 @@ class _DiffusionBaseMixin:
             if field in payload:
                 transformed[field] = payload[field]
 
-        for field in ("seconds", "input_reference", "image", "mask"):
+        for field in (
+            "seconds",
+            "input_reference",
+            "image",
+            "mask",
+            "video",
+            "negative_prompt",
+        ):
             if field in payload:
                 transformed[field] = payload[field]
 
@@ -105,7 +111,6 @@ class InferaDiffusionImageAdapter(_DiffusionBaseMixin, ProviderAdapter):
 
     def transform_response(self, response: Dict[str, Any]) -> Dict[str, Any]:
         """Returns OpenAI-compatible image/video response format."""
-        logger.debug(f"InferaDiffusion raw response: {response}")
 
         # Handle video status response - convert to OpenAI format
         if response.get("status") == "completed":

@@ -1,0 +1,10 @@
+# INFERIA_K8S_PROFILE_FILE points here in the orchestration process.
+# These are example limits per autoscaled vLLM StatefulSet.
+version: 1
+gpu_resource: nvidia.com/gpu
+node_selector: {}        # e.g. {"accelerator": "serving"}
+storage_class: null      # use the cluster default
+min_replicas: 1
+max_replicas: 3
+scale_down_seconds: 300
+lmcache_cpu_gb: 0        # opt in with an LMCache-enabled engine recipe

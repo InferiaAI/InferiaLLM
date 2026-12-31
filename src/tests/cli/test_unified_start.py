@@ -34,24 +34,22 @@ def test_unified_web_target_is_run_unified_web():
     assert specs["unified-web"] is run_unified_web
 
 
-def test_unified_process_specs_preserves_non_web_services():
-    """All four non-web services must be present and unchanged."""
-    from cli import _unified_process_specs, run_orchestration_service, run_worker, run_nosana_sidecar, run_skypilot_server
-
-    specs = dict(_unified_process_specs())
-
-    assert specs.get("orchestration-api") is run_orchestration_service
-    assert specs.get("orchestration-worker") is run_worker
-    assert specs.get("nosana-sidecar") is run_nosana_sidecar
-    assert specs.get("skypilot-api") is run_skypilot_server
-
-
-def test_unified_process_specs_total_count():
-    """Should have exactly 5 processes: 1 web + 4 non-web."""
+def test_default_services_only_start_web_and_orchestration(monkeypatch):
     from cli import _unified_process_specs
+    from orchestration.provisioning.engine import registry
+    monkeypatch.setattr(registry, "ADAPTER_REGISTRY", registry.load_providers("worker"))
+    monkeypatch.delenv("INFERIA_INPROC_DEPLOYMENT_WORKER", raising=False)
+    assert list(dict(_unified_process_specs())) == ["unified-web", "orchestration-api"]
 
-    specs = _unified_process_specs()
-    assert len(specs) == 5, f"Expected 5 processes, got {len(specs)}: {[n for n,_ in specs]}"
+
+def test_sidecar_and_standalone_worker_are_opt_in(monkeypatch):
+    from cli import _unified_process_specs, run_worker, run_nosana_sidecar
+    from orchestration.provisioning.engine import registry
+    monkeypatch.setattr(registry, "ADAPTER_REGISTRY", registry.load_providers("nosana"))
+    monkeypatch.setenv("INFERIA_INPROC_DEPLOYMENT_WORKER", "0")
+    specs = dict(_unified_process_specs())
+    assert specs["orchestration-worker"] is run_worker
+    assert specs["nosana-sidecar"] is run_nosana_sidecar
 
 
 def test_unified_process_specs_no_duplicate_names():
@@ -161,3 +159,23 @@ def test_sidecar_gateway_url_never_bare_localhost_without_api():
 
     url = _sidecar_api_gateway_url({})
     assert url.endswith("/api"), f"sidecar gateway URL must include /api mount, got {url!r}"
+
+
+def test_port_collisions_and_invalid_values_fail_before_start(monkeypatch):
+    import pytest
+    from common.service_ports import validate_listener_ports
+
+    monkeypatch.setenv("APP_PORT", "8080")
+    monkeypatch.setenv("HTTP_PORT", "8080")
+    monkeypatch.setenv("GRPC_PORT", "50051")
+    with pytest.raises(ValueError, match="APP_PORT and HTTP_PORT"):
+        validate_listener_ports()
+    monkeypatch.setenv("APP_PORT", "8181")
+    monkeypatch.setenv("DEPIN_SIDECAR_PORT", "8181")
+    validate_listener_ports()
+    with pytest.raises(ValueError, match="DEPIN_SIDECAR_PORT"):
+        validate_listener_ports(sidecar=True)
+    for port in ("0", "65536", "wrong"):
+        monkeypatch.setenv("GRPC_PORT", port)
+        with pytest.raises(ValueError, match="GRPC_PORT"):
+            validate_listener_ports()

@@ -5,7 +5,7 @@ vi.mock("@/lib/api", () => ({
 }));
 
 import { computeApi } from "@/lib/api";
-import { getNodeMetrics } from "@/services/workerService";
+import { getNodeMetrics, listWorkers } from "@/services/workerService";
 
 describe("getNodeMetrics", () => {
   beforeEach(() => vi.clearAllMocks());
@@ -24,5 +24,16 @@ describe("getNodeMetrics", () => {
     (computeApi.get as ReturnType<typeof vi.fn>).mockResolvedValue({ data: undefined });
     const res = await getNodeMetrics("node-1");
     expect(res).toEqual({ latest: null, samples: [] });
+  });
+});
+
+describe("listWorkers", () => {
+  it("distinguishes a valid empty worker pool from an invalid response", async () => {
+    vi.mocked(computeApi.get).mockResolvedValueOnce({ data: {} })
+      .mockResolvedValueOnce({ data: { workers: [{}] } })
+      .mockResolvedValueOnce({ data: { workers: [] } });
+    await expect(listWorkers("pool")).rejects.toThrow("Invalid worker list");
+    await expect(listWorkers("pool")).rejects.toThrow("Invalid worker list");
+    await expect(listWorkers("pool")).resolves.toEqual([]);
   });
 });

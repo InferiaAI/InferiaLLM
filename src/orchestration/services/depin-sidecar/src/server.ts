@@ -5,25 +5,26 @@ import dotenv from 'dotenv';
 import cors from 'cors';
 import axios from 'axios';
 import crypto from 'crypto';
-import { AkashService } from './modules/akash/akash_service';
 import { NosanaService } from './modules/nosana/nosana_service';
 
 dotenv.config();
 
 const app = express();
-const server = http.createServer(app);
+export const server = http.createServer(app);
 const wss = new WebSocketServer({ server });
 // DEPIN_SIDECAR_PORT lets host-network deployments remap the sidecar off 3000;
 // PORT kept as a fallback for backward compat. The control plane derives the
 // sidecar URL from the SAME DEPIN_SIDECAR_PORT (see common/service_ports.py).
 const PORT: number = Number(process.env.DEPIN_SIDECAR_PORT || process.env.PORT) || 3000;
 
-app.use(express.json());
 app.use(cors());
 
 // --- Configuration Constants ---
 const API_GATEWAY_URL = process.env.API_GATEWAY_URL || "http://localhost:8000";
-const INTERNAL_API_KEY = process.env.INTERNAL_API_KEY || "dev-internal-key-change-in-prod";
+const INTERNAL_API_KEY = process.env.INTERNAL_API_KEY?.trim();
+if (!INTERNAL_API_KEY) {
+    throw new Error("Set INTERNAL_API_KEY before starting the optional compute sidecar");
+}
 
 console.log(`[Sidecar] Configured to fetch settings from: ${API_GATEWAY_URL}`);
 
@@ -52,8 +53,12 @@ const internalAuthMiddleware = (req: express.Request, res: express.Response, nex
 // Apply auth middleware to all routes
 app.use(internalAuthMiddleware);
 
-// --- Initialize Services ---
-const akashService = new AkashService();
+// Retired before credential handling. This path previously submitted a paid
+// transaction without a working manifest delivery or shutdown implementation.
+const retiredProvider = "Akash provisioning is unavailable. Contact the operator for an enabled compute provider.";
+app.use('/akash', (_req, res) => {
+    res.status(410).json({ error: retiredProvider });
+});
 
 // Multi-credential support: Map of credential name -> NosanaService
 const nosanaServices: Map<string, NosanaService> = new Map();
@@ -65,7 +70,8 @@ const getNosanaService = (credentialName?: string): NosanaService | null => {
         const service = nosanaServices.get(credentialName);
         if (service) return service;
 
-        console.warn(`[Sidecar] Nosana Service '${credentialName}' requested but not found. Falling back to default service.`);
+        // Never spend another account's balance when a named credential is unavailable.
+        return null;
     }
     return defaultNosanaService;
 };
@@ -94,10 +100,6 @@ const initNosanaService = async (
         return null;
     }
 };
-
-
-// Initial Load
-akashService.init().catch(err => console.error("Failed to init Akash:", err));
 
 
 // --- Polling Logic (Fetch from Gateway) ---
@@ -253,14 +255,6 @@ const fetchConfigFromGateway = async () => {
             console.log(`[Sidecar] Active Nosana credentials: [${Array.from(nosanaServices.keys()).join(', ')}]`);
         }
 
-        // Refresh Akash if mnemonic changed
-        const newAkashMnemonic = depin.akash?.mnemonic;
-        if (newAkashMnemonic && newAkashMnemonic !== process.env.AKASH_MNEMONIC) {
-            console.log("[Sidecar] Akash Mnemonic received from Gateway.");
-            process.env.AKASH_MNEMONIC = newAkashMnemonic;
-            akashService.init(newAkashMnemonic);
-        }
-
         configFetchedOnce = true;
 
     } catch (e: any) {
@@ -271,50 +265,6 @@ const fetchConfigFromGateway = async () => {
         }
     }
 };
-
-// Start Polling
-console.log("[Sidecar] Starting Config Polling (Interval: 10s)");
-setInterval(fetchConfigFromGateway, 10000);
-fetchConfigFromGateway(); // Initial run
-
-
-// --- AKASH ROUTES ---
-const akashRouter = express.Router();
-
-akashRouter.post('/deployments/create', async (req, res) => {
-    try {
-        const { sdl, metadata } = req.body;
-        if (!sdl) return res.status(400).json({ error: "Missing SDL" });
-        const result = await akashService.createDeployment(sdl, metadata);
-        res.json(result);
-    } catch (error: any) {
-        console.error("Akash Create Error:", error);
-        res.status(500).json({ error: error.message });
-    }
-});
-
-akashRouter.post('/deployments/close', async (req, res) => {
-    try {
-        const { deploymentId } = req.body;
-        if (!deploymentId) return res.status(400).json({ error: "Missing deploymentId" });
-        await akashService.closeDeployment(deploymentId);
-        res.json({ success: true });
-    } catch (error: any) {
-        res.status(500).json({ error: error.message });
-    }
-});
-
-akashRouter.get('/deployments/:id/logs', async (req, res) => {
-    try {
-        const logs = await akashService.getLogs(req.params.id);
-        res.json({ logs });
-    } catch (error: any) {
-        res.status(500).json({ error: error.message });
-    }
-});
-
-app.use('/akash', akashRouter);
-
 
 // --- NOSANA ROUTES ---
 const nosanaRouter = express.Router();
@@ -412,7 +362,7 @@ nosanaRouter.get('/jobs/:address/logs', async (req, res) => {
     }
 });
 
-app.use('/nosana', nosanaRouter);
+app.use('/nosana', express.json(), nosanaRouter);
 
 
 // --- GLOBAL HEALTH ---
@@ -421,7 +371,7 @@ app.get('/health', (req, res) => {
         status: "ok",
         service: "depin-sidecar",
         modules: {
-            akash: "loaded",
+            akash: "disabled",
             nosana: defaultNosanaService ? "active" : "disabled",
             credentials: Array.from(nosanaServices.keys())
         },
@@ -688,8 +638,7 @@ wss.on('connection', (ws: WebSocket) => {
                         ws.send(JSON.stringify({ type: 'error', message: `Failed to initialize logs: ${e.message}` }));
                     }
                 } else if (provider === 'akash') {
-                    // Akash Log Streaming (Standardized placeholder)
-                    ws.send(JSON.stringify({ type: 'log', data: { raw: 'Streaming logs for Akash is not yet supported via WebSocket.' } }));
+                    ws.send(JSON.stringify({ type: 'error', message: retiredProvider }));
                 }
             }
         } catch (e) {
@@ -711,6 +660,11 @@ wss.on('connection', (ws: WebSocket) => {
     });
 });
 
-server.listen(PORT, '0.0.0.0', () => {
-    console.log(`DePIN Sidecar (HTTP + WS) running on port ${PORT}`);
-});
+if (require.main === module) {
+    server.listen(PORT, '0.0.0.0', () => {
+        console.log(`DePIN Sidecar (HTTP + WS) running on port ${PORT}`);
+        const polling = setInterval(fetchConfigFromGateway, 10000);
+        server.once('close', () => clearInterval(polling));
+        void fetchConfigFromGateway();
+    });
+}

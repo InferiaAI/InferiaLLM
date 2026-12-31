@@ -110,6 +110,10 @@ class NosanaAdapter(ProviderAdapter):
     - metadata["api_key"]  = Optional API key for Caddy auth (auto-generated if not provided)
     """
 
+    DISPLAY_NAME = "Nosana"
+    DESCRIPTION = "Deploy a job through the DePIN sidecar."
+    POOL_MODE = "direct"
+    CREDENTIAL_MODE = "managed"
     ADAPTER_TYPE = AdapterType.DEPIN
 
     CAPABILITIES = ProviderCapabilities(

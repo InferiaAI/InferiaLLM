@@ -159,7 +159,7 @@ describe("useInstanceCatalog (no-arg / curated path)", () => {
     // The error object is the axios error itself — assert it is an Error instance
     // and that it carries a recognisable status indicator.
     expect(result.current.error).toBeInstanceOf(Error);
-    expect((result.current.error as any).response?.status).toBe(500);
+    expect(result.current.error).toMatchObject({ response: { status: 500 } });
     expect(result.current.data).toBeUndefined();
   });
 

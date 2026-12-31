@@ -6,8 +6,9 @@ then routes to the actual model provider.
 
 import json
 from typing import Optional
-from jose import JWTError, jwt
+import jwt
 
+from common.inference_privacy import client_ip_logging_enabled
 from common.jwks_verifier import JWKSVerifier, JWKSVerifyError
 from common.schemas.common import HealthCheckResponse
 from inference.client import api_gateway_client
@@ -76,6 +77,9 @@ async def metrics_endpoint():
 
 @app.on_event("shutdown")
 async def shutdown_event():
+    from inference.core.handlers.completion import drain_stream_accounting
+
+    await drain_stream_accounting()
     await http_client.close_client()
     await api_gateway_client.close_client()
 
@@ -144,14 +148,15 @@ def extract_api_key(authorization: str, sandbox: bool = False) -> str:
         # Local mode: built-in HS256 access token.
         try:
             payload = jwt.decode(
-                token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm]
+                token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm],
+                options={"require": ["exp", "sub", "type"]},
             )
             if payload.get("type") != "access":
                 raise HTTPException(
                     status_code=401, detail="Invalid token type for sandbox mode"
                 )
             return f"sandbox:{payload.get('org_id')}:{payload.get('sub')}"
-        except JWTError:
+        except jwt.PyJWTError:
             raise HTTPException(
                 status_code=401, detail="Invalid JWT token for sandbox mode"
             )
@@ -166,7 +171,7 @@ def extract_client_ip(request: Request) -> Optional[str]:
     through a proxy listed in FORWARDED_ALLOW_IPS. Reading the headers here
     would let any client write whatever IP it likes into the logs.
     """
-    if request.client and request.client.host:
+    if client_ip_logging_enabled() and request.client and request.client.host:
         return request.client.host
     return None
 

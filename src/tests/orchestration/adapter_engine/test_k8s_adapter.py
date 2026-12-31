@@ -56,7 +56,7 @@ def test_unknown_engine_falls_back():
 @pytest.fixture(autouse=True)
 def _model_context_unknown(monkeypatch):
     """No Hugging Face lookup for a max_model_len; the tests about it set their own."""
-    async def _fetch(model_id, hf_token=None):
+    async def _fetch(model_id, hf_token=None, *, revision=None):
         return None
 
     monkeypatch.setattr(
@@ -75,6 +75,7 @@ def _adapter():
     with patch("providers.k8s.k8s_adapter.config"):
         a = KubernetesAdapter()
     a.core = MagicMock()
+    a.core.create_namespaced_service.return_value.metadata.uid = "service-uid"
     a.apps = MagicMock()
     a.custom = MagicMock()
     return a
@@ -93,6 +94,7 @@ def _service(svc_type="ClusterIP", port=11434, node_port=None):
 def _metadata(**over):
     md = {
         "namespace": "default",
+        "api_key": "dep_test_token",
         "image": "ollama/ollama:latest",
         "cmd": ["ollama", "serve"],
         "engine": "ollama",
@@ -111,6 +113,18 @@ def _workload_of(a):
 
 def _container_of(a):
     return _workload_of(a).spec.template.spec.containers[0]
+
+
+def _env_of(a):
+    """Resolve the model's required environment only through its own Secret."""
+    secret = a.core.create_namespaced_secret.call_args.kwargs["body"]
+    values = {}
+    for entry in _container_of(a).env:
+        assert entry.value is None
+        ref = entry.value_from.secret_key_ref
+        assert not ref.optional and ref.name == secret.metadata.name
+        values[entry.name] = secret.string_data[ref.key]
+    return values
 
 
 def _scaled_object_of(a):
@@ -268,11 +282,13 @@ async def test_service_type_from_env(monkeypatch):
     a.core.read_namespaced_service.return_value = _service(
         svc_type="NodePort", node_port=30001,
     )
-    a.core.list_node.return_value = _nodes()
-
-    await a.provision_node(
-        provider_resource_id="node-1", pool_id="p1", metadata=_metadata(),
+    monkeypatch.setenv("K8S_NODEPORT_HOST", "gpu-control-plane")
+    spec = await a.provision_node(
+        provider_resource_id="node-1", pool_id="p1",
+        metadata=_metadata(nodeport_host="untrusted.example"),
     )
+    assert spec["expose_url"] == "http://gpu-control-plane:30001"
+    a.core.list_node.assert_not_called()
 
     svc = a.core.create_namespaced_service.call_args.kwargs["body"]
     assert svc.spec.type == "NodePort"
@@ -320,17 +336,6 @@ async def test_failed_workload_rolls_back_the_service(monkeypatch):
 # ---------------------------------------------------------------------------
 # Endpoint resolution
 # ---------------------------------------------------------------------------
-def _nodes(address="10.0.0.7", addr_type="InternalIP"):
-    node = MagicMock()
-    addr = MagicMock()
-    addr.type = addr_type
-    addr.address = address
-    node.status.addresses = [addr]
-    nodes = MagicMock()
-    nodes.items = [node]
-    return nodes
-
-
 @pytest.mark.asyncio
 async def test_cluster_ip_resolves_to_cluster_dns():
     a = _adapter()
@@ -342,29 +347,51 @@ async def test_cluster_ip_resolves_to_cluster_dns():
 
 
 @pytest.mark.asyncio
-async def test_node_port_resolves_to_a_node_address():
+async def test_node_port_survives_node_address_changes(monkeypatch):
+    from inference.core.validators import validate_upstream_url
+
+    monkeypatch.setenv("K8S_NODEPORT_HOST", "Gpus.Site.Example")
     a = _adapter()
     a.core.read_namespaced_service.return_value = _service(
         svc_type="NodePort", node_port=31234,
     )
-    a.core.list_node.return_value = _nodes(address="10.0.0.7")
-
-    url = await a._resolve_url("dep-1", "default")
-
-    assert url == "http://10.0.0.7:31234"
+    a.core.list_node.side_effect = AssertionError("NodePort must not discover IPs")
+    first = await a._resolve_url("dep-1", "default")
+    a.apps.read_namespaced_stateful_set.return_value.status.ready_replicas = 1
+    ready = await a.wait_for_ready(provider_instance_id="dep-1")
+    assert first == ready == "http://gpus.site.example:31234"
+    assert validate_upstream_url(ready, []) == ready
+    a.core.list_node.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_node_port_without_any_node_address_raises():
+@pytest.mark.parametrize("host", [
+    "", "10.0.0.7", "127.1", "[::1]", "0x7f000001", "localhost", "a.localhost",
+    "http://example.net", "name.example:30000", "invalid..domain", "example.net/path",
+    "user@host", "host?x", "example.net#fragment", "a" * 64, "host\n",
+])
+async def test_node_port_rejects_unstable_or_invalid_hosts_before_creation(monkeypatch, host):
+    monkeypatch.setenv("K8S_SERVICE_TYPE", "NodePort")
+    monkeypatch.setenv("K8S_NODEPORT_HOST", host)
+    a = _adapter()
+    with pytest.raises(ValueError, match="K8S_NODEPORT_HOST"):
+        await a.provision_node(
+            provider_resource_id="node", pool_id="p1",
+            metadata=_metadata(nodeport_host="ignored.example"),
+        )
+    a.core.create_namespaced_service.assert_not_called()
+    a.apps.create_namespaced_stateful_set.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("port", [None, 0, 65536])
+async def test_node_port_requires_an_allocated_port(monkeypatch, port):
+    monkeypatch.setenv("K8S_NODEPORT_HOST", "gpu-control-plane")
     a = _adapter()
     a.core.read_namespaced_service.return_value = _service(
-        svc_type="NodePort", node_port=31234,
+        svc_type="NodePort", node_port=port,
     )
-    empty = MagicMock()
-    empty.items = []
-    a.core.list_node.return_value = empty
-
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="no valid NodePort"):
         await a._resolve_url("dep-1", "default")
 
 
@@ -926,7 +953,7 @@ async def test_ollama_model_stays_resident(monkeypatch):
         metadata=_metadata(model_id="qwen2:0.5b"),
     )
 
-    env = {e.name: e.value for e in _container_of(a).env or []}
+    env = _env_of(a)
 
     assert env.get("OLLAMA_KEEP_ALIVE") == _DEFAULT_KEEP_ALIVE
     assert _DEFAULT_KEEP_ALIVE == "-1", "anything else still unloads"
@@ -944,7 +971,7 @@ async def test_keep_alive_is_overridable(monkeypatch):
         metadata=_metadata(model_id="qwen2:0.5b", keep_alive="10m"),
     )
 
-    env = {e.name: e.value for e in _container_of(a).env or []}
+    env = _env_of(a)
 
     assert env.get("OLLAMA_KEEP_ALIVE") == "10m"
 
@@ -1358,6 +1385,7 @@ async def test_recipe_env_reaches_the_container(tmp_path, monkeypatch):
         "engines:\n"
         "  ollama:\n"
         "    port: 11434\n"
+        "    image: ollama/ollama:latest\n"
         "    env:\n"
         "      FROM_RECIPE: 42\n"
         "    profiles:\n"
@@ -1377,7 +1405,7 @@ async def test_recipe_env_reaches_the_container(tmp_path, monkeypatch):
     )
     recipes.reload()
 
-    env = {e.name: e.value for e in (_container_of(a).env or [])}
+    env = _env_of(a)
 
     assert env.get("FROM_RECIPE") == "42", \
         "an unquoted YAML number is still a string to Kubernetes"
@@ -1408,6 +1436,7 @@ def _vllm_metadata(**over):
     """What a dashboard vLLM deployment sends: no image and no cmd."""
     md = {
         "namespace": "default",
+        "api_key": "dep_test_token",
         "engine": "vllm",
         "model_id": "Qwen/Qwen2.5-0.5B-Instruct",
         "gpu": True,
@@ -1438,7 +1467,29 @@ async def test_vllm_runs_its_image_when_the_deployment_names_none(monkeypatch):
         "--served-model-name", "Qwen/Qwen2.5-0.5B-Instruct",
         "--host", "0.0.0.0",
         "--port", "8000",
+        "--shutdown-timeout", "90",
     ]
+    assert container.lifecycle.pre_stop._exec.command == ["/bin/sleep", "5"]
+    assert _workload_of(a).spec.template.spec.termination_grace_period_seconds == 120
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overrides", [
+    {"image": "vllm/vllm-openai:v0.16.0"},
+    {"image": "vllm/vllm-omni:v0.11.0rc1"},
+    {"cmd": ["serve", "--kv-transfer-config", "{}"]},
+])
+async def test_shutdown_flag_only_for_the_pinned_standard_entrypoint(monkeypatch, overrides):
+    monkeypatch.delenv("K8S_SERVICE_TYPE", raising=False)
+    monkeypatch.setenv("K8S_ALLOW_CUSTOM_COMMANDS", "true")
+    a = _adapter()
+    a.core.read_namespaced_service.return_value = _service(port=8000)
+    await a.provision_node(provider_resource_id="node-1", pool_id="p1", metadata=_vllm_metadata(**overrides))
+    container = _container_of(a)
+    assert "--shutdown-timeout" not in container.args
+    assert container.lifecycle is None
+    if "cmd" in overrides:
+        assert container.args == overrides["cmd"]
 
 
 @pytest.mark.asyncio
@@ -1517,7 +1568,7 @@ async def test_deployment_env_reaches_the_container(monkeypatch):
         metadata=_vllm_metadata(env={"HF_TOKEN": "hf_x", "BATCH": 8}),
     )
 
-    env = {e.name: e.value for e in _container_of(a).env}
+    env = _env_of(a)
 
     assert env["HF_TOKEN"] == "hf_x"
     assert env["BATCH"] == "8", "Kubernetes takes env values as strings"
@@ -1536,7 +1587,7 @@ async def test_deployment_env_wins_over_the_recipe(monkeypatch):
     )
 
     names = [e.name for e in _container_of(a).env]
-    env = {e.name: e.value for e in _container_of(a).env}
+    env = _env_of(a)
 
     assert env["LD_LIBRARY_PATH"] == "/opt/driver"
     assert names.count("LD_LIBRARY_PATH") == 1, "one value, not two to guess between"
@@ -1554,7 +1605,7 @@ async def test_deployment_env_can_set_the_ollama_keep_alive(monkeypatch):
     )
 
     names = [e.name for e in _container_of(a).env]
-    env = {e.name: e.value for e in _container_of(a).env}
+    env = _env_of(a)
 
     assert env["OLLAMA_KEEP_ALIVE"] == "10m"
     assert names.count("OLLAMA_KEEP_ALIVE") == 1
@@ -1582,12 +1633,12 @@ def test_vllm_matches_the_nosana_path():
 def _dashboard_row(engine, model_id, gpu_per_replica=1, **config):
     """A deployment row as the dashboard creates it: the GPU count is a
     column, and the configuration carries no resource fields."""
-    import json
+    from orchestration.repositories.model_deployment_repo import _with_engine_key
     import uuid
 
     cfg = {"model_id": model_id, "engine": engine, "gpu": True, **config}
     return {
-        "configuration": json.dumps(cfg),
+        "configuration": _with_engine_key(cfg),
         "inference_model": model_id,
         "engine": engine,
         "model_name": "test",
@@ -1679,7 +1730,7 @@ async def test_an_engine_without_a_memory_floor_keeps_the_old_default(monkeypatc
 @pytest.mark.asyncio
 @pytest.mark.parametrize("image", [
     "registry.local/vllm:pinned", "attacker.example/miner:latest", "ollama/ollama-evil:latest",
-    "docker.io/library/../ollama/ollama:latest",
+    "docker.io/library/../ollama/ollama:latest", "docker.io/inferiaai/inferiadiffusion:latest",
 ])
 async def test_an_image_the_operator_did_not_allow_is_refused(monkeypatch, image):
     monkeypatch.delenv("K8S_ALLOWED_IMAGES", raising=False)
@@ -1696,7 +1747,7 @@ async def test_an_image_the_operator_did_not_allow_is_refused(monkeypatch, image
     # What the dashboard sends for each engine, with or without Docker Hub's prefix.
     "docker.io/vllm/vllm-openai:v0.22.1", "ollama/ollama:latest", "michaelf34/infinity:latest",
     "ghcr.io/huggingface/text-embeddings-inference:latest",
-    "docker.io/inferiaai/inferiadiffusion:latest", "docker.io/vllm/vllm-omni:v0.23.0",
+    "docker.io/vllm/vllm-omni:v0.23.0",
     "pytorch/pytorch:2.1.0-cuda12.1-cudnn8-runtime",
 ])
 async def test_platform_engine_images_need_no_allowlist(monkeypatch, image):
@@ -1846,16 +1897,40 @@ async def test_every_vllm_setting_reaches_the_pod(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_vllm_batch_and_prefix_controls_reach_the_pod(monkeypatch, enabled):
+    args = await _vllm_args_for(monkeypatch, enable_prefix_caching=enabled, max_num_batched_tokens=4096)
+    assert args[args.index("--max-num-batched-tokens") + 1] == "4096"
+    assert ("--enable-prefix-caching" in args) is enabled
+    assert ("--no-enable-prefix-caching" in args) is not enabled
+
+
+@pytest.mark.asyncio
+async def test_pinned_vllm_pod_uses_the_same_revision_for_all_files(monkeypatch):
+    sha = "abcd" * 10
+    args = await _vllm_args_for(monkeypatch, revision=sha, model_id="hf://org/model")
+    assert args[0] == "org/model"
+    for flag in ("--revision", "--tokenizer-revision", "--code-revision"):
+        assert args.count(flag) == 1
+        assert args[args.index(flag) + 1] == sha
+    with pytest.raises(ValueError, match="revision"):
+        await _vllm_args_for(monkeypatch, revision="main")
+    with pytest.raises(ValueError, match="standard entrypoint"):
+        await _vllm_args_for(monkeypatch, revision=sha, cmd=["serve"])
+
+
+@pytest.mark.asyncio
 async def test_the_older_gpu_util_name_reaches_the_pod(monkeypatch):
     args = await _vllm_args_for(monkeypatch, gpu_util=0.7)
     assert args[args.index("--gpu-memory-utilization") + 1] == "0.7"
 
 
 @pytest.mark.asyncio
-async def test_unset_vllm_settings_add_no_flags(monkeypatch):
+async def test_unset_vllm_settings_use_the_default_launch_args(monkeypatch):
     args = await _vllm_args_for(monkeypatch, dtype="auto", enforce_eager=False, quantization="")
     assert args == ["Qwen/Qwen2.5-0.5B-Instruct", "--served-model-name",
-                    "Qwen/Qwen2.5-0.5B-Instruct", "--host", "0.0.0.0", "--port", "8000"]
+                    "Qwen/Qwen2.5-0.5B-Instruct", "--host", "0.0.0.0", "--port", "8000",
+                    "--shutdown-timeout", "90"]
 
 
 @pytest.mark.asyncio
@@ -1898,3 +1973,103 @@ async def test_the_models_limit_is_not_a_flag_on_kubernetes(monkeypatch):
     )
     args = await _vllm_args_for(monkeypatch)
     assert "--max-model-len" not in args and "--native-max-model-len" not in args
+
+
+@pytest.mark.asyncio
+async def test_vllm_uses_gateway_key_and_keeps_credentials_out_of_workload(monkeypatch):
+    import json
+
+    from inference.core.providers import get_adapter
+    from inference.core.worker_routing import provider_auth
+    from orchestration.models.model_deployment.direct_provision import _build_metadata
+
+    monkeypatch.setenv("INTERNAL_API_KEY", "never-forward-this")
+    row = _dashboard_row("vllm", "org/model", env={"HF_TOKEN": "hf_test_private"})
+    adapter = _adapter()
+    adapter.core.read_namespaced_service.return_value = _service(port=8000)
+    spec = await adapter.provision_node(
+        provider_resource_id="node", pool_id="p1", metadata=_build_metadata(row),
+    )
+    auth, _ = provider_auth({"configuration": json.loads(row["configuration"])}, "vllm")
+    env = _env_of(adapter)
+    assert auth and get_adapter("vllm").get_headers(auth)["Authorization"] == (
+        "Bearer " + env["VLLM_API_KEY"]
+    )
+    assert env["HF_TOKEN"] == "hf_test_private"
+    assert "never-forward-this" not in str(env)
+    for value in (auth, env["HF_TOKEN"]):
+        assert value not in str(_workload_of(adapter)) + str(spec)
+    secret = adapter.core.create_namespaced_secret.call_args.kwargs["body"]
+    assert secret.immutable
+    assert secret.metadata.owner_references[0].uid == "service-uid"
+    await adapter.deprovision_node(provider_instance_id=spec["provider_instance_id"])
+    adapter.core.delete_namespaced_secret.assert_called_once_with(
+        name=secret.metadata.name, namespace=adapter.core.create_namespaced_secret.call_args.kwargs["namespace"],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", ["secret", "workload"])
+async def test_provision_failure_removes_only_new_secrets(step):
+    adapter = _adapter()
+    if step == "secret":
+        adapter.core.create_namespaced_secret.side_effect = RuntimeError("echoed-token")
+    else:
+        adapter.apps.create_namespaced_stateful_set.side_effect = RuntimeError("refused")
+    with pytest.raises(RuntimeError) as exc:
+        await adapter.provision_node(
+            provider_resource_id="node", pool_id="p1", metadata=_vllm_metadata(),
+        )
+    assert "echoed-token" not in str(exc.value)
+    adapter.core.delete_namespaced_service.assert_called_once()
+    if step == "secret":
+        adapter.apps.create_namespaced_stateful_set.assert_not_called()
+        adapter.core.delete_namespaced_secret.assert_not_called()
+    else:
+        adapter.core.delete_namespaced_secret.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settings,match", [
+    ({"api_key": None}, "deployment API key"),
+    ({"api_key": " "}, "deployment API key"),
+    ({"env": {"VLLM_API_KEY": "other"}}, "deployment API key"),
+    ({"cmd": ["--api-key=other"]}, "deployment API key"),
+    ({"image": "registry.example/team/custom:v1", "env": {"HF_TOKEN": "private"}}, "exact image"),
+])
+async def test_vllm_blocks_insecure_credentials_before_creation(monkeypatch, settings, match):
+    monkeypatch.setenv("K8S_ALLOWED_IMAGES", "registry.example/")
+    adapter = _adapter()
+    with pytest.raises(ValueError, match=match):
+        await adapter.provision_node(
+            provider_resource_id="node", pool_id="p1", metadata=_vllm_metadata(**settings),
+        )
+    adapter.core.create_namespaced_service.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seconds", [60, 3600, 21600])
+@pytest.mark.parametrize("engine", ["vllm", "ollama"])
+async def test_controller_and_startup_probe_share_load_budget(monkeypatch, seconds, engine):
+    monkeypatch.setenv("K8S_MODEL_LOAD_TIMEOUT_SECONDS", str(seconds))
+    adapter = _adapter()
+    adapter.core.read_namespaced_service.return_value = _service()
+    await adapter.provision_node(
+        provider_resource_id="node", pool_id="p1",
+        metadata=_vllm_metadata() if engine == "vllm" else _metadata(model_id="qwen2:0.5b"),
+    )
+    probe = _container_of(adapter).startup_probe
+    assert adapter.get_capabilities().readiness_timeout_seconds == seconds
+    assert probe.failure_threshold * probe.period_seconds == seconds
+    adapter.apps.read_namespaced_stateful_set.return_value.status.ready_replicas = 0
+    adapter.core.list_namespaced_pod.return_value.items = []
+    _fast_clock(monkeypatch, seconds_per_poll=seconds)
+    with pytest.raises(RuntimeError, match=f"within {seconds}s"):
+        await adapter.wait_for_ready(provider_instance_id="dep-1")
+
+
+@pytest.mark.parametrize("raw", ["-1", "0", "61", "21610", "invalid"])
+def test_model_load_budget_is_bounded(monkeypatch, raw):
+    monkeypatch.setenv("K8S_MODEL_LOAD_TIMEOUT_SECONDS", raw)
+    with pytest.raises(ValueError, match="K8S_MODEL_LOAD_TIMEOUT_SECONDS"):
+        KubernetesAdapter.get_capabilities()

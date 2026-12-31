@@ -14,6 +14,7 @@ from uuid import UUID
 
 import pulumi.automation
 
+from common.worker_compose import require_registry_image
 from orchestration.config import settings
 from providers.aws.bootstrap_builder import (
     build_user_data,
@@ -57,6 +58,10 @@ _DEFAULT_GCE_IMAGE = (
 
 
 class PulumiGCPAdapter(PulumiProvisioningBase, ProviderAdapter):
+    DISPLAY_NAME = "Google Cloud"
+    DESCRIPTION = "Use a Google Cloud worker pool."
+    POOL_MODE = "cluster"
+    CREDENTIAL_MODE = "none"
     ADAPTER_TYPE = AdapterType.CLOUD
     CAPABILITIES = ProviderCapabilities(
         supports_multi_gpu=True,
@@ -97,6 +102,7 @@ class PulumiGCPAdapter(PulumiProvisioningBase, ProviderAdapter):
         cfg = await load_providers_config()
         env_vars = resolve_gcp_env(cfg, write_dir=self.state_dir)
 
+        require_registry_image(settings.worker_image, settings.worker_image_tag)
         self.ensure_state_dir()
         token, bootstrap_id = await mint_bootstrap_token(
             self._db,

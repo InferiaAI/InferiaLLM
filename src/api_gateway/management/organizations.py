@@ -14,6 +14,7 @@ from api_gateway.db.models import (
 )
 from api_gateway.schemas.management import (
     OrganizationCreate,
+    OrganizationCreated,
     OrganizationResponse,
     OrganizationUpdate,
     InviteRequest,
@@ -49,7 +50,7 @@ _local_identity_only = [Depends(require_local_identity)]
 
 @router.post(
     "/organizations",
-    response_model=OrganizationResponse,
+    response_model=OrganizationCreated,
     status_code=201,
     dependencies=_local_identity_only,
 )

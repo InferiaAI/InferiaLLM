@@ -19,6 +19,7 @@ _URI_PATTERN = re.compile(r"^[a-z][a-z0-9+\-\.]*://[^\x00-\x1f`$;|&><]+$", re.AS
 
 # Allowed runtime-config keys (subset of vLLM / TGI knobs we will pass through).
 _ALLOWED_CONFIG_KEYS = frozenset({
+    "revision",
     "tensor_parallel_size",
     "pipeline_parallel_size",
     "dtype",
@@ -26,6 +27,8 @@ _ALLOWED_CONFIG_KEYS = frozenset({
     "max_model_len",
     "native_max_model_len",
     "max_num_seqs",
+    "max_num_batched_tokens",
+    "enable_prefix_caching",
     "gpu_memory_utilization",
     "quantization",
     "enforce_eager",
@@ -37,6 +40,13 @@ _ALLOWED_CONFIG_KEYS = frozenset({
     "model_offload",
     "group_offload",
 })
+
+
+def validate_hf_revision(value: str) -> str:
+    """An invalid pin must never silently downgrade to the default branch."""
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value):
+        raise ValueError("revision must be a full 40-character lowercase hexadecimal Hugging Face commit")
+    return value
 
 
 def validate_artifact_uri(uri: str) -> str:
@@ -64,7 +74,8 @@ def sanitize_config(config: dict | None) -> dict:
     """Filter config to only allowed runtime keys with safe scalar values.
 
     Unknown keys are dropped silently. Values that aren't safe scalars (str,
-    int, float, bool — but not nested dicts/lists) are dropped too.
+    int, float, bool — but not nested dicts/lists) are dropped too. Invalid
+    model revisions raise because removing one changes the artifact.
     """
     if not config:
         return {}
@@ -72,6 +83,12 @@ def sanitize_config(config: dict | None) -> dict:
     sanitized = {}
     for key, value in config.items():
         if key not in _ALLOWED_CONFIG_KEYS:
+            continue
+        if key == "revision":
+            validate_hf_revision(value)
+        if key == "enable_prefix_caching" and not isinstance(value, bool):
+            continue
+        if key == "max_num_batched_tokens" and (type(value) is not int or value < 1):
             continue
         if isinstance(value, (str, int, float, bool)):
             sanitized[key] = value

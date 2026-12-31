@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import secrets
 from datetime import datetime
 from uuid import UUID
 from typing import List, Optional
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 
 from orchestration.config import settings
 from orchestration.repositories.base_repo import BaseRepository
@@ -15,6 +16,11 @@ from orchestration.repositories.base_repo import BaseRepository
 ENDED_STATES = ("TERMINATING", "TERMINATED", "STOPPED")
 
 _fernet = Fernet(settings.secret_encryption_key.encode()) if settings.secret_encryption_key else None
+logger = logging.getLogger(__name__)
+
+
+class DeploymentConfigurationError(ValueError):
+    """The stored deployment settings cannot safely be used."""
 
 
 def _encrypt_configuration(configuration):
@@ -53,13 +59,46 @@ def _decrypted(row):
             parsed = json.loads(parsed)
         except json.JSONDecodeError:
             return row
-    if not (isinstance(parsed, dict) and set(parsed) == {"data"} and _fernet):
+    if not (isinstance(parsed, dict) and set(parsed) == {"data"}):
         return row
+    # An unreadable envelope looks like an empty set of launch options. Never
+    # allow it to turn a pinned deployment into a load of the default branch.
+    if _fernet is None or not isinstance(parsed["data"], str):
+        raise DeploymentConfigurationError("Cannot decrypt deployment configuration")
     try:
-        row["configuration"] = _fernet.decrypt(parsed["data"].encode()).decode()
-    except Exception:
-        pass
+        plaintext = _fernet.decrypt(parsed["data"].encode()).decode()
+        if not isinstance(json.loads(plaintext), dict):
+            raise ValueError
+    except (InvalidToken, ValueError) as exc:
+        raise DeploymentConfigurationError("Cannot decrypt deployment configuration") from exc
+    row["configuration"] = plaintext
     return row
+
+
+def _batch_row(record):
+    """Preserve the real state and omit ciphertext when settings are unreadable."""
+    row = dict(record)
+    try:
+        return _decrypted(row)
+    except DeploymentConfigurationError as exc:
+        row.pop("configuration", None)
+        row["configuration_error"] = str(exc)
+        return row
+
+
+def _background_rows(records):
+    """Never autoscale or reconcile a deployment with missing launch settings."""
+    readable = []
+    for record in records:
+        row = _batch_row(record)
+        if "configuration_error" in row:
+            logger.warning(
+                "Skipping deployment %s with unavailable settings",
+                row.get("deployment_id"),
+            )
+        else:
+            readable.append(row)
+    return readable
 
 
 def _with_engine_key(configuration):
@@ -117,6 +156,7 @@ class ModelDeploymentRepository(BaseRepository):
         target_pool_id: Optional[UUID] = None,
         target_node_id: Optional[UUID] = None,
         auto_replica_enabled: bool = False,
+        auto_replica_parent_id: Optional[UUID] = None,
         tokens_per_second_threshold: Optional[float] = None,
         tx=None,
     ):
@@ -140,9 +180,10 @@ class ModelDeploymentRepository(BaseRepository):
             target_pool_id,
             target_node_id,
             auto_replica_enabled,
-            tokens_per_second_threshold
+            tokens_per_second_threshold,
+            auto_replica_parent_id
         )
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
         """
         configuration = _encrypt_configuration(_with_engine_key(configuration))
 
@@ -175,6 +216,7 @@ class ModelDeploymentRepository(BaseRepository):
                 target_node_id,
                 auto_replica_enabled,
                 tokens_per_second_threshold,
+                auto_replica_parent_id,
             )
         else:
             async with self.db.acquire() as c:
@@ -199,6 +241,7 @@ class ModelDeploymentRepository(BaseRepository):
                     target_node_id,
                     auto_replica_enabled,
                     tokens_per_second_threshold,
+                    auto_replica_parent_id,
                 )
 
         # await self.event_bus.publish(
@@ -459,7 +502,45 @@ class ModelDeploymentRepository(BaseRepository):
 
         async with self.db.acquire() as c:
             rows = await c.fetch(q, *args)
-            return [_decrypted(dict(r)) for r in rows]
+            return [_batch_row(r) for r in rows]
+
+    async def list_page(
+        self, org_id: str, *, limit: int, offset: int, pool_id: UUID | None = None
+    ) -> dict:
+        """Read a stable dashboard page without loading or decrypting configuration."""
+        if not org_id or not 1 <= limit <= 500 or offset < 0:
+            raise ValueError("Invalid deployment page")
+        # Use separate plans so a pool page can use the narrower index.
+        where = "org_id = $1"
+        args: tuple = (org_id,)
+        if pool_id is not None:
+            where += " AND pool_id = $2"
+            args += (pool_id,)
+        query = f"""
+            SELECT deployment_id::text, COALESCE(NULLIF(model_name, ''), model_id::text, '') AS model_name,
+                   COALESCE(inference_model, '') AS inference_model,
+                   'latest' AS model_version, state, replicas,
+                   COALESCE(pool_id::text, '') AS pool_id, created_at,
+                   COALESCE(engine, '') AS engine, COALESCE(endpoint, '') AS endpoint,
+                   org_id, COALESCE(NULLIF(model_type, ''), 'inference') AS model_type,
+                   NULLIF(error_message, '') AS error_message
+            FROM model_deployments
+            WHERE {where}
+            ORDER BY created_at DESC, deployment_id DESC
+            LIMIT ${len(args) + 1} OFFSET ${len(args) + 2}
+        """
+        async with self.db.acquire() as conn:
+            async with conn.transaction(isolation="repeatable_read", readonly=True):
+                rows = await conn.fetch(query, *args, limit, offset)
+                # A short first page already gives the exact count. An empty
+                # later page still needs a count when clients page past the end.
+                if len(rows) < limit and (rows or not offset):
+                    total = offset + len(rows)
+                else:
+                    total = await conn.fetchval(
+                        f"SELECT count(*) FROM model_deployments WHERE {where}", *args
+                    )
+        return {"deployments": [dict(row) for row in rows], "total": total}
 
     async def list_by_state(self, state: str):
         q = """
@@ -469,7 +550,7 @@ class ModelDeploymentRepository(BaseRepository):
         """
         async with self.db.acquire() as c:
             rows = await c.fetch(q, state)
-            return [_decrypted(dict(r)) for r in rows]
+            return _background_rows(rows)
 
     async def delete(self, deployment_id: UUID):
         """Permanently delete a deployment from the database."""
@@ -538,7 +619,7 @@ class ModelDeploymentRepository(BaseRepository):
         """
         async with self.db.acquire() as c:
             rows = await c.fetch(q)
-            return [_decrypted(dict(r)) for r in rows]
+            return _background_rows(rows)
 
     async def update_configuration(self, deployment_id: UUID, configuration: dict):
         """Update the configuration JSONB field for a deployment."""
@@ -617,7 +698,7 @@ class ModelDeploymentRepository(BaseRepository):
         else:
             async with self.db.acquire() as conn:
                 rows = await conn.fetch(q, pool_id)
-        return [dict(r) for r in rows]
+        return [_batch_row(r) for r in rows]
 
     async def list_deploying_for_node(self, node_id, *, tx=None):
         """DEPLOYING deploys bound to a node — used by the linker to RE-DRIVE
@@ -640,7 +721,7 @@ class ModelDeploymentRepository(BaseRepository):
         else:
             async with self.db.acquire() as conn:
                 rows = await conn.fetch(q, node_id)
-        return [dict(r) for r in rows]
+        return [_batch_row(r) for r in rows]
 
     async def bind_to_node(
         self,

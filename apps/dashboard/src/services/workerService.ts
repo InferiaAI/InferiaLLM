@@ -19,6 +19,8 @@ export interface MintBootstrapTokenResponse {
   control_plane_url: string;
   inference_token: string;
   env_snippet: string;
+  worker_image?: string;
+  compose_snippet?: string;
 }
 
 export interface WorkerView {
@@ -52,7 +54,16 @@ export async function listWorkers(poolId: string): Promise<WorkerView[]> {
   const res = await computeApi.get<ListWorkersResponse>(
     `/admin/workers/pool/${poolId}`,
   );
-  return res.data?.workers ?? [];
+  const rows = res.data?.workers;
+  if (!Array.isArray(rows) || rows.some(row =>
+    !row || typeof row.node_id !== "string" || !row.node_id ||
+    typeof row.connected !== "boolean" || typeof row.state !== "string" ||
+    (row.node_name != null && typeof row.node_name !== "string") ||
+    !Array.isArray(row.loaded_models) || row.loaded_models.some(name => typeof name !== "string")
+  ) || new Set(rows.map(row => row.node_id)).size !== rows.length) {
+    throw new Error("Invalid worker list");
+  }
+  return rows;
 }
 
 export async function revokeWorker(nodeId: string): Promise<void> {

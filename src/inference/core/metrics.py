@@ -21,6 +21,12 @@ requests_total = Counter(
     ["org", "deployment", "model", "request_type", "status_code"],
 )
 
+replica_routes = Counter(
+    "inferia_worker_routes_total",
+    "Worker replica selections and unsuccessful attempts to select a target.",
+    ["reason"],
+)
+
 duration_seconds = Histogram(
     "inferia_inference_duration_seconds",
     "End-to-end inference request duration.",

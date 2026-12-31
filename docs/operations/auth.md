@@ -1,407 +1,62 @@
-# Authentication Operations Guide
+# Operator sign-in and access
 
-This guide covers the operational details of InferiaLLM's authentication
-modes: switching between them, seeding users, rotating keys, recovering from
-lockouts, and the known limitations of v1.
+Keep operator sign-in on the [private console origin](../../deploy/README.md). Application API keys, worker tokens and [hosted customer accounts](distribution.md) have separate purposes and permissions.
 
----
+Set `AUTH_PROVIDER` consistently on every web replica. The default is `local`. The deprecated value `external` maps to `inferiaauth`.
 
-## Modes
+| Mode | Identity and authorization |
+| --- | --- |
+| `local` | Invited accounts use passwords, an authenticator and organization roles stored in PostgreSQL. |
+| `inferiaauth` | InferiaAuth supplies organization, roles and permissions in the access token. The expected audience is `APP_NAMESPACE`. |
+| `oidc` | A compatible identity provider supplies an organization and groups. The gateway maps groups to catalog roles. The expected audience is `OAUTH_CLIENT_ID`. |
 
-InferiaLLM supports two authentication modes, selected by the
-`AUTH_PROVIDER` environment variable on the API gateway:
+## Local administration
 
-| Mode | What it does | When to use |
-|------|--------------|-------------|
-| `local` (default) | Passwords stored in InferiaLLM's `users` table. JWTs signed with `JWT_SECRET_KEY` (HS256). Login via `POST /auth/login`. | Single-tenant deployments, dev, or when no IdP is available. |
-| `external` | OAuth2 Authorization Code + PKCE against inferia-auth. JWTs are Ed25519, verified locally via cached JWKS. Login via `/auth/start` → IdP → `/auth/callback`. | Multi-app SSO, sharing identity with other Inferia apps, or when an existing inferia-auth deployment is already in place. |
+1. Follow the [Compose](containers.md) or [Kubernetes](control-plane.md) setup. A new local installation needs `SUPERADMIN_EMAIL`, an initial `SUPERADMIN_PASSWORD` and independent service and signing secrets. Keep credentials in a secret store. Changing bootstrap values does not reset an existing password or restore removed grants.
+2. Open `/auth/login`, enroll an authenticator and rotate the initial password. Store recovery material separately. The dashboard prompts for enrollment. The password API can issue a session before enrollment, so verify each operator has enrolled.
+3. Review **Administration → Roles** before sending invitations. The initial local `member` can create and delete deployments and issue keys. Assign a narrower role for read-only access. Public operator registration is disabled.
+4. Check `GET /api/auth/me` and `GET /api/auth/permissions` using the [operator session](../../src/orchestration/API.md#open-a-session). Verify a permitted operation, a denied operation and isolation from another organization.
 
-The local superadmin (`SUPERADMIN_EMAIL` / `SUPERADMIN_PASSWORD`) always
-works regardless of mode — see [Superadmin recovery](#superadmin-recovery).
+## Configure single sign-on
 
----
+Check compatibility before switching. Both SSO modes use a public OAuth client with the authorization code flow and S256 PKCE. The implementation uses fixed paths under `EXTERNAL_AUTH_URL` and requests the scopes `openid profile email` plus `APP_NAMESPACE`. There is no discovery of alternate endpoints.
 
-## Switching to external mode
+| Interface | Required behavior |
+| --- | --- |
+| `/oauth/authorize` | Redirect to the registered `OAUTH_REDIRECT_URI` with code and state. |
+| `/oauth/token` | Exchange the code, verifier, redirect URI and client ID without a client secret. Return a signed JWT access token. |
+| `/.well-known/jwks.json` | Publish Ed25519 verification keys. The [verifier](../../src/common/jwks_verifier.py) accepts EdDSA tokens with `type=access`, `exp`, `iat`, `iss`, `aud` and `sub`. |
+| Identity claims | Supply a verified, unique email and an authorized `org_id` or ordered `org_ids` list. The gateway takes the first organization when `org_id` is absent. Local account lookup uses normalized email. Keep recovery addresses separate. |
 
-> **Note — the bundled SSO dev topology was removed.** InferiaLLM now ships a
-> single root `docker-compose.yml`; the old `make docker-up-sso` /
-> `deploy/docker-compose.sso.yml` / `scripts/sso_smoke.sh` local stack (which
-> also ran inferia-auth + Caddy) no longer exists. External auth is configured
-> entirely through the `.env` `AUTH_PROVIDER` + `EXTERNAL_AUTH_*` / `OAUTH_*` /
-> `OIDC_*` / `SSL_CA_BUNDLE` block (see `.env.example`), pointed at an IdP you
-> deploy separately. The steps below describe the InferiaLLM-side configuration;
-> the `make docker-up-sso` / `docker-compose.sso.yml` commands quoted in this doc
-> are historical.
+Use the identity provider's exact issuer and register the full callback URL. Both SSO modes require the four settings for URL, issuer, client ID and callback. For example, an OIDC site might use this configuration in a Compose environment file.
 
-### 1. Stand up inferia-auth
-
-Deploy inferia-auth (with its OpenFGA authorizer) and a reverse proxy via your
-own deployment, then point InferiaLLM at it through the `.env` auth block.
-
-For production: deploy inferia-auth standalone (its own Dockerfile and
-compose file live at `inferia-auth/`); point InferiaLLM at it via the env
-vars below.
-
-### 2. Add hostnames to `/etc/hosts` (local dev only)
-
-The local-dev compose uses `tls internal` with hardcoded `.local`
-hostnames. Browsers (and inferia-app's server-side HTTP calls to
-inferia-auth) need these to resolve to 127.0.0.1:
-
-```
-127.0.0.1 inferia.local
-127.0.0.1 auth.inferia.local
+```dotenv
+AUTH_PROVIDER=oidc
+EXTERNAL_AUTH_URL=https://identity.example.com
+EXTERNAL_AUTH_ISSUER=https://identity.example.com
+OAUTH_CLIENT_ID=inferiallm-dashboard
+OAUTH_REDIRECT_URI=https://console.example.com/auth/callback
+APP_NAMESPACE=inferiallm
+OIDC_GROUPS_CLAIM=groups
+OIDC_ROLE_MAP='{"inference-operators":"admin","inference-readers":"viewer"}'
+OIDC_DEFAULT_ROLE=viewer
 ```
 
-In production this is replaced by real DNS + a publicly trusted cert.
+- **OIDC** uses the first matching group in token order. An empty map or no match grants `OIDC_DEFAULT_ROLE`. Restrict application access at the provider. The [catalog](../../src/api_gateway/rbac/catalog.py) grants read permissions to `viewer` and `member`. Its `admin` includes deployment deletion, key management and worker shell access. [Permission mappings](../../src/api_gateway/rbac/permissions.py) show the local checks.
+- **InferiaAuth** uses `AUTH_PROVIDER=inferiaauth` and the same four connection settings. Verify the issued `permissions` and `roles`. If using startup catalog declaration, supply a short-lived `CATALOG_ADMIN_TOKEN` and optionally `EXTERNAL_SERVICE_ID`. Check the result in gateway logs. Failure does not block startup. Remove the token afterward.
+- **Both modes** require HTTPS and reachable identity endpoints from the browser and gateway. For private certificates, mount the CA bundle and set `SSL_CA_BUNDLE`. Enforce multi-factor authentication and user lifecycle policy at the provider. Local user, role, password and authenticator management routes return 409 in SSO mode.
 
-### 3. Set gateway env vars
-
-In `.env` (or your container orchestrator's secret store):
-
-```ini
-AUTH_PROVIDER=external
-EXTERNAL_AUTH_URL=https://auth.inferia.local           # base URL of inferia-auth
-EXTERNAL_AUTH_ISSUER=https://auth.inferia.local        # expected `iss` claim
-APP_NAMESPACE=inferiallm                                # expected `aud` claim
-OAUTH_CLIENT_ID=inferiallm-dashboard                    # client_id in oauth_clients
-OAUTH_REDIRECT_URI=https://inferia.local/auth/callback  # MUST be byte-identical to the value seeded in oauth_clients
-OAUTH_JWKS_CACHE_TTL_SECONDS=3600
-COOKIE_SECURE=true                                      # send cookies only over TLS
-
-# Dashboard build-time vars (Vite inlines these into the SPA bundle):
-VITE_AUTH_PROVIDER=external
-VITE_EXTERNAL_AUTH_URL=https://auth.inferia.local
-```
-
-### 4. Restart the gateway and verify
-
-```bash
-docker compose restart inferia-app
-curl -k https://inferia.local/health
-# {"status":"ok"}
-```
-
-Watch the gateway logs on first request — you should see a successful JWKS
-fetch from `https://auth.inferia.local/.well-known/jwks.json`. The cache
-TTL is `OAUTH_JWKS_CACHE_TTL_SECONDS`; subsequent verifications hit cache.
-
-### 5. Provision users
-
-See [Seeding users in inferia-auth](#seeding-users-in-inferia-auth) below.
-
-### 6. Effect on existing local users
-
-Once `AUTH_PROVIDER=external` is set, non-superadmin local password
-sign-in is rejected (HTTP 403 with `auth_provider_disabled`). The
-superadmin path stays open. Existing local user rows are NOT migrated —
-the user must exist in inferia-auth's `users` table for SSO to work for
-them. See `cmd/server/seed.go` in inferia-auth for the on-boot seed
-hooks, or use `/api/v1/auth/register` (see next section).
-
----
-
-## Seeding users in inferia-auth
-
-inferia-auth exposes a public registration endpoint at
-`POST /api/v1/auth/register`. For the first admin, seed it directly:
-
-```bash
-curl -sk -X POST https://auth.inferia.local/api/v1/auth/register \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "email":"admin@example.com",
-    "password":"choose-a-strong-password",
-    "display_name":"Admin"
-  }'
-```
-
-The user is created with the default role (`member`) in their default
-organization. To grant `admin`, use inferia-auth's admin-only endpoints
-under `/api/v1` (TODO: document the admin CLI once it lands; for now, an
-operator with a superadmin JWT can call them directly via curl).
-
----
-
-## OAuth client registration
-
-The `inferiallm-dashboard` client is auto-seeded by inferia-auth on first
-boot via `cmd/server/seed.go`. It uses these defaults, all overridable
-via env on the inferia-auth process:
-
-| Env var | Default | Description |
-|---------|---------|-------------|
-| `OAUTH_SEED_CLIENT_ID` | `inferiallm-dashboard` | OAuth2 `client_id` |
-| `OAUTH_SEED_CLIENT_NAME` | `InferiaLLM Dashboard` | Human-readable name |
-| `OAUTH_SEED_APP_NAMESPACE` | `inferiallm` | Used as the JWT `aud` claim |
-| `OAUTH_SEED_REDIRECT_URI` | `http://localhost:8000/auth/callback` | Allowed redirect URI (CSV-separated) |
-| `OAUTH_SEED_CLIENT_TYPE` | `public` | `public` (PKCE) or `confidential` |
-| `OAUTH_SEED_ALLOWED_SCOPES` | `openid,profile,email,inferiallm` | Allowed `scope` values |
-| `OAUTH_SEED_DISABLED` | `false` | Skip the on-boot seed entirely |
-
-> **The redirect URI must match byte-for-byte** between this seed and the
-> gateway's `OAUTH_REDIRECT_URI`. inferia-auth rejects authorize requests
-> with mismatching `redirect_uri` (per RFC 6749 §3.1.2.4) and the gateway
-> rejects callbacks with mismatched values.
-
-To re-register the client (e.g. to add a second redirect URI), update the
-env vars and restart inferia-auth; the seeder is idempotent.
-
----
-
-## JWKS key rotation
-
-Ed25519 signing keys live on inferia-auth in `JWT_PRIVATE_KEY` /
-`JWT_PUBLIC_KEY` (base64-encoded raw bytes). To rotate without downtime:
-
-1. Generate a new Ed25519 keypair. The .env.example in inferia-auth
-   embeds a one-liner:
-   ```bash
-   python3 -c "from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey; from cryptography.hazmat.primitives import serialization; import base64; k=Ed25519PrivateKey.generate(); priv=k.private_bytes(serialization.Encoding.Raw,serialization.PrivateFormat.Raw,serialization.NoEncryption()); pub=k.public_key().public_bytes(serialization.Encoding.Raw,serialization.PublicFormat.Raw); print('JWT_PRIVATE_KEY='+base64.b64encode(priv+pub).decode()); print('JWT_PUBLIC_KEY='+base64.b64encode(pub).decode())"
-   ```
-2. Add the new public key to the JWKS list **alongside the old one** so
-   the gateway accepts tokens signed by either key during the cache TTL
-   window. (v1 ships a single-key JWKS; multi-key support is a TODO. For
-   now, plan for a brief window of forced re-authentication during
-   rotation.)
-3. Wait at least `OAUTH_JWKS_CACHE_TTL_SECONDS` (default 1 hour) so all
-   gateway caches refresh.
-4. Switch the signer to the new key; remove the old one.
-
-InferiaLLM's gateway picks up the new key on the next cache refresh. To
-force an immediate refresh, restart the gateway process.
-
----
+Restart the web replicas. Compose generates `/config.js` at startup. Check the browser receives the intended `AUTH_PROVIDER` and `EXTERNAL_AUTH_URL`. Remove conflicting `VITE_AUTH_PROVIDER` or `VITE_EXTERNAL_AUTH_URL` overrides. The Kubernetes example runs Uvicorn directly. For SSO, supply a matching public dashboard configuration separately and permit gateway egress to the identity service. Keep secrets out of browser configuration.
 
 ## Superadmin recovery
 
-The `SUPERADMIN_EMAIL` / `SUPERADMIN_PASSWORD` user is provisioned by
-InferiaLLM itself (not inferia-auth) and signed with the local
-`JWT_SECRET_KEY` (HS256). The auth middleware tries local JWT decode
-**first**; only on failure does it fall through to JWKS verification.
-This means:
+Before switching to SSO, test the configured local superadmin's password and authenticator. In SSO mode, use **Administrator sign in** at `/auth/login`. Direct password login is restricted to the configured superadmin email. An SSO-only installation without a local administrator needs an independently tested identity recovery procedure. The optional hosted extension requires a local superadmin for credit administration.
 
-- The superadmin can always log in via `POST /auth/login` directly,
-  even when `AUTH_PROVIDER=external` and inferia-auth is down.
-- The superadmin's JWT is recognised by every InferiaLLM service in the
-  cluster (since they share `JWT_SECRET_KEY`).
+If sign-in fails, verify the selected database, configured email, admin membership and authenticator clock. Use the site's approved recovery procedure. Review audit records after recovery. The [bootstrap checks](../../src/api_gateway/rbac/initialization.py) deliberately preserve existing accounts and grants.
 
-To reset the superadmin password from the host:
+## Verify and rotate
 
-```bash
-inferiallm reset-superadmin --email admin@example.com --password new-strong-password
-```
-
-(This CLI subcommand rewrites the row in the local `users` table
-directly. It does NOT touch inferia-auth.)
-
----
-
-## Cookie semantics
-
-In external mode the gateway sets three cookies during the OAuth flow:
-
-| Name | Lifetime | Purpose |
-|------|----------|---------|
-| `inferia_pkce_verifier` | 10 min | PKCE verifier echoed back on `/auth/callback` |
-| `inferia_oauth_state` | 10 min | CSRF binding between `/auth/start` and `/auth/callback` |
-| `inferia_refresh_token` | 7 days (configurable) | HttpOnly refresh token; never exposed to JS |
-
-inferia-auth additionally sets a `sso_session` cookie scoped to its own
-domain (`auth.inferia.local`); this is what enables "single sign-on" — a
-user already authenticated against inferia-auth can authorize a new
-client without re-typing their password.
-
-All cookies use:
-- `HttpOnly` (not readable from JS)
-- `Secure` when `COOKIE_SECURE=true` (set this in production)
-- `SameSite=Lax` (browsers send them on same-site top-level navigations,
-  which is what we need for the OAuth redirect back to the gateway)
-
----
-
-## Known limitations (v1)
-
-- **Access tokens are stateless.** Revocation requires waiting for the
-  15-minute TTL. To force-revoke a session, kill the refresh token via
-  inferia-auth's `POST /oauth/revoke` — the user gets one more
-  15-minute window of access from any cached access token, then is
-  locked out.
-- **No single sign-out across apps.** Each app's session expires
-  independently. Clicking "Logout" on the dashboard logs out of
-  InferiaLLM, then redirects to inferia-auth's `/logout` to clear the
-  SSO session cookie, but does not propagate to other apps that may be
-  using inferia-auth.
-- **Password reset UI is a stub.** The `/forgot-password` route in
-  inferia-auth-ui renders a placeholder; operators handle resets out of
-  band (direct DB update or via the inferia-auth admin API).
-- **2FA stays InferiaLLM-local.** Only the superadmin path enforces 2FA
-  (via `inferiallm`'s TOTP table). The inferia-auth flow does not yet
-  carry a 2FA step.
-- **JWKS rotation requires a re-auth window.** The v1 JWKS document
-  serves a single key. Until multi-key rotation lands, every key change
-  forces clients to re-authenticate at the next access token refresh.
-_The three Phase E blockers below were resolved in Phase F1
-(inferia-auth commits `dbaea82`, `275899d`, `eb271c3` plus InferiaLLM
-`417fd41`). Kept here as historical context — every item is now
-exercised by the SSO smoke._
-
-- ~~**FGA permission tree seeding has a known multi-colon-id bug.**~~
-  Fixed: the seeder now writes permission ids in dotted form
-  (`inferiallm.deployment.read`) at the FGA boundary while keeping
-  the canonical colon form everywhere else.
-  `OAUTH_SEED_DISABLED` defaults to `false` and the SQL seed-client
-  workaround in `deploy/` has been removed.
-
-- ~~**OAuth handlers and OIDC discovery are not wired in
-  `inferia-auth/cmd/server/main.go`.**~~ Fixed: all five OAuth/OIDC
-  endpoints are instantiated and passed to `rest.NewServer`. Verified
-  by route-mount integration test + the SSO smoke.
-
-- ~~**JWKS path is `/api/v1/.well-known/jwks.json`, not
-  `/.well-known/jwks.json`.**~~ Fixed: JWKS is mounted at the root
-  well-known path with a `/api/v1` alias for back-compat. The OIDC
-  discovery document advertises the root path.
-
----
-
-## Troubleshooting
-
-### `JWKSError: failed to fetch JWKS`
-
-The gateway can't reach `https://auth.inferia.local/.well-known/jwks.json`.
-Possible causes:
-
-- inferia-auth is down — check `docker compose ps`.
-- The Caddy alias for `auth.inferia.local` on the SSO network is missing
-  — verify `aliases:` on the caddy service in
-  `deploy/docker-compose.sso.yml`.
-- The gateway is using HTTP plain-text against a TLS endpoint — confirm
-  `EXTERNAL_AUTH_URL` starts with `https://`.
-- DNS resolution fails inside the container — try
-  `docker compose exec inferia-app getent hosts auth.inferia.local`.
-
-Only the superadmin can log in until this is resolved.
-
-### `invalid_redirect_uri` on `/auth/callback`
-
-inferia-auth rejects the authorize request because the gateway's
-`OAUTH_REDIRECT_URI` doesn't match any entry in the `oauth_clients` row's
-`redirect_uris[]` column. The match is byte-exact (no trailing-slash
-normalisation, no scheme normalisation). Fix the gateway env or update
-the row in inferia-auth.
-
-### `aud claim mismatch`
-
-The gateway's `APP_NAMESPACE` doesn't match the `aud` claim in the
-issued token. Make sure `APP_NAMESPACE` (gateway) and
-`OAUTH_SEED_APP_NAMESPACE` (inferia-auth) are both `inferiallm`.
-
-### `JWT signature verification failed` after recent key rotation
-
-The gateway has a stale JWKS cache. Wait
-`OAUTH_JWKS_CACHE_TTL_SECONDS` seconds for the next fetch, or restart
-the gateway to force an immediate refresh.
-
-### Cookies not set / browser shows "missing state cookie"
-
-Likely a `COOKIE_SECURE` / TLS mismatch. If the gateway is behind plain
-HTTP (e.g. local dev without Caddy), set `COOKIE_SECURE=false`. In
-production behind TLS the value must be `true` so browsers ship the
-cookie back over HTTPS only.
-
-### `dependency failed to start: container inferia-auth-sso is unhealthy`
-
-Look at the inferia-auth logs:
-```bash
-docker compose -f deploy/docker-compose.sso.yml logs inferia-auth
-```
-
-Most common causes:
-- Migrations haven't run yet — the compose's `inferia-auth-migrate`
-  init container should have completed first.
-- `JWT_PRIVATE_KEY` / `JWT_PUBLIC_KEY` are missing or malformed.
-- The OAuth seed failed. Look for `oauth seed complete` in the logs;
-  if absent, scan for the underlying postgres or OpenFGA error. Note
-  that `OAUTH_SEED_DISABLED=true` skips the seed entirely — use it as
-  a temporary workaround only.
-
-### Smoke script: `ERROR: /etc/hosts is missing the SSO hostnames.`
-
-Add the two `inferia.local` lines per
-[step 2 above](#2-add-hostnames-to-etchosts-local-dev-only) and re-run.
-
----
-
-## Running the SSO smoke
-
-The end-to-end smoke at `scripts/sso_smoke.sh` brings up the full SSO
-topology, seeds a test user, and drives the OAuth flow with Playwright.
-
-Preconditions:
-1. Docker + docker compose installed and runnable by the current user.
-2. `/etc/hosts` contains the two `inferia.local` entries.
-3. Ports 80 and 443 on the host are free.
-
-Run:
-```bash
-bash scripts/sso_smoke.sh
-```
-
-On success: prints `ALL GOOD`. On failure: dumps the last 200 lines of
-compose logs and exits non-zero. Use `KEEP_STACK_UP=1` to leave the
-stack running for manual debugging.
-
-### Curl-based smoke (when `/etc/hosts` is not writable)
-
-If you cannot edit `/etc/hosts` (e.g. CI runners, container hosts), the
-same end-to-end checks can be driven directly against the running
-compose by using `curl --resolve` to spoof DNS:
-
-```bash
-make docker-up-sso
-
-# 1. OIDC discovery + JWKS (proves F1a + F1b: handlers wired, JWKS at root)
-curl -sk --resolve auth.inferia.local:443:127.0.0.1 \
-  https://auth.inferia.local/.well-known/openid-configuration | jq .
-curl -sk --resolve auth.inferia.local:443:127.0.0.1 \
-  https://auth.inferia.local/.well-known/jwks.json | jq .keys[0]
-
-# 2. Boot-time FGA seed succeeded (proves F1c: multi-colon-id fix)
-docker logs inferia-auth-sso 2>&1 | grep "oauth seed complete"
-
-# 3. Register a user + log in to get an SSO session cookie
-curl -sk --resolve auth.inferia.local:443:127.0.0.1 \
-  -X POST https://auth.inferia.local/api/v1/auth/register \
-  -H 'Content-Type: application/json' \
-  -d '{"email":"smoke@inferia.local","password":"smoke-password-1234","display_name":"Smoke"}'
-curl -sk --resolve auth.inferia.local:443:127.0.0.1 \
-  -X POST https://auth.inferia.local/api/v1/auth/login \
-  -H 'Content-Type: application/json' \
-  -d '{"email":"smoke@inferia.local","password":"smoke-password-1234"}' \
-  -c /tmp/sso.cookies
-
-# 4. Drive /oauth/authorize → expect 302 to redirect_uri?code=...
-CHALLENGE=$(echo -n verifier-1234567890abcdefghijklmnopqrstuvwxyzABCDEF \
-  | openssl dgst -binary -sha256 | base64 | tr '+/' '-_' | tr -d '=')
-curl -sk --resolve auth.inferia.local:443:127.0.0.1 -i \
-  "https://auth.inferia.local/oauth/authorize?response_type=code\
-&client_id=inferiallm-dashboard\
-&redirect_uri=https://inferia.local/auth/callback\
-&scope=openid&state=xyz\
-&code_challenge=${CHALLENGE}&code_challenge_method=S256" \
-  -b /tmp/sso.cookies | head -6
-
-# 5. Exchange code for token (extract code from step 4)
-curl -sk --resolve auth.inferia.local:443:127.0.0.1 \
-  -X POST https://auth.inferia.local/oauth/token \
-  -d "grant_type=authorization_code&code=${CODE}\
-&client_id=inferiallm-dashboard\
-&redirect_uri=https://inferia.local/auth/callback\
-&code_verifier=verifier-1234567890abcdefghijklmnopqrstuvwxyzABCDEF"
-```
-
-The final token response carries an `access_token` JWT whose `iss` and
-`aud` claims both equal `https://auth.inferia.local`, and an opaque
-`refresh_token`. Verify the gateway can read it via `/oauth/userinfo`
-with `Authorization: Bearer <access_token>`.
+- **Redirect fails** — check the exact callback origin and path. The dashboard starts at `/api/auth/start`. The browser returns to `/auth/callback` on the same host. Secure, HTTP-only state and verifier cookies expire after ten minutes. Keep query strings and tokens out of logs.
+- **Sign-in succeeds but access fails** — inspect the expected issuer, audience, token type, organization and permissions. Check the gateway's certificate trust and key set. Verify every replica with a newly issued token.
+- **Key rotation** — publish the new public key with a distinct key ID before signing with it. Allow one cache lifetime for propagation. `OAUTH_JWKS_CACHE_TTL_SECONDS` defaults to 3600. An unknown key ID can be rejected while the prior set is cached. Retain the previous key until its last valid tokens expire during planned rotation.
+- **Session removal** — local logout ends the user's local sessions. The HTTP authorization cache can retain access on another replica for 30 seconds. SSO access tokens carry grants until expiry. Verify revocation and reauthentication at the provider. Dashboard sign-out attempts the InferiaAuth-specific `/api/v1/auth/sso-logout` path, so test compatibility with other providers before rollout.

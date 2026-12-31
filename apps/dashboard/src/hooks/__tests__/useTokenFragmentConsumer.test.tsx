@@ -1,4 +1,5 @@
 import { render } from "@testing-library/react";
+import { StrictMode, useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useTokenFragmentConsumer } from "@/hooks/useTokenFragmentConsumer";
@@ -26,6 +27,22 @@ describe("useTokenFragmentConsumer", () => {
     setHash("access_token=jwt-from-redirect");
     render(<Harness />);
     expect(getToken()).toBe("jwt-from-redirect");
+  });
+
+  it("seeds the token and removes the fragment before child authentication effects run", () => {
+    const initialize = vi.fn();
+    function Session() {
+      useEffect(() => { initialize(getToken(), window.location.hash); }, []);
+      return null;
+    }
+    function App() {
+      useTokenFragmentConsumer();
+      return <Session />;
+    }
+    setHash("access_token=redirect-token");
+    render(<StrictMode><App /></StrictMode>);
+    expect(initialize).toHaveBeenCalled();
+    for (const call of initialize.mock.calls) expect(call).toEqual(["redirect-token", ""]);
   });
 
   it("does nothing when the fragment is empty", () => {

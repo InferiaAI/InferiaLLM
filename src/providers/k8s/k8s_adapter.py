@@ -1,6 +1,8 @@
 from kubernetes import client, config
+from kubernetes.utils.quantity import parse_quantity
+from providers.k8s.profile import VllmProfile, load_profile
 from orchestration import recipes
-from orchestration.models.model_deployment.vllm_settings import settings_for_dispatch
+from orchestration.models.model_deployment.vllm_settings import revision_from, settings_for_dispatch
 from orchestration.provisioning.engine.base import (
     ProviderAdapter,
     AdapterType,
@@ -8,10 +10,13 @@ from orchestration.provisioning.engine.base import (
     ProviderCapabilities,
 )
 from typing import List, Dict, Optional
+from dataclasses import replace
 import asyncio
 import functools
+import json
 import os
 import queue
+import re
 import shlex
 import threading
 import uuid
@@ -27,6 +32,9 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_CACHE_SIZE = "50Gi"
 _MODEL_VOLUME_NAME = "models"
+_MIN_READY_ANNOTATION = "inferia.ai/min-ready-replicas"
+_MODEL_LOAD_SECONDS = 1800
+_STARTUP_PERIOD = 10
 
 _LOG_QUEUE_LIMIT = 2000
 _LOG_BATCH_LIMIT = 500
@@ -65,29 +73,22 @@ _DEFAULT_KEEP_ALIVE = "-1"
 _VLLM_VALUE_FLAGS = (
     "tensor_parallel_size", "pipeline_parallel_size",
     "dtype", "max_model_len", "max_num_seqs", "gpu_memory_utilization",
-    "quantization", "kv_cache_dtype",
+    "quantization", "kv_cache_dtype", "max_num_batched_tokens",
 )
 _VLLM_SWITCH_FLAGS = ("enforce_eager", "trust_remote_code")
 
 
 def _ollama_startup(model_id: str, keep_alive: str):
-    """Command, args, env and readiness probe for an Ollama container.
-
-    Ollama opens its port with no model loaded, so starting the image alone
-    gives a container that passes a port check and answers "model not found".
-    The model has to be pulled, and the server must already be running for the
-    pull to work. Whether the model arrived is checked by the startup probe,
-    not by readiness - see _probes.
-
-    Engines that take the model as a start argument (vLLM) need none of this.
-    """
+    """Fetch the model, then load it before admitting the first request."""
     safe = shlex.quote(model_id)
     script = (
-        "ollama serve & "
-        "until ollama list >/dev/null 2>&1; do sleep 1; done; "
-        # Without the exit, a failed pull leaves a server with no model.
+        "rm -f /tmp/inferia-ollama-loaded || exit 1; "
+        "ollama serve & server=$!; "
+        "until ollama list >/dev/null 2>&1; do kill -0 $server || exit 1; sleep 1; done; "
         f"ollama pull {safe} || exit 1; "
-        "wait"
+        f'ollama run {safe} "" </dev/null >/dev/null || exit 1; '
+        ": > /tmp/inferia-ollama-loaded || exit 1; "
+        'wait "$server"'
     )
     env = [client.V1EnvVar(name="OLLAMA_KEEP_ALIVE", value=keep_alive)]
     return ["/bin/sh", "-c"], [script], env
@@ -102,12 +103,18 @@ def _vllm_args(model_id: str, port: int, settings: Optional[Dict] = None):
         "--port", str(port),
     ]
     settings = settings or {}
+    if revision := revision_from(settings):
+        for flag in ("--revision", "--tokenizer-revision", "--code-revision"):
+            args.extend([flag, revision])
     for key in _VLLM_VALUE_FLAGS:
         if settings.get(key) is not None:
             args += ["--" + key.replace("_", "-"), str(settings[key])]
     for key in _VLLM_SWITCH_FLAGS:
         if settings.get(key) is True:
             args.append("--" + key.replace("_", "-"))
+    prefix_caching = settings.get("enable_prefix_caching")
+    if isinstance(prefix_caching, bool):
+        args.append("--enable-prefix-caching" if prefix_caching else "--no-enable-prefix-caching")
     return args
 
 
@@ -118,50 +125,76 @@ def _scaler_query(deployment_id: str, p95_target: int, min_samples: int) -> str:
     triggers, so a second trigger could only raise the replica count and never
     hold it down. A guard has to gate the value inside one query.
 
-    In-flight rather than a queue-depth metric because the engine reports no
-    queue of its own. Everything counted here is either generating or waiting
-    inside the engine, so it is where the queue is observable.
+    This trigger only requires a gateway scrape. The opt-in vLLM profile
+    adds an independent demand trigger using engine metrics.
     """
-    d = deployment_id
+    d = json.dumps(deployment_id)
     return (
-        f'sum(inferia_upstream_in_flight_requests{{deployment="{d}"}})'
+        f'sum(inferia_upstream_in_flight_requests{{deployment={d}}})'
         " * (scalar(histogram_quantile(0.95, sum by (le) (rate("
-        f'inferia_inference_duration_seconds_bucket{{deployment="{d}"}}'
+        f'inferia_inference_duration_seconds_bucket{{deployment={d}}}'
         f"[{_METRIC_WINDOW}])))) > bool {p95_target})"
-        f' * (scalar(sum(increase(inferia_inference_requests_total{{deployment="{d}"}}'
+        f' * (scalar(sum(increase(inferia_inference_requests_total{{deployment={d}}}'
         f"[{_METRIC_WINDOW}]))) > bool {min_samples})"
     )
 
 
-def _scaled_object_body(name: str, deployment_id: str, metadata: Optional[Dict]) -> Dict:
-    """A KEDA ScaledObject targeting the engine's StatefulSet."""
-    md = metadata or {}
-    max_replicas = int(md.get("autoscale_max_replicas") or _DEFAULT_MAX_REPLICAS)
-    per_replica = int(
-        md.get("autoscale_in_flight_per_replica") or _DEFAULT_IN_FLIGHT_PER_REPLICA
-    )
-    p95_target = int(md.get("autoscale_p95_seconds") or _DEFAULT_P95_TARGET_SECONDS)
-    min_samples = int(md.get("autoscale_min_samples") or _DEFAULT_MIN_SAMPLES)
-    prom = str(
-        md.get("prometheus_address")
-        or os.environ.get("KEDA_PROMETHEUS_ADDRESS")
-        or "http://prometheus.monitoring.svc.cluster.local:9090"
+def _engine_demand_query(name: str, namespace: str) -> str:
+    """Running plus queued work, even before a single completion is observed.
+
+    Count each engine once if two scrape jobs observe the same pod. Leave
+    missing series empty so KEDA can distinguish lost telemetry from idle GPUs.
+    """
+    labels = f'namespace={json.dumps(namespace)},inferia_instance={json.dumps(name)}'
+    return " + ".join(
+        f"sum(max by (pod, engine) (vllm:num_requests_{state}{{{labels}}}))"
+        for state in ("running", "waiting")
     )
 
-    return {
+
+def _scaled_object_body(
+    name: str, deployment_id: str, metadata: Optional[Dict],
+    profile: Optional[VllmProfile] = None,
+) -> Dict:
+    """A KEDA ScaledObject targeting the engine's StatefulSet."""
+    md = metadata or {}
+
+    def target(key, default, limit):
+        value = md.get("autoscale_" + key, default)
+        if isinstance(value, str) and value.isdecimal():
+            value = int(value)
+        if type(value) is not int or not 1 <= value <= limit:
+            raise ValueError(f"autoscale_{key} must be an integer in [1, {limit}]")
+        return value
+
+    minimum = profile.min_replicas if profile else 1
+    maximum = profile.max_replicas if profile else 50
+    default_max = maximum if profile else _DEFAULT_MAX_REPLICAS
+    max_replicas = target("max_replicas", default_max, maximum)
+    if max_replicas < minimum:
+        raise ValueError("autoscale_max_replicas is below the operator minimum")
+    per_replica = target("in_flight_per_replica", _DEFAULT_IN_FLIGHT_PER_REPLICA, 100)
+    p95_target = target("p95_seconds", _DEFAULT_P95_TARGET_SECONDS, 300)
+    min_samples = target("min_samples", _DEFAULT_MIN_SAMPLES, 1000)
+    prom = os.environ.get("KEDA_PROMETHEUS_ADDRESS") or "http://prometheus.monitoring.svc.cluster.local:9090"
+    if md.get("prometheus_address") and md["prometheus_address"] != prom:
+        raise ValueError("Only the operator can set KEDA_PROMETHEUS_ADDRESS")
+
+    body = {
         "apiVersion": f"{_KEDA_GROUP}/{_KEDA_VERSION}",
         "kind": "ScaledObject",
         "metadata": {"name": name, "labels": {"inferia-instance": name}},
         "spec": {
             "scaleTargetRef": {"kind": "StatefulSet", "name": name},
-            "minReplicaCount": 1,
+            "minReplicaCount": minimum,
             "maxReplicaCount": max_replicas,
             "advanced": {
                 "horizontalPodAutoscalerConfig": {
                     "behavior": {
                         "scaleDown": {
                             "stabilizationWindowSeconds": (
-                                _SCALE_DOWN_STABILISATION_SECONDS
+                                profile.scale_down_seconds if profile
+                                else _SCALE_DOWN_STABILISATION_SECONDS
                             ),
                         },
                         "scaleUp": {"stabilizationWindowSeconds": 0},
@@ -184,17 +217,29 @@ def _scaled_object_body(name: str, deployment_id: str, metadata: Optional[Dict])
             ],
         },
     }
+    if profile:
+        body["spec"]["triggers"].append({
+            "type": "prometheus",
+            "metricType": "AverageValue",
+            "metadata": {
+                "serverAddress": prom,
+                "query": _engine_demand_query(name, _namespace()),
+                "threshold": str(per_replica),
+                "ignoreNullValues": "false",
+            },
+        })
+    return body
 
 
 def _probes(
     engine: str, port: int, model_id: Optional[str],
-    health_path: Optional[str],
+    health_path: Optional[str], load_seconds: int,
 ):
     """Startup, readiness and liveness probes for one engine.
 
     Three, because they answer different questions and want different budgets.
 
-    Startup asks whether the model is loaded. It gets 15 minutes, and
+    Startup checks the engine under the controller's model load budget.
     Kubernetes runs neither of the others until it passes, so the slow check
     cannot interfere with the fast one.
 
@@ -221,22 +266,18 @@ def _probes(
 
     # Ollama opens its port before the model exists, so a port check would
     # pass with nothing served. Nothing else tells us the model arrived.
+    startup_action = _action()
     if engine == "ollama" and model_id:
         safe = shlex.quote(model_id)
-        startup = client.V1Probe(
-            _exec=client.V1ExecAction(
-                command=["/bin/sh", "-c", f"ollama show {safe} >/dev/null 2>&1"],
-            ),
-            period_seconds=10,
-            timeout_seconds=5,
-            failure_threshold=90,
-        )
-    else:
-        startup = client.V1Probe(
-            period_seconds=10, timeout_seconds=5, failure_threshold=90,
-            **_action(),
-        )
+        startup_action = {"_exec": client.V1ExecAction(
+            command=["/bin/sh", "-c", f"test -f /tmp/inferia-ollama-loaded && ollama show {safe} >/dev/null 2>&1"],
+        )}
 
+    startup = client.V1Probe(
+        initial_delay_seconds=_STARTUP_PERIOD, period_seconds=_STARTUP_PERIOD,
+        timeout_seconds=5, failure_threshold=load_seconds // _STARTUP_PERIOD,
+        **startup_action,
+    )
     readiness = client.V1Probe(
         period_seconds=10, timeout_seconds=5, failure_threshold=3, **_action(),
     )
@@ -263,7 +304,7 @@ def _namespace() -> str:
 # operator's K8S_ALLOWED_IMAGES.
 _PLATFORM_REPOSITORIES = frozenset({
     "vllm/vllm-openai", "vllm/vllm-omni", "ollama/ollama", "michaelf34/infinity",
-    "ghcr.io/huggingface/text-embeddings-inference", "inferiaai/inferiadiffusion",
+    "ghcr.io/huggingface/text-embeddings-inference",
     "pytorch/pytorch",
 })
 
@@ -294,7 +335,8 @@ def _check_image(image: str, recipe_image: Optional[str]) -> None:
             continue
         if entry.endswith("/") and image.startswith(entry):
             return
-        if entry == image or _repository(entry) == repository:
+        pinned = "@" in entry or ":" in entry.rsplit("/", 1)[-1]
+        if entry == image or (not pinned and _repository(entry) == repository):
             return
     raise ValueError(
         f"image {image!r} is not allowed on this cluster; the operator can add it "
@@ -306,6 +348,24 @@ def _custom_commands_allowed() -> bool:
     """A deployment's own container command runs anything the image holds,
     so it needs the operator's K8S_ALLOW_CUSTOM_COMMANDS."""
     return os.environ.get("K8S_ALLOW_CUSTOM_COMMANDS", "").strip().lower() in ("1", "true", "yes")
+
+
+def _nodeport_host() -> str:
+    """Require stable operator DNS, including Docker DNS for local kind."""
+    host = os.getenv("K8S_NODEPORT_HOST", "").lower()
+    if (
+        not host or len(host) > 253
+        or any(
+            not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+            for label in host.split(".")
+        )
+        or re.fullmatch(r"(?:[0-9]+|0x[0-9a-f]+)", host.rsplit(".", 1)[-1])
+        or host in {"localhost", "metadata", "metadata.goog", "metadata.google.internal",
+                    "instance-data", "instance-data.ec2.internal"}
+        or host.endswith(".localhost")
+    ):
+        raise ValueError("NodePort requires K8S_NODEPORT_HOST set to a stable DNS name without a port")
+    return host
 
 
 def _recipe_for(metadata: Optional[Dict]) -> recipes.ResolvedRecipe:
@@ -341,7 +401,7 @@ def _last_exit(status) -> str:
     """Exit code and last log line of the container's previous run."""
     try:
         term = status.last_state.terminated
-        lines = [l for l in (term.message or "").splitlines() if l.strip()]
+        lines = [line for line in (term.message or "").splitlines() if line.strip()]
         last = lines[-1].strip()[:300] if lines else ""
         return f"exit code {term.exit_code}" + (f": {last}" if last else "")
     except Exception:
@@ -356,6 +416,10 @@ class KubernetesAdapter(ProviderAdapter):
     - Deprovisioning: delete pod
     """
 
+    DISPLAY_NAME = "Kubernetes"
+    DESCRIPTION = "Schedule a model in the configured cluster."
+    POOL_MODE = "direct"
+    CREDENTIAL_MODE = "none"
     ADAPTER_TYPE = AdapterType.ON_PREM
 
     CAPABILITIES = ProviderCapabilities(
@@ -365,29 +429,47 @@ class KubernetesAdapter(ProviderAdapter):
         supports_multi_gpu=True,
         is_ephemeral=False,  # On-prem nodes are managed by cluster admin
         requires_readiness_poll=True,
-        readiness_timeout_seconds=900,  # loading a model, not pulling an image
+        readiness_timeout_seconds=_MODEL_LOAD_SECONDS,
         polling_interval_seconds=5,
         requires_sidecar=False,
         supports_direct_provisioning=True,
         pricing_model=PricingModel.FIXED,  # On-prem typically has fixed costs
         features={
             "native_k8s": True,
+            "pinned_weights": True,
+            "recipe_engines": ["vllm", "ollama"],
+            "external_scaling": True,
             "pod_based": True,
             "persistent_volumes": True,
             "namespace_isolation": True,
         },
     )
 
-    def __init__(self):
-        # Load ~/.kube/config or in-cluster config
-        try:
-            config.load_kube_config()
-        except Exception:
-            config.load_incluster_config()
+    @classmethod
+    def get_capabilities(cls) -> ProviderCapabilities:
+        raw = os.environ.get("K8S_MODEL_LOAD_TIMEOUT_SECONDS") or str(_MODEL_LOAD_SECONDS)
+        if not raw.isdecimal() or len(raw) > 5 or not 60 <= int(raw) <= 21600 or int(raw) % _STARTUP_PERIOD:
+            raise ValueError("K8S_MODEL_LOAD_TIMEOUT_SECONDS must be a multiple of 10 from 60 to 21600")
+        return replace(cls.CAPABILITIES, readiness_timeout_seconds=int(raw))
 
-        self.core = client.CoreV1Api()
-        self.apps = client.AppsV1Api()
-        self.custom = client.CustomObjectsApi()
+    def __init__(self):
+        # An explicit cluster selection must fail closed if invalid. Never
+        # retry a named context against another cluster's service account.
+        path = os.environ.get("K8S_CONFIG_PATH")
+        context = os.environ.get("K8S_CONTEXT")
+        if path or context or os.environ.get("KUBECONFIG"):
+            api = config.new_client_from_config(
+                config_file=path, context=context, persist_config=False,
+            )
+        elif os.environ.get("KUBERNETES_SERVICE_HOST"):
+            config.load_incluster_config()
+            api = client.ApiClient()
+        else:
+            api = config.new_client_from_config(persist_config=False)
+
+        self.core = client.CoreV1Api(api)
+        self.apps = client.AppsV1Api(api)
+        self.custom = client.CustomObjectsApi(api)
 
     # -----------------------------------------------------
     # DISCOVER RESOURCES
@@ -396,32 +478,27 @@ class KubernetesAdapter(ProviderAdapter):
         """
         Discover available node capacity.
         """
+        profile = load_profile()
         try:
             nodes = (await _run_sync(self.core.list_node)).items
 
             resources = []
 
             for node in nodes:
-                capacity = node.status.capacity
-
-                cpu = int(capacity.get("cpu", "0"))
-                memory_str = capacity.get("memory", "0")
-                # Handle different memory formats (Ki, Mi, Gi)
-                if "Ki" in memory_str:
-                    memory = int(memory_str.replace("Ki", "")) // (1024 * 1024)
-                elif "Mi" in memory_str:
-                    memory = int(memory_str.replace("Mi", "")) // 1024
-                elif "Gi" in memory_str:
-                    memory = int(memory_str.replace("Gi", ""))
-                else:
-                    memory = int(memory_str) // (1024 * 1024 * 1024)
-
-                gpu = 0
-                gpu_type = None
-                for k, v in capacity.items():
-                    if "gpu" in k.lower():
-                        gpu = int(v)
-                        gpu_type = "nvidia" if "nvidia" in k.lower() else "gpu"
+                if node.spec and node.spec.unschedulable:
+                    continue
+                if profile and not profile.node_selector.items() <= (node.metadata.labels or {}).items():
+                    continue
+                capacity = node.status.allocatable or node.status.capacity
+                cpu = int(parse_quantity(capacity.get("cpu", "0")))
+                memory = int(parse_quantity(capacity.get("memory", "0")) / (1024 ** 3))
+                resource = profile.gpu_resource if profile else next(
+                    (k for k in capacity if "gpu" in k.lower()), "",
+                )
+                gpu = int(capacity.get(resource, 0))
+                gpu_type = resource.split(".", 1)[0] if gpu else None
+                if profile and not gpu:
+                    continue
 
                 resources.append(
                     {
@@ -463,9 +540,18 @@ class KubernetesAdapter(ProviderAdapter):
         """
         Provision a compute node by creating a Kubernetes pod.
         """
-        pod_name = f"inferia-worker-{uuid.uuid4().hex[:6]}"
+        pod_name = f"inferia-worker-{uuid.uuid4().hex[:16]}"
         namespace = _namespace()
-        asked = (metadata or {}).get("namespace")
+        md = metadata or {}
+        _engine = str(md.get("engine") or "").lower()
+        _model = md.get("model_id")
+        profile = load_profile() if _engine == "vllm" else None
+        scaled_object = None
+        if md.get("autoscale"):
+            scaled_object = _scaled_object_body(
+                pod_name, str(md.get("deployment_id") or pod_name), md, profile,
+            )
+        asked = md.get("namespace")
         if asked and str(asked) != namespace:
             raise ValueError(
                 f"namespace {asked!r} is not allowed; deployments run in {namespace!r}"
@@ -478,27 +564,56 @@ class KubernetesAdapter(ProviderAdapter):
                 return None
             return v if isinstance(v, list) else [v]
 
-        args = _as_list((metadata or {}).get("cmd"))
-        command = _as_list((metadata or {}).get("command"))
+        args = _as_list(md.get("cmd"))
+        command = _as_list(md.get("command"))
+        if _engine == "vllm" and revision_from(md):
+            if args is not None or command is not None or not _model:
+                raise ValueError("a pinned vLLM revision requires a model ID and the standard entrypoint")
+            _model = str(_model).removeprefix("hf://")
 
         # Extract resource requirements from metadata
-        gpu_allocated = (metadata or {}).get("gpu_allocated", 0)
+        gpu_allocated = md.get("gpu_allocated", 0)
+        if profile:
+            if type(gpu_allocated) is not int or gpu_allocated < 1:
+                raise ValueError("vLLM requires a positive GPU allocation")
+            if not isinstance(_model, str) or not _model.strip() or _model.startswith("-"):
+                raise ValueError("the vLLM profile requires a model ID")
+            if args is not None or command is not None:
+                raise ValueError("the vLLM profile requires the standard entrypoint")
         recipe = _recipe_for(metadata)
-        image = (metadata or {}).get("image")
-        if image:
+        image = md.get("image")
+        if profile and profile.image:
+            if image and image != profile.image:
+                raise ValueError("the deployment image differs from the vLLM profile")
+            image = profile.image
+        elif image:
             _check_image(str(image), recipe.image)
+        if profile and not (image or recipe.image):
+            raise ValueError("the vLLM profile requires an image")
         image = image or recipe.image or "busybox"
-        ram_gb_allocated = (
-            (metadata or {}).get("ram_gb_allocated") or recipe.memory_gb or 1
-        )
+        # A broad image allowance must not convey permission to receive a
+        # named HF credential or custom recipe secrets. Only the exact
+        # operator-selected image may receive these values.
+        if (
+            (md.get("env") or set(recipe.env) - {"LD_LIBRARY_PATH"})
+            and image != recipe.image
+            and not (profile and image == profile.image)
+            and image not in {
+                entry.strip() for entry in os.getenv("K8S_ALLOWED_IMAGES", "").split(",")
+                if "@" in entry or ":" in entry.rsplit("/", 1)[-1]
+            }
+        ):
+            raise ValueError("Custom environment requires an exact image in K8S_ALLOWED_IMAGES")
+        ram_gb_allocated = md.get("ram_gb_allocated") or recipe.memory_gb or 1
+        if profile and profile.lmcache_cpu_gb:
+            # Each rank can allocate its own offload buffer.
+            ram_gb_allocated = int(ram_gb_allocated) + profile.lmcache_cpu_gb * gpu_allocated
 
         # Two values, deliberately. Kubernetes takes a quantity string, which
         # can be fractional ("500m"); compute_inventory.vcpu_total is a whole
         # number of cores. Conflating them writes "500m" into an int column.
-        vcpu_allocated = (metadata or {}).get("vcpu_allocated") or 1
-        cpu_request = str(
-            (metadata or {}).get("vcpu_allocated") or recipe.cpu_request or "500m"
-        )
+        vcpu_allocated = md.get("vcpu_allocated") or 1
+        cpu_request = str(md.get("vcpu_allocated") or recipe.cpu_request or "500m")
         memory = f"{ram_gb_allocated}Gi"
 
         resource_requests = {"cpu": cpu_request, "memory": memory}
@@ -511,7 +626,10 @@ class KubernetesAdapter(ProviderAdapter):
             resource_limits["cpu"] = cpu_request
 
         if gpu_allocated > 0:
-            resource_limits["nvidia.com/gpu"] = str(gpu_allocated)
+            accelerator = profile.gpu_resource if profile else "nvidia.com/gpu"
+            # ResourceQuota meters requests.<resource> across all pods, including
+            # new replicas created directly by the StatefulSet controller.
+            resource_requests[accelerator] = resource_limits[accelerator] = str(gpu_allocated)
 
         port = _engine_port(metadata)
         labels = {
@@ -521,9 +639,10 @@ class KubernetesAdapter(ProviderAdapter):
             "inferia-instance": pod_name,
         }
 
-        _engine = str((metadata or {}).get("engine") or "").lower()
-        _model = (metadata or {}).get("model_id")
+        if profile:
+            labels["inferia-engine"] = "vllm"
         env_values = dict(recipe.env)
+        drain_vllm = False
         if _engine == "ollama" and _model:
             keep_alive = str(
                 (metadata or {}).get("keep_alive") or _DEFAULT_KEEP_ALIVE
@@ -531,9 +650,27 @@ class KubernetesAdapter(ProviderAdapter):
             command, args, extra = _ollama_startup(_model, keep_alive)
             env_values.update({e.name: e.value for e in extra})
         elif _engine == "vllm" and _model and args is None and command is None:
-            args = _vllm_args(_model, port, await settings_for_dispatch(
-                metadata, _model, ((metadata or {}).get("env") or {}).get("HF_TOKEN"),
-            ))
+            settings = await settings_for_dispatch(
+                metadata, _model, (md.get("env") or {}).get("HF_TOKEN"),
+            )
+            if profile:
+                profile.configure_parallelism(settings, md, gpu_allocated)
+            args = _vllm_args(_model, port, settings)
+            # Limit the flag to the verified upstream image and entrypoint.
+            # Older engines, custom commands and private images may reject it.
+            drain_vllm = (
+                _repository(image) == "vllm/vllm-openai" and image.endswith(":v0.22.1")
+            )
+            if drain_vllm:
+                args.extend(["--shutdown-timeout", "90"])
+            if profile and profile.lmcache_cpu_gb:
+                args.extend(["--kv-transfer-config", json.dumps({
+                    "kv_connector": "LMCacheConnectorV1", "kv_role": "kv_both",
+                })])
+                env_values.update({
+                    "LMCACHE_LOCAL_CPU": "True",
+                    "LMCACHE_MAX_LOCAL_CPU_SIZE": str(profile.lmcache_cpu_gb),
+                })
         elif (args is not None or command is not None) and not _custom_commands_allowed():
             # Ollama's own start-up replaces whatever the dashboard sent.
             raise ValueError(
@@ -542,15 +679,35 @@ class KubernetesAdapter(ProviderAdapter):
             )
 
         # Last, so the deployment's values win.
-        config_env = (metadata or {}).get("env")
+        config_env = md.get("env")
         if isinstance(config_env, dict):
+            if profile and any(str(k).startswith("LMCACHE_") for k in config_env):
+                raise ValueError("LMCache is configured by the operator")
             env_values.update({str(k): str(v) for k, v in config_env.items()})
+        if _engine in {"vllm", "vllm-omni"}:
+            # The same per-deployment credential used by provider_auth. Never
+            # put the platform's privileged INTERNAL_API_KEY in a model pod.
+            key = md.get("api_key")
+            if not isinstance(key, str) or not key or not all("!" <= c <= "~" for c in key):
+                raise ValueError("vLLM requires a valid deployment API key")
+            if "VLLM_API_KEY" in env_values or any(
+                str(arg).split("=", 1)[0].replace("_", "-") == "--api-key"
+                for arg in (command or []) + (args or [])
+            ):
+                raise ValueError("Only the deployment API key can configure vLLM authentication")
+            env_values["VLLM_API_KEY"] = key
+        # Custom environment names can also carry credentials. Keep every
+        # value out of StatefulSet and Pod specs instead of guessing by name.
+        secret_name = f"{pod_name}-env"
         env = [
-            client.V1EnvVar(name=k, value=v) for k, v in sorted(env_values.items())
+            client.V1EnvVar(name=k, value_from=client.V1EnvVarSource(
+                secret_key_ref=client.V1SecretKeySelector(name=secret_name, key=k),
+            )) for k in sorted(env_values)
         ]
 
         startup, readiness, liveness = _probes(
-            _engine, port, _model, recipe.health_path,
+            _engine, port, _model, recipe.health_path or ("/health" if profile else None),
+            self.get_capabilities().readiness_timeout_seconds,
         )
 
         container = client.V1Container(
@@ -580,7 +737,7 @@ class KubernetesAdapter(ProviderAdapter):
         model_dir = recipe.model_dir
         claim_templates = None
         if model_dir:
-            size = str((metadata or {}).get("model_cache_size") or _DEFAULT_CACHE_SIZE)
+            size = str(md.get("model_cache_size") or _DEFAULT_CACHE_SIZE)
             claim_templates = [
                 client.V1PersistentVolumeClaim(
                     metadata=client.V1ObjectMeta(
@@ -588,6 +745,7 @@ class KubernetesAdapter(ProviderAdapter):
                     ),
                     spec=client.V1PersistentVolumeClaimSpec(
                         access_modes=["ReadWriteOnce"],
+                        storage_class_name=profile.storage_class if profile else None,
                         resources=client.V1VolumeResourceRequirements(
                             requests={"storage": size},
                         ),
@@ -600,11 +758,53 @@ class KubernetesAdapter(ProviderAdapter):
                 )
             ]
 
-        # A StatefulSet only because a Deployment has no volumeClaimTemplates.
+        pod = client.V1PodSpec(containers=[container], automount_service_account_token=False)
+        if drain_vllm or profile:
+            pod.termination_grace_period_seconds = 120
+        if drain_vllm:
+            # Give endpoint removal a head start before SIGTERM. Both the hook
+            # and vLLM's drain consume the pod's termination grace period.
+            container.lifecycle = client.V1Lifecycle(
+                pre_stop=client.V1LifecycleHandler(
+                    _exec=client.V1ExecAction(command=["/bin/sleep", "5"]),
+                ),
+            )
+        if profile:
+            pod.node_selector = profile.node_selector or None
+            pod.topology_spread_constraints = [client.V1TopologySpreadConstraint(
+                max_skew=1,
+                topology_key="kubernetes.io/hostname",
+                when_unsatisfiable="ScheduleAnyway",
+                label_selector=client.V1LabelSelector(match_labels={"inferia-instance": pod_name}),
+            )]
+            container.security_context = client.V1SecurityContext(
+                allow_privilege_escalation=False,
+                capabilities=client.V1Capabilities(drop=["ALL"]),
+            )
+            # NCCL workers share memory within the pod. The tmpfs counts
+            # towards the pod memory limit. Avoid host IPC.
+            if gpu_allocated > 1:
+                pod.volumes = [client.V1Volume(
+                    name="shm", empty_dir=client.V1EmptyDirVolumeSource(
+                        medium="Memory", size_limit="2Gi",
+                    ),
+                )]
+                container.volume_mounts = [
+                    *(container.volume_mounts or []),
+                    client.V1VolumeMount(name="shm", mount_path="/dev/shm"),
+                ]
+
+        # Preserve the rollout floor independently of KEDA changing the
+        # desired count and the operator updating the profile on disk.
+        minimum = scaled_object["spec"]["minReplicaCount"] if scaled_object else 1
         workload = client.V1StatefulSet(
-            metadata=client.V1ObjectMeta(name=pod_name, labels=labels),
+            api_version="apps/v1", kind="StatefulSet",
+            metadata=client.V1ObjectMeta(
+                name=pod_name, labels=labels,
+                annotations={_MIN_READY_ANNOTATION: str(minimum)} if profile else None,
+            ),
             spec=client.V1StatefulSetSpec(
-                replicas=1,
+                replicas=minimum,
                 service_name=pod_name,
                 selector=client.V1LabelSelector(
                     match_labels={"inferia-instance": pod_name},
@@ -612,10 +812,7 @@ class KubernetesAdapter(ProviderAdapter):
                 template=client.V1PodTemplateSpec(
                     metadata=client.V1ObjectMeta(labels=labels),
                     # Engines never call the Kubernetes API, so they get no token for it.
-                    spec=client.V1PodSpec(
-                        containers=[container],
-                        automount_service_account_token=False,
-                    ),
+                    spec=pod,
                 ),
                 volume_claim_templates=claim_templates,
                 # The default waits for each ordinal in turn, which here
@@ -628,13 +825,18 @@ class KubernetesAdapter(ProviderAdapter):
         # the cluster, so this is an operator setting rather than a per-model
         # one; a deployment can't choose, say, a public LoadBalancer.
         service_type = str(os.environ.get("K8S_SERVICE_TYPE") or "ClusterIP")
-        asked_type = (metadata or {}).get("service_type")
+        asked_type = md.get("service_type")
         if asked_type and str(asked_type) != service_type:
             raise ValueError(
                 f"service type {asked_type!r} is not allowed; this cluster uses "
                 f"{service_type!r} (K8S_SERVICE_TYPE)"
             )
+        if service_type == "NodePort":
+            _nodeport_host()  # Fail before creating a Service or allocating GPUs.
+        elif service_type != "ClusterIP":
+            raise ValueError("K8S_SERVICE_TYPE must be ClusterIP or NodePort")
         service = client.V1Service(
+            api_version="v1", kind="Service",
             metadata=client.V1ObjectMeta(name=pod_name, labels=labels),
             spec=client.V1ServiceSpec(
                 selector={"inferia-instance": pod_name},
@@ -645,34 +847,70 @@ class KubernetesAdapter(ProviderAdapter):
 
         # First, so a failure below rolls back an empty Service rather than
         # a running workload.
-        await _run_sync(
+        created = await _run_sync(
             self.core.create_namespaced_service,
             namespace=namespace, body=service,
         )
 
+        secret_created = False
         try:
+            if env_values:
+                # The Service owns the Secret so Kubernetes also garbage
+                # collects it on out-of-band Service deletion.
+                owner = client.V1OwnerReference(
+                    api_version="v1", kind="Service", name=pod_name, uid=created.metadata.uid,
+                )
+                secret = client.V1Secret(
+                    metadata=client.V1ObjectMeta(
+                        name=secret_name, labels=labels, owner_references=[owner],
+                    ),
+                    type="Opaque", immutable=True, string_data=env_values,
+                )
+                try:
+                    await _run_sync(
+                        self.core.create_namespaced_secret, namespace=namespace, body=secret,
+                    )
+                except Exception:
+                    # Admission error bodies can echo the submitted object.
+                    raise RuntimeError("Kubernetes engine Secret creation failed") from None
+                secret_created = True
             await _run_sync(
                 self.apps.create_namespaced_stateful_set,
                 namespace=namespace, body=workload,
             )
-        except Exception:
-            logger.exception(
-                "k8s: statefulset create failed for %s, rolling back", pod_name,
-            )
-            await self._delete_quietly(
-                self.core.delete_namespaced_service, pod_name, namespace,
-            )
+        except (Exception, asyncio.CancelledError):
+            try:
+                if secret_created:
+                    await self._delete_quietly(
+                        self.core.delete_namespaced_secret, secret_name, namespace,
+                    )
+            finally:
+                await self._delete_quietly(
+                    self.core.delete_namespaced_service, pod_name, namespace,
+                )
             raise
 
-        if (metadata or {}).get("autoscale"):
-            await self._create_scaled_object(pod_name, namespace, metadata)
+        # Until provision_node returns, the caller has no instance id for
+        # compensating deletion. A failed Service read must not strand GPUs.
+        try:
+            expose_url = await self._resolve_url(pod_name, namespace)
+            if scaled_object:
+                await self._create_scaled_object(
+                    pod_name, namespace, scaled_object, required=profile is not None,
+                )
+        except (Exception, asyncio.CancelledError):
+            try:
+                await self.deprovision_node(provider_instance_id=pod_name)
+            except Exception:
+                logger.exception("k8s: rollback incomplete for %s", pod_name)
+            raise
 
         return {
             "provider": "k8s",
             "provider_instance_id": pod_name,
             "instance_type": provider_resource_id,
             "hostname": pod_name,
-            "expose_url": await self._resolve_url(pod_name, namespace),
+            "expose_url": expose_url,
             "gpu_total": gpu_allocated,
             "vcpu_total": vcpu_allocated,
             "ram_gb_total": ram_gb_allocated,
@@ -691,35 +929,31 @@ class KubernetesAdapter(ProviderAdapter):
     async def _resolve_url(self, name: str, namespace: str) -> str:
         """The address to reach this workload on, read back from the Service.
 
-        ClusterIP gives the in-cluster DNS name. NodePort gives a node address
-        and the allocated port, which is what an out-of-cluster control plane
-        can actually reach.
+        Store only a stable name. A node selected by IP at deployment time
+        becomes stale as soon as that node is replaced or renumbered.
         """
         svc = await _run_sync(
             self.core.read_namespaced_service, name=name, namespace=namespace,
         )
         spec_port = svc.spec.ports[0]
 
-        if svc.spec.type != "NodePort":
+        if svc.spec.type == "ClusterIP":
             return f"http://{name}.{namespace}.svc.cluster.local:{spec_port.port}"
-
+        if svc.spec.type != "NodePort":
+            raise RuntimeError(f"unsupported Kubernetes service type for {name}")
         node_port = spec_port.node_port
-        nodes = await _run_sync(self.core.list_node)
-        for node in nodes.items:
-            for addr in node.status.addresses or []:
-                if addr.type in ("InternalIP", "Hostname"):
-                    return f"http://{addr.address}:{node_port}"
-        raise RuntimeError(f"no node address found for NodePort service {name}")
+        if type(node_port) is not int or not 1 <= node_port <= 65535:
+            raise RuntimeError(f"no valid NodePort allocated for service {name}")
+        return f"http://{_nodeport_host()}:{node_port}"
 
     async def _create_scaled_object(
-        self, name: str, namespace: str, metadata: Optional[Dict],
+        self, name: str, namespace: str, body: Dict, *, required: bool,
     ) -> None:
         """Hand the workload to KEDA.
 
-        Failure is logged, not raised: a cluster without KEDA installed should
-        still get a working deployment, just one that does not scale itself.
+        Existing installs keep best-effort autoscaling. The operator-managed
+        vLLM profile requires successful creation when autoscaling is requested.
         """
-        deployment_id = str((metadata or {}).get("deployment_id") or name)
         try:
             await _run_sync(
                 self.custom.create_namespaced_custom_object,
@@ -727,9 +961,11 @@ class KubernetesAdapter(ProviderAdapter):
                 version=_KEDA_VERSION,
                 namespace=namespace,
                 plural=_KEDA_PLURAL,
-                body=_scaled_object_body(name, deployment_id, metadata),
+                body=body,
             )
         except Exception:
+            if required:
+                raise
             logger.exception(
                 "k8s: could not create a ScaledObject for %s; the deployment "
                 "will run without autoscaling", name,
@@ -754,8 +990,6 @@ class KubernetesAdapter(ProviderAdapter):
             # 404 is the usual case: autoscaling was off, or KEDA is absent.
             if e.status != 404:
                 raise
-        except Exception:
-            logger.exception("k8s: could not delete the ScaledObject for %s", name)
 
     async def _delete_quietly(self, fn, name: str, namespace: str) -> None:
         """Delete and swallow a 404. Used on rollback and deprovision, where a
@@ -785,10 +1019,10 @@ class KubernetesAdapter(ProviderAdapter):
         self,
         *,
         provider_instance_id: str,
-        timeout: int = 120,
+        timeout: Optional[int] = None,
         provider_credential_name: Optional[str] = None,
     ) -> str:
-        """Wait until the StatefulSet reports a ready replica.
+        """Wait until the StatefulSet meets its initial readiness floor.
 
         Returns the Service address, which is what the router connects to.
         Readiness comes from the container probe, so a replica counted here has
@@ -800,11 +1034,14 @@ class KubernetesAdapter(ProviderAdapter):
         import asyncio
 
         capabilities = self.get_capabilities()
+        if timeout is None:
+            timeout = capabilities.readiness_timeout_seconds
         start = time.time()
         poll_interval = capabilities.polling_interval_seconds
         namespace = _namespace()
         pulling_seconds = 0.0
         last_poll = start
+        minimum = 1
 
         while True:
             try:
@@ -813,7 +1050,9 @@ class KubernetesAdapter(ProviderAdapter):
                     name=provider_instance_id, namespace=namespace,
                 )
 
-                if (sts.status.ready_replicas or 0) >= 1:
+                annotations = sts.metadata.annotations or {}
+                minimum = max(1, int(annotations.get(_MIN_READY_ANNOTATION, 1)))
+                if (sts.status.ready_replicas or 0) >= minimum:
                     return await self._resolve_url(
                         provider_instance_id, namespace,
                     )
@@ -854,16 +1093,15 @@ class KubernetesAdapter(ProviderAdapter):
             last_poll = now
 
             if now - start - pulling_seconds > timeout:
+                reason = "no ready replica" if minimum == 1 else f"fewer than {minimum} ready replicas"
                 raise RuntimeError(
-                    f"StatefulSet {provider_instance_id} had no ready replica "
-                    f"within {timeout}s"
+                    f"StatefulSet {provider_instance_id} had {reason} within {timeout}s"
                 )
 
             await asyncio.sleep(poll_interval)
 
     async def _start_state(self, name: str, namespace: str):
-        """("pulling" | "failed" | "crashed" | "running", detail) for the
-        first replica.
+        """Return any startup failure before accounting for pending pulls.
 
         An unreadable pod returns "running", which is the old behaviour.
         """
@@ -873,20 +1111,25 @@ class KubernetesAdapter(ProviderAdapter):
                 namespace=namespace,
                 label_selector=f"inferia-instance={name}",
             )
-            statuses = pods.items[0].status.container_statuses or []
-            status = statuses[0]
-            waiting = status.state.waiting
-            reason = waiting.reason
         except Exception:
             return "running", ""
 
-        if reason in _PULL_FAILED_REASONS:
-            return "failed", f"{reason}: {waiting.message or ''}".strip(": ")
-        if reason in _CRASHED_REASONS:
-            return "crashed", _last_exit(status)
-        if reason in _PULL_WAITING_REASONS:
-            return "pulling", ""
-        return "running", ""
+        pulling = False
+        for pod in pods.items:
+            statuses = pod.status.container_statuses
+            if not statuses:
+                continue
+            status = statuses[0]
+            waiting = status.state.waiting if status.state else None
+            if not waiting:
+                continue
+            reason = waiting.reason
+            if reason in _PULL_FAILED_REASONS:
+                return "failed", f"{reason}: {waiting.message or ''}".strip(": ")
+            if reason in _CRASHED_REASONS:
+                return "crashed", _last_exit(status)
+            pulling |= reason in _PULL_WAITING_REASONS
+        return ("pulling" if pulling else "running"), ""
 
     # -----------------------------------------------------
     # DEPROVISION NODE
@@ -897,33 +1140,40 @@ class KubernetesAdapter(ProviderAdapter):
         provider_instance_id: str,
         provider_credential_name: Optional[str] = None,
     ) -> None:
-        """Delete the ScaledObject, StatefulSet, Service and model volumes.
+        """Delete the ScaledObject, StatefulSet, Service, Secret and model volumes.
 
         All are removed even if one is already gone, so a partially created
         node leaves nothing behind.
         """
         namespace = _namespace()
-        try:
-            # Before the workload: KEDA writes to a StatefulSet it still owns.
-            await self._delete_scaled_object(provider_instance_id, namespace)
-            await self._delete_quietly(
-                self.apps.delete_namespaced_stateful_set,
-                provider_instance_id, namespace,
-            )
-            await self._delete_quietly(
-                self.core.delete_namespaced_service,
-                provider_instance_id, namespace,
-            )
-            # Deleting a StatefulSet leaves its claims behind by design, and
-            # their names carry a replica ordinal, so they go by label.
-            await _run_sync(
-                self.core.delete_collection_namespaced_persistent_volume_claim,
-                namespace=namespace,
-                label_selector=f"inferia-instance={provider_instance_id}",
-            )
-        except Exception:
-            logger.exception("Kubernetes deprovision error")
-            raise
+        # A KEDA RBAC error must never block GPU release. Report the first
+        # failed step after attempting the independent cleanups.
+        failure = None
+        for delete in (
+            self._delete_scaled_object,
+            functools.partial(self._delete_quietly, self.apps.delete_namespaced_stateful_set),
+            functools.partial(self._delete_quietly, self.core.delete_namespaced_service),
+            self._delete_env,
+            self._delete_claims,
+        ):
+            try:
+                await delete(provider_instance_id, namespace)
+            except Exception as exc:
+                logger.exception("Kubernetes deprovision error for %s", provider_instance_id)
+                failure = failure or exc
+        if failure:
+            raise failure
+
+    async def _delete_env(self, name: str, namespace: str) -> None:
+        await self._delete_quietly(self.core.delete_namespaced_secret, f"{name}-env", namespace)
+
+    async def _delete_claims(self, name: str, namespace: str) -> None:
+        # StatefulSet deletion leaves per-ordinal claims behind.
+        await _run_sync(
+            self.core.delete_collection_namespaced_persistent_volume_claim,
+            namespace=namespace,
+            label_selector=f"inferia-instance={name}",
+        )
 
     # -----------------------------------------------------
     # LOGS
@@ -973,7 +1223,7 @@ class KubernetesAdapter(ProviderAdapter):
                 "type": "subscribe_logs",
                 "provider": "k8s",
                 "instance": provider_instance_id,
-                "namespace": "default",
+                "namespace": _namespace(),
             },
             "supported": True,
         }
@@ -993,6 +1243,8 @@ class KubernetesAdapter(ProviderAdapter):
         the event loop per line, so a stream cannot starve the rest of the
         service however long it runs.
         """
+        if namespace != _namespace():
+            raise ValueError("log stream namespace must match K8S_NAMESPACE")
         pod = await self._pod_name_for(instance, namespace)
         if not pod:
             raise RuntimeError(f"no pod found for {instance} in {namespace}")

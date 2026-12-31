@@ -1,0 +1,91 @@
+# Apply before creating pods. Adapt label selectors and model CIDRs to your site.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: inferia-dependencies
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/part-of: inferia}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports:
+        - {port: 53, protocol: UDP}
+        - {port: 53, protocol: TCP}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: inferia-data}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: postgresql}
+      ports:
+        - {port: 5432}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: inferia-serving
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: [inferia-web, inferia-orchestration]
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: inferia-data}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: redis}
+      ports:
+        - {port: 6379}
+    # Replace this documentation address with the approved HTTPS origin's IPs.
+    - to:
+        - ipBlock: {cidr: 192.0.2.10/32}
+      ports:
+        - {port: 443}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: inferia-web
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: inferia-web}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: private-ingress}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: private-gateway}
+      ports:
+        - {port: web}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: inferia-orchestration}
+      ports:
+        - {port: http}
+        - {port: grpc}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: inferia-orchestration
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: inferia-orchestration}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: inferia-web}
+      ports:
+        - {port: http}
+        - {port: grpc}

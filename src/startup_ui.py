@@ -1,3 +1,5 @@
+from queue import Empty
+
 from startup_events import ServiceStarted, ServiceFailed
 
 
@@ -8,9 +10,14 @@ class StartupUI:
         self.started = 0
         self.done = False
 
-    def run(self):
+    def run(self, children=()):
         while not self.done:
-            event = self.queue.get()
+            try:
+                event = self.queue.get(timeout=0.5)
+            except Empty:
+                if any(child.exitcode is not None for child in children):
+                    return
+                continue
             if isinstance(event, ServiceStarted):
                 self.started += 1
                 self._print_done(event.service, event.detail)
@@ -19,7 +26,7 @@ class StartupUI:
 
             elif isinstance(event, ServiceFailed):
                 self._print_fail(event.service, event.error)
-                self.done = True
+                raise SystemExit(1)
 
     def _print_done(self, name, detail):
         msg = f"✔ {name} started"

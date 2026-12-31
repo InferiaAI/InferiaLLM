@@ -8,8 +8,10 @@ This is the main entry point for the API Gateway that includes:
 - Request routing to downstream services (Orchestration, etc.)
 """
 
-from fastapi import FastAPI
+import os
 from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
 
 from common.exception_handlers import register_exception_handlers
 
@@ -44,7 +46,6 @@ logger = setup_logging(
     level=settings.log_level,
     service_name="api-gateway",
     use_json=not settings.is_development,
-    log_file="debug.log",
     logger_name="services.api_gateway",
 )
 
@@ -86,12 +87,17 @@ async def lifespan(app: FastAPI):
         f"Rate limiting: {'enabled' if settings.rate_limit_enabled else 'disabled'}"
     )
 
-    # Initialize Default Org & Superadmin
     from api_gateway.db.database import AsyncSessionLocal
-    from api_gateway.rbac.initialization import initialize_default_org
+    from api_gateway.rbac.initialization import initialize_default_org, verify_bootstrap
 
+    mode = os.getenv("INFERIA_BOOTSTRAP_MODE", "initialize").strip().lower()
     async with AsyncSessionLocal() as session:
-        await initialize_default_org(session)
+        if mode == "verify":
+            await verify_bootstrap(session)
+        elif mode == "initialize":
+            await initialize_default_org(session)
+        else:
+            raise RuntimeError("INFERIA_BOOTSTRAP_MODE must be initialize or verify")
 
     # Start Config Polling
     from api_gateway.management.config_manager import config_manager
@@ -128,6 +134,9 @@ async def lifespan(app: FastAPI):
     from api_gateway.gateway.http_client import gateway_http_client
     from api_gateway.gateway.rate_limiter import rate_limiter
 
+    from api_gateway.db.reporting import reports
+
+    await reports.close()
     await gateway_http_client.close_all()
     await rate_limiter.close()
 
@@ -202,16 +211,6 @@ mount_all(app)
 
 
 if __name__ == "__main__":
-    import uvicorn
+    from api_gateway.main import start_api
 
-    uvicorn_kwargs = dict(
-        host=settings.host,
-        port=settings.port,
-        reload=settings.reload,
-        workers=settings.workers,
-        log_level=settings.log_level.lower(),
-        proxy_headers=settings.proxy_headers,
-    )
-    if settings.forwarded_allow_ips is not None:
-        uvicorn_kwargs["forwarded_allow_ips"] = settings.forwarded_allow_ips
-    uvicorn.run("app:app", **uvicorn_kwargs)
+    start_api()

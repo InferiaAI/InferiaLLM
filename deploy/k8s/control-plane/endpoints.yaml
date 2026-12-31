@@ -1,0 +1,6 @@
+version: 1
+endpoints:
+  primary:
+    organization: replace-with-serving-organization-id
+    model: replace-with-served-model-id
+    origin: https://models.example.invalid
