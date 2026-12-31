@@ -1,0 +1,83 @@
+# Optional text server for a dedicated NVIDIA H200. Use with docker-compose.yml.
+# Review the pinned model code before enabling it. The engine needs outbound
+# access for the first download. Only the app shares its Docker network.
+services:
+  app:
+    networks:
+      - qwen4-net
+    environment:
+      UPSTREAM_ALLOWED_INTERNAL_HOSTS: "${UPSTREAM_ALLOWED_INTERNAL_HOSTS:-}${UPSTREAM_ALLOWED_INTERNAL_HOSTS:+,}qwen4"
+
+  qwen4:
+    image: vllm/vllm-openai:v0.36.0@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 120s
+    shm_size: 8gb
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    networks:
+      - qwen4-net
+    volumes:
+      - qwen4-cache:/root/.cache/huggingface
+    environment:
+      VLLM_USE_RUST_FRONTEND: "0"
+      VLLM_ENGINE_READY_TIMEOUT_S: "3600"
+    # https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B?hardware=h200&variant=bf16&features=text_only&frontend=python
+    command:
+      - Qwen/Qwen4-35B-A3B
+      - --revision
+      - &revision c93e56b88723044caa5fb44d752795e41f7a0cc8
+      - --code-revision
+      - *revision
+      - --tokenizer-revision
+      - *revision
+      - --trust-remote-code
+      - --served-model-name
+      - qwen4-35b-a3b
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --shutdown-timeout
+      - "90"
+      - --language-model-only
+      - --enable-prefix-caching
+      - --tensor-parallel-size
+      - "1"
+      - --max-model-len
+      - auto
+      - --disable-flashinfer-autotune
+      - --kv-cache-dtype
+      - nvfp4
+      - --attention-config.indexer_kv_dtype
+      - fp8
+      - --default-chat-template-kwargs
+      - '{"reasoning_effort":"off"}'
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - |
+          import json, urllib.request
+          with urllib.request.urlopen("http://127.0.0.1:8000/v1/models", timeout=4) as response:
+              models = json.load(response)["data"]
+          raise SystemExit(not any(m["id"] == "qwen4-35b-a3b" for m in models))
+      interval: 15s
+      timeout: 5s
+      start_period: 60m
+      retries: 4
+
+volumes:
+  qwen4-cache:
+
+networks:
+  qwen4-net:

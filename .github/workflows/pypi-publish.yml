@@ -56,10 +56,10 @@ jobs:
           cp -r dist/. ../../src/dashboard/
           touch ../../src/dashboard/__init__.py
 
-      - name: Build Sidecar
+      - name: Build the optional Nosana service
         run: |
           # Keep npm's dependency tree outside setuptools' package search path.
-          sidecar="$GITHUB_WORKSPACE/src/orchestration/services/depin-sidecar"
+          sidecar="$GITHUB_WORKSPACE/plugins/nosana/inferia_nosana/service"
           cp -R "$sidecar" "$RUNNER_TEMP/sidecar"
           cd "$RUNNER_TEMP/sidecar"
           npm ci
@@ -67,7 +67,12 @@ jobs:
           cp -R dist "$sidecar/dist"
 
       - name: Build package
-        run: uv run --no-sync python -m build --no-isolation
+        run: |
+          uv run --no-sync python -m build --no-isolation
+          for plugin in hosted managed-endpoints nosana; do
+            uv run --no-sync python -m build --no-isolation --wheel \
+              --outdir "$RUNNER_TEMP/plugins" "plugins/$plugin"
+          done
 
       - name: Check wheel contents
         run: |
@@ -77,14 +82,47 @@ jobs:
           wheel, = Path("dist").glob("*.whl")
           with ZipFile(wheel) as archive:
               entries = set(archive.namelist())
-          for asset in ("dashboard/index.html", "infra/schema/global_schema.sql",
-                        "unified_web/maintenance.py", "startup_ui.py",
-                        "orchestration/services/depin-sidecar/dist/server.js"):
+          for asset in ("dashboard/index.html", "dashboard/third-party-licenses.md",
+                        "infra/schema/global_schema.sql",
+                        "unified_web/maintenance.py", "startup_ui.py", "common/version.py",
+                        "orchestration/recipes/engines.yaml"):
               assert asset in entries, f"Missing {asset}"
           for name in entries:
               assert not {"node_modules", "__pycache__", "tests", ".env"} & set(Path(name).parts), name
-              assert not name.startswith(("providers/akash/", "orchestration/provisioning/skypilot.")), name
+              assert not name.startswith(("providers/akash/", "orchestration/provisioning/skypilot.",
+                                          "providers/nosana/", "inferia_nosana/", "orchestration/services/depin-sidecar/")), name
           PY
+
+      - name: Check the optional wheels against the packaged core
+        run: |
+          uv pip install --no-index --no-deps --target "$RUNNER_TEMP/site" \
+            dist/*.whl "$RUNNER_TEMP"/plugins/*.whl
+          cd "$RUNNER_TEMP/site"
+          "$GITHUB_WORKSPACE/.venv/bin/python" - <<'PY'
+          from importlib.metadata import distribution, version
+          from pathlib import Path
+          import os
+          core = version("inferiallm")
+          license_text = Path(os.environ["GITHUB_WORKSPACE"], "LICENSE").read_bytes()
+          for name in ("inferiallm", "inferia-hosted", "inferia-managed-endpoints", "inferia-nosana"):
+              package = distribution(name)
+              assert package.metadata["License-Expression"] == "Apache-2.0"
+              assert any(p.name == "LICENSE" and p.read_binary() == license_text for p in package.files)
+          for name in ("inferia-hosted", "inferia-managed-endpoints", "inferia-nosana"):
+              plugin = distribution(name)
+              assert plugin.version == core and f"inferiallm=={core}" in plugin.requires
+              assert plugin.entry_points
+          for asset in ("package.json", "package-lock.json", "dist/server.js"):
+              assert (Path("inferia_nosana/service") / asset).is_file(), asset
+          assert not Path("inferia_nosana/service/node_modules").exists()
+          PY
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: optional-plugins
+          path: ${{ runner.temp }}/plugins/*.whl
+          if-no-files-found: error
+          retention-days: 7
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

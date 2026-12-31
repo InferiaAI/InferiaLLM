@@ -30,6 +30,7 @@ jobs:
           uv audit --locked
           uv audit --locked --project plugins/hosted
           uv audit --locked --project plugins/managed-endpoints
+          uv audit --locked --project plugins/nosana
 
   javascript:
     runs-on: ubuntu-latest
@@ -39,7 +40,7 @@ jobs:
       matrix:
         directory:
           - apps/dashboard
-          - src/orchestration/services/depin-sidecar
+          - plugins/nosana/inferia_nosana/service
     defaults:
       run:
         working-directory: ${{ matrix.directory }}
@@ -55,6 +56,7 @@ jobs:
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           npm audit --audit-level=high
+          if [[ -f test/sidecar.test.cjs ]]; then npm test; fi
 
   worker:
     runs-on: ubuntu-latest
@@ -92,7 +94,7 @@ jobs:
             args: |
               INFERIA_BUILD_EXTRAS=k8s
               INFERIA_BUILD_PLUGINS=managed-endpoints,hosted
-              INFERIA_WITH_DEPIN=1
+              INFERIA_WITH_NOSANA=1
           - name: worker
             context: apps/worker
             file: apps/worker/Dockerfile
@@ -120,7 +122,7 @@ jobs:
           import os, shutil
           from importlib.util import find_spec
           optional = os.environ["VARIANT"] == "optional-components"
-          for module in ("kubernetes", "inferia_hosted", "inferia_managed_endpoints"):
+          for module in ("kubernetes", "inferia_hosted", "inferia_managed_endpoints", "inferia_nosana"):
               assert bool(find_spec(module)) == optional, module
           assert bool(shutil.which("node")) == optional
           assert not shutil.which("pulumi")
@@ -130,7 +132,7 @@ jobs:
               os.environ["INTERNAL_API_KEY"] = secrets.token_urlsafe()
               # A spawned multiprocessing child cannot import the stdin script.
               child = subprocess.Popen([
-                  sys.executable, "-c", "from cli import run_nosana_sidecar; run_nosana_sidecar()",
+                  sys.executable, "-c", "from inferia_nosana.companion import run; run()",
               ])
               try:
                   for _ in range(60):

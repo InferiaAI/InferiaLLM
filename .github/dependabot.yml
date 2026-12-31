@@ -20,7 +20,7 @@ updates:
   - package-ecosystem: npm
     directories:
       - /apps/dashboard
-      - /src/orchestration/services/depin-sidecar
+      - /plugins/nosana/inferia_nosana/service
     schedule:
       interval: weekly
     groups:

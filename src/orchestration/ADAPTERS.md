@@ -20,6 +20,10 @@ inferiallm providers enabled
 
 Only selected names are enabled. A site uses the worker protocol. It cannot create or delete machines in the underlying cloud. Set a routing boundary using separate pools, credentials and networks. Site labels alone do not grant access. Register capacity before deploying. The built-in `worker` retains the historical database alias `on_prem`.
 
+## Use a provider plugin
+
+A package registers its adapter under `inferia.compute`. An adapter that needs a separate process can supply a [companion](provisioning/engine/base.py) with its own checks, build, listener ports and start function. The supervisor starts helpers only for enabled providers, checks for port conflicts and stops all processes if a required service exits. Ordinary worker sites need no helper. The [Nosana plugin](../../plugins/nosana/README.md) shows how to keep a provider SDK out of the default installation.
+
 ## Attach a model service
 
 Use the separately packaged [managed adapter](../../plugins/managed-endpoints) for an existing vLLM-compatible service. The upstream operator owns placement, autoscaling and destruction. Run these commands from the repository root in an environment with InferiaLLM installed.

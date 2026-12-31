@@ -67,11 +67,13 @@ dependencies = [
 build = ["build>=1.2", "setuptools>=80", "wheel>=0.46"]
 
 [tool.uv.workspace]
-members = ["plugins/hosted", "plugins/managed-endpoints"]
+members = ["plugins/hosted", "plugins/managed-endpoints", "plugins/nosana"]
 
 [project.urls]
 Repository = "https://github.com/InferiaAI/InferiaLLM"
 Documentation = "https://github.com/InferiaAI/InferiaLLM/tree/main/docs"
+Releases = "https://github.com/InferiaAI/InferiaLLM/releases"
+Issues = "https://github.com/InferiaAI/InferiaLLM/issues"
 
 # ---------------------------------
 # Optional: Compute Providers
@@ -101,7 +103,6 @@ k8s = "providers.k8s.k8s_adapter:KubernetesAdapter"
 aws = "providers.pulumi.pulumi_aws_adapter:PulumiAWSAdapter"
 azure = "providers.pulumi.pulumi_azure_adapter:PulumiAzureAdapter"
 gcp = "providers.pulumi.pulumi_gcp_adapter:PulumiGCPAdapter"
-nosana = "providers.nosana.nosana_adapter:NosanaAdapter"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
@@ -120,15 +121,7 @@ exclude = ["tests", "tests.*", "**/node_modules"]
 # (each carries an __init__.py so setuptools discovers them).
 dashboard = ["**/*"]
 infra = ["schema/*.sql", "schema/migrations/*.sql"]
-orchestration = [
-  "services/depin-sidecar/package.json",
-  "services/depin-sidecar/tsconfig.json",
-  "services/depin-sidecar/src/**/*",
-  "services/depin-sidecar/dist/**/*",
-  # The control plane runs from an installed wheel, so a recipe file that is
-  # only in the source tree is not there at runtime.
-  "recipes/*.yaml",
-]
+orchestration = ["recipes/*.yaml"]
 
 [tool.setuptools.exclude-package-data]
 "*" = [

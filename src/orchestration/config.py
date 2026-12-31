@@ -6,25 +6,12 @@ import os
 from typing import Any, ClassVar, Optional
 from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from common.service_ports import depin_sidecar_url
+from common.version import APP_VERSION
 from common.worker_compose import DEFAULT_WORKER_IMAGE, DEFAULT_WORKER_TAG
 
 
 class ProviderSettings(BaseSettings):
     """Provider-specific configuration settings."""
-
-    # Nosana Configuration
-    nosana_sidecar_url: str = Field(
-        default_factory=lambda: depin_sidecar_url(env_var="NOSANA_SIDECAR_URL"),
-        validation_alias="NOSANA_SIDECAR_URL",
-    )
-    nosana_discovery_url: str = Field(
-        default="https://dashboard.k8s.prd.nos.ci/api/markets",
-        validation_alias="NOSANA_DISCOVERY_URL",
-    )
-    nosana_internal_api_key: str = Field(
-        default="", validation_alias="NOSANA_INTERNAL_API_KEY"
-    )
 
     # Kubernetes Configuration
     k8s_namespace: str = Field(default="default", validation_alias="K8S_NAMESPACE")
@@ -62,7 +49,7 @@ class Settings(BaseSettings):
 
     # App info
     app_name: str = "Orchestration Service"
-    app_version: str = "0.1.0"
+    app_version: str = APP_VERSION
     environment: str = Field(default="development", validation_alias="ENVIRONMENT")
 
     # Server settings
@@ -115,12 +102,6 @@ class Settings(BaseSettings):
     # Filtration (shared DB)
     api_gateway_database_url: str = Field(
         default="", validation_alias="API_GATEWAY_DATABASE_URL"
-    )
-
-    # Provider Settings (backward compatibility)
-    nosana_sidecar_url: str = Field(
-        default_factory=lambda: depin_sidecar_url(env_var="NOSANA_SIDECAR_URL"),
-        validation_alias="NOSANA_SIDECAR_URL",
     )
 
     internal_api_key: str = Field(default="", validation_alias="INTERNAL_API_KEY")

@@ -8,7 +8,7 @@ from unittest.mock import patch
 _mock_settings = type("Settings", (), {"internal_api_key": "test-key"})()
 
 with patch("orchestration.config.settings", _mock_settings):
-    from providers.nosana.job_builder import (
+    from inferia_nosana.job_builder import (
         create_vllm_job,
         create_training_job,
     )

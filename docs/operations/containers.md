@@ -51,9 +51,9 @@ Edit the generated `.env`. Set image options before rebuilding with `./setup.sh 
 | [Public portal and distributors](distribution.md) | `INFERIA_BUILD_PLUGINS=hosted` | `INFERIA_HOSTED_ENABLED=true`, `INFERIA_HOSTED_MODELS_FILE` and serving secrets |
 | AWS provisioning | `INFERIA_BUILD_EXTRAS=aws` | Add `aws` to `INFERIA_COMPUTE_PROVIDERS` and configure credentials |
 | Existing GCP, Azure or other cloud hosts | Defaults | Configure [worker sites](../../src/orchestration/ADAPTERS.md#use-your-own-hosts). The optional GCP and Azure SDKs do not enable AWS-style node provisioning. |
-| Optional Nosana adapter | `INFERIA_WITH_DEPIN=1` | Add `nosana` to `INFERIA_COMPUTE_PROVIDERS` and configure credentials. The sidecar needs the internal service key. |
+| [Nosana plugin](../../plugins/nosana/README.md) | `INFERIA_WITH_NOSANA=1` | Add `nosana` to `INFERIA_COMPUTE_PROVIDERS` and configure credentials. |
 
-`all-providers` installs the Kubernetes and three cloud SDKs. The Pulumi CLI is installed only with cloud extras. The dashboard builds in a separate Node stage. Only the DePIN variant ships Node, npm and the compiled sidecar. Rebuild after removing optional dependencies to reduce the installed footprint.
+`all-providers` installs the Kubernetes and three cloud SDKs. The Pulumi CLI is installed only with cloud extras. The dashboard builds in a separate Node stage. Only the optional Nosana image includes Node.js at runtime. The standard image and Python package omit the Nosana adapter and service. The old setting `INFERIA_WITH_DEPIN` still works when `INFERIA_WITH_NOSANA` is unset. Rebuild after removing optional dependencies to reduce the installed footprint.
 
 ### Keep local kind access across rebuilds
 
@@ -113,6 +113,22 @@ Confirm the extension migrations and test authorization before opening public in
 ## Optional services
 
 To use Envoy for worker requests, set `COMPOSE_PROFILES=envoy` and `ENVOY_URL=http://front-envoy:10000`. Rebuild with `./setup.sh --build` to include the [proxy configuration](../../envoy/envoy.yaml) and pinned runtime. Compose sets the discovery address from `HTTP_PORT` and keeps the proxy listener inside the Compose network. Send clients to the gateway. Review [gateway routing](gateway-routing.md) before switching traffic. Remove `ENVOY_URL` when disabling Envoy.
+
+## Qwen4 on a single host
+
+The [Qwen4 quick start](../../README.md#deploy-qwen4-on-one-gpu) adds a separate [vLLM server](../../deploy/compose.qwen4.yaml) to a Compose installation. It uses the [H200 text example](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B?hardware=h200&variant=bf16&features=text_only&frontend=python) with short answers enabled. Only the app joins the model network. Leave `EXTERNAL_PROXY_URL` empty. This server uses the GPU directly. Do not also assign that GPU to a worker.
+
+The model server has no login. The example allows the host name `qwen4` for the whole installation. Use it only where the people who can register endpoints are trusted. For a shared service, [use an authenticated HTTPS endpoint](gateway-routing.md) and limit who can reach it.
+
+Leave `COMPOSE_FILE=docker-compose.yml:deploy/compose.qwen4.yaml` in the generated `.env` while the example is in use. Keep a copy before regenerating the file. To verify the connection from the app, run
+
+```sh
+docker compose exec -T app python -c 'import json, urllib.request as u; print([m["id"] for m in json.load(u.urlopen("http://qwen4:8000/v1/models", timeout=5))["data"]])'
+```
+
+Expect `qwen4-35b-a3b`. If the first download takes longer than an hour, check the logs, free space and access to Hugging Face. Check the driver against the [serving image](https://github.com/vllm-project/vllm/releases/tag/v0.36.0). Test a real prompt before granting access. Registering an endpoint alone does not verify the model.
+
+To stop serving, drain requests, remove the example deployment from the dashboard and run `docker compose stop qwen4` followed by `docker compose rm qwen4`. Remove the Qwen4 file from `COMPOSE_FILE` and run `./setup.sh` to restore the app's original network and host permissions. The downloaded weights stay in the `qwen4-cache` volume.
 
 ## Choose PostgreSQL before the first start
 

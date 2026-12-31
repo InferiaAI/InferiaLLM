@@ -13,14 +13,12 @@ RUN go mod download && go mod verify
 # Source.
 COPY . .
 
-# Build a static binary.
-ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ENV CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH}
-RUN go build -mod=readonly -trimpath -ldflags="-s -w" -o /out/worker ./cmd/worker
+RUN sh package.sh "$TARGETARCH" /out
 
 # ----- runtime -----
 FROM gcr.io/distroless/static-debian12:latest@sha256:d75cdd72874d4790092fcb1b058493ecf6bb5bf2b2b897045b00ff01d91843f2
+LABEL org.opencontainers.image.licenses="Apache-2.0"
 
 # The worker needs:
 #   - read access to /var/run/docker.sock (mounted at runtime; the socket on
@@ -34,7 +32,7 @@ FROM gcr.io/distroless/static-debian12:latest@sha256:d75cdd72874d4790092fcb1b058
 # Use Docker's userns-remap or rootless Docker to get host-side isolation.
 
 WORKDIR /app
-COPY --from=builder /out/worker /app/worker
+COPY --from=builder /out/ /app/
 
 # Token persistence volume mount target.
 VOLUME ["/var/lib/inferia-worker"]

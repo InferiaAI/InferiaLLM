@@ -1,55 +1,78 @@
 # InferiaLLM
 
-Serve models on your own GPUs. Connect compute, deploy an approved model configuration and grant access to your team, customers or distributors.
+Run models on your GPUs and give applications one API to call. Your team chooses which models to offer, who can use them and how much each customer pays. New installations start private.
 
-[Try without a GPU](docs/operations/simulation.md#interactive-preview) · [Architecture](docs/architecture.md) · [Operator guides](docs/README.md) · [Release checks](docs/operations/verification.md) · [Security](SECURITY.md)
-
-**Beta.** The dashboard, gateway, controller, worker and optional customer portal are in this repository. A new installation is private. You supply the hardware, engine images and model weights.
+[Try without a GPU](https://github.com/InferiaAI/InferiaLLM/blob/main/docs/operations/simulation.md#interactive-preview) · [Operator guides](https://github.com/InferiaAI/InferiaLLM/tree/main/docs) · [Architecture](https://github.com/InferiaAI/InferiaLLM/blob/main/docs/architecture.md) · [Releases](https://github.com/InferiaAI/InferiaLLM/releases)
 
 ## Quick start
 
-Use a Linux host with Git, Docker Compose v2, BuildKit, Python 3 and curl. The following commands start the app, PostgreSQL and Redis.
+Use a Linux host with Git, Docker Compose v2, BuildKit, Python 3 and curl. This starts the dashboard, API, PostgreSQL and Redis. It leaves your GPUs free until you start a model.
 
 ```sh
-git clone https://github.com/InferiaAI/InferiaLLM.git
+git clone --branch v0.2.0-beta.1 --depth 1 https://github.com/InferiaAI/InferiaLLM.git
 cd InferiaLLM
-./setup.sh --yes --no-up --public-url http://localhost:8000
-docker compose config --quiet
-./setup.sh --build
+./setup.sh --yes --build --public-url http://localhost:8000
+curl --fail http://localhost:8000/readyz
 ```
 
-Open [the dashboard](http://localhost:8000) with the administrator credentials from setup. Enroll an authenticator, change the initial password and protect the generated secrets. For remote access, [configure HTTPS and the public address](docs/operations/containers.md).
+Open [the dashboard](http://localhost:8000) on that host. Sign in with the administrator credentials printed by setup, connect your authenticator and change the initial password. Keep `.env` private. For a remote site, [set up HTTPS](https://github.com/InferiaAI/InferiaLLM/blob/main/docs/operations/containers.md) and use your site address during setup.
 
-## Connect compute
+## Deploy Qwen4 on one GPU
 
-Open **Setup guide**. A pool groups capacity. Creating one does not start a server or reserve a GPU.
+This example serves text with [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) on a dedicated NVIDIA H200 with 141 GB of memory. Use the same Linux host as above, with compatible NVIDIA drivers and the NVIDIA Container Toolkit. Allow for about 114 GB of weights, plus the serving image and working space.
 
-| You already have | Next step |
+The [example](https://github.com/InferiaAI/InferiaLLM/blob/main/deploy/compose.qwen4.yaml) runs a private model server alongside InferiaLLM and saves the weights for reuse. It runs code from the model repository. Review the [pinned files](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c93e56b88723044caa5fb44d752795e41f7a0cc8) before starting. Use a trusted test installation because anyone allowed to register a deployment there can connect to this server.
+
+**1. Start the model.** Run this once after a fresh install. If `.env` already sets `COMPOSE_FILE`, append `:deploy/compose.qwen4.yaml` to that setting instead of adding a second line.
+
+```sh
+printf '\nCOMPOSE_FILE=docker-compose.yml:deploy/compose.qwen4.yaml\n' >> .env
+docker compose up -d --wait --wait-timeout 3700
+docker compose ps qwen4
+```
+
+Wait for `healthy`. The first download can take a while. Check progress with `docker compose logs -f qwen4`.
+
+**2. Connect it.** Open **Deployments → New deployment → Connect endpoint**.
+
+| Field | Enter |
 | --- | --- |
-| GPU servers | Choose **Integrations → Compute providers → Self-hosted**. Create a pool, then **Workers → Add worker**. [Build the worker from this checkout](apps/worker/README.md) and verify the connected host and GPU count. |
-| A Kubernetes cluster | [Enable the Kubernetes adapter](docs/operations/kubernetes.md). Set the namespace, storage, resource limits, scaling rules and service targets. |
-| A model server or router | [Install the managed endpoint plugin](src/orchestration/ADAPTERS.md#attach-a-model-service). Choose **Managed endpoints** and enter the resource ID from your private catalog. |
+| Model type | Text generation |
+| Endpoint URL | `http://qwen4:8000/v1` |
+| Model ID | `qwen4-35b-a3b` |
+| API key | Leave empty for this private example |
+| Deployment name | `qwen4-chat` |
 
-For a new model, [measure performance](docs/operations/tuning.md) and [approve a recipe](docs/operations/recipes.md) for the pool. The catalog starts empty. In **New deployment**, choose the pool and recipe, review the settings and name the deployment. For an existing service, choose **Connect endpoint**. Once it shows **Running**, test it in **Sandbox**.
+Choose **Register endpoint**. In **Sandbox**, select `qwen4-chat` and send a short prompt. A reply confirms the full path from the dashboard to the GPU. Applications use the deployment name, so you can keep the server address private.
 
 ## Send a request
 
-Create an API key scoped to the deployment. Set `INFERIA_API_KEY` in your shell and replace `support-chat` with the deployment name.
+For a private test, choose **API Keys → Create Key** and save the key as `INFERIA_API_KEY` in your shell. The dashboard creates an organization-wide key. Use [a key limited to one deployment](https://github.com/InferiaAI/InferiaLLM/blob/main/docs/operations/distribution.md#prepare-the-service) for a shared application.
 
 ```sh
 curl --fail-with-body -N http://localhost:8000/inf/v1/chat/completions \
   -H "Authorization: Bearer $INFERIA_API_KEY" \
   -H 'Content-Type: application/json' \
-  -d '{"model":"support-chat","stream":true,"max_tokens":64,
-       "messages":[{"role":"user","content":"How do I rotate my API key?"}]}'
+  -d '{"model":"qwen4-chat","stream":true,"max_tokens":128,
+       "messages":[{"role":"user","content":"What is a GPU? Answer in one sentence."}]}'
 ```
 
-Check for `[DONE]` and confirm the request in **Usage**. Run the [site checks](docs/operations/acceptance.md) and [test peak traffic](docs/operations/load-testing.md) before serving customers.
+Look for the answer followed by `[DONE]`. Open **Usage** to check the request.
 
-## Grant access
+## Use your own infrastructure
 
-Use scoped keys for private clients. Enable [Distribution](docs/operations/distribution.md) to open customer signup, restrict registration to invited addresses, or issue separate distributor keys. Set prices and grant prepaid credit manually. Expose only the approved public routes over HTTPS.
+| What you have | Where to start |
+| --- | --- |
+| GPU servers | Create a **Self-hosted** pool in **Compute pools**. A pool is an empty group until a [worker](https://github.com/InferiaAI/InferiaLLM/blob/main/apps/worker/README.md) connects. Choose **Workers → Add worker**, confirm the GPU count and [approve a model and its settings](https://github.com/InferiaAI/InferiaLLM/blob/main/docs/operations/recipes.md). |
+| A Kubernetes cluster | [Connect the cluster](https://github.com/InferiaAI/InferiaLLM/blob/main/docs/operations/kubernetes.md), set the minimum and maximum number of copies and choose how long requests can wait. |
+| A running model server | Use **Connect endpoint** with its HTTPS address, model ID and credentials. The server owner controls GPU allocation and scaling. |
 
-**Upgrading an existing installation?** [Review the migration steps](docs/operations/platform.md#upgrade-and-rollback) before changing images. Back up data and keys, check existing Akash leases separately and enable every provider still serving traffic.
+For customer access, [enable Distribution](https://github.com/InferiaAI/InferiaLLM/blob/main/docs/operations/distribution.md). Open registration or invite specific people, set prices and grant prepaid credit. Give each distributor a separate key to track its traffic and charges.
 
-[Contributing](CONTRIBUTING.md) · [Apache License 2.0](LICENSE)
+**Beta** · The dashboard, gateway, worker and optional plugins ship from this repository. Keep them on the same release. Check the installed version with `docker compose exec app inferiallm --version`. Before serving customers, [verify your site](https://github.com/InferiaAI/InferiaLLM/blob/main/docs/operations/acceptance.md) and [measure capacity](https://github.com/InferiaAI/InferiaLLM/blob/main/docs/operations/load-testing.md) on your hardware.
+
+## License
+
+InferiaLLM is open source under the [Apache License 2.0](https://github.com/InferiaAI/InferiaLLM/blob/main/LICENSE), [approved by the Open Source Initiative](https://opensource.org/license/apache-2.0). Model weights are downloaded separately. Check the [Qwen4 license](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/LICENSE) or the license for your chosen model.
+
+[Upgrades and rollback](https://github.com/InferiaAI/InferiaLLM/blob/main/docs/operations/platform.md#upgrade-and-rollback) · [Security](https://github.com/InferiaAI/InferiaLLM/blob/main/SECURITY.md) · [Contributing](https://github.com/InferiaAI/InferiaLLM/blob/main/CONTRIBUTING.md)

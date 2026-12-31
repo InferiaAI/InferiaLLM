@@ -1,3 +1,4 @@
+import { internalRequest } from '../../internal';
 import { createNosanaClient, NosanaClient, NosanaNetwork, getJobExposedServices, JobState } from '@nosana/kit';
 import { address, createKeyPairSignerFromBytes } from '@solana/kit';
 import bs58 from 'bs58';
@@ -96,7 +97,7 @@ export class NosanaService {
     private apiKey: string | undefined;
     private authMode: 'wallet' | 'api' = 'wallet';
     private watchedDeployments = new Map<string, WatchedDeploymentInfo>();
-    private summaryInterval: number = 60000;
+    private retired = false;
     private cachedApiAuth: { signature: string; message: string; userAddress: string; timestamp: number } | null = null;
     private readonly API_AUTH_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
@@ -120,8 +121,6 @@ export class NosanaService {
                 },
             });
         }
-
-        this.startWatchdogSummary();
     }
 
     /**
@@ -166,6 +165,7 @@ export class NosanaService {
         };
 
         const fetchOptions: RequestInit = {
+            redirect: "error",
             method,
             headers: fetchHeaders
         };
@@ -187,20 +187,19 @@ export class NosanaService {
             try {
                 const response = await fetch(url, fetchOptions);
                 if (!response.ok) {
-                    const errorText = await response.text();
+                    await response.body?.cancel();
                     if ((response.status === 429 || response.status >= 500) && attempt < MAX_ATTEMPTS) {
                         console.warn(`[Nosana API] ${method} ${path} -> ${response.status} (attempt ${attempt}/${MAX_ATTEMPTS}); retrying...`);
                         await new Promise(r => setTimeout(r, Math.min(8000, 500 * 2 ** (attempt - 1))));
                         continue;
                     }
-                    throw new Error(`Nosana API Error (${response.status}): ${errorText}`);
+                    throw new Error(`Nosana API Error (${response.status})`);
                 }
                 return response.json() as Promise<T>;
             } catch (e: any) {
                 lastErr = e;
                 if (NosanaService.isTransientNetworkError(e) && attempt < MAX_ATTEMPTS) {
-                    const code = e?.cause?.code || e?.code || e?.message;
-                    console.warn(`[Nosana API] ${method} ${path} transient network error (attempt ${attempt}/${MAX_ATTEMPTS}): ${code}; retrying...`);
+                    console.warn(`[Nosana API] ${method} ${path} transient network error (attempt ${attempt}/${MAX_ATTEMPTS}); retrying...`);
                     await new Promise(r => setTimeout(r, Math.min(8000, 500 * 2 ** (attempt - 1))));
                     continue;
                 }
@@ -249,9 +248,6 @@ export class NosanaService {
         const header = await (deployment as any).generateAuthHeader();
         const owner = (deployment as any).owner || (deployment as any).vault || '';
 
-        console.log(`[API Auth] Header value (first 40 chars): ${String(header).substring(0, 40)}...`);
-        console.log(`[API Auth] Deployment owner/vault: ${owner}`);
-
         // Cache the result (reusing cachedApiAuth structure)
         this.cachedApiAuth = {
             signature: header,
@@ -279,22 +275,20 @@ export class NosanaService {
             (now - this.cachedApiAuth.timestamp) < this.API_AUTH_CACHE_TTL_MS
         ) {
             console.log(`[API Auth] Using cached header for deployment ${deploymentId}`);
-            return { 
-                header: this.cachedApiAuth.signature, 
-                userAddress: this.cachedApiAuth.userAddress 
+            return {
+                header: this.cachedApiAuth.signature,
+                userAddress: this.cachedApiAuth.userAddress
             };
         }
 
         console.log(`[API Auth] Requesting auth header for deployment ${deploymentId} via SDK...`);
-        
+
         try {
             // Try using the SDK's deployment.generateAuthHeader() method
             const deployment = await this.client.api.deployments.get(deploymentId);
             const header = await (deployment as any).generateAuthHeader();
             const owner = (deployment as any).owner || (deployment as any).vault || '';
-            
-            console.log(`[API Auth] SDK generateAuthHeader returned (first 40 chars): ${String(header).substring(0, 40)}...`);
-            
+
             // Format as MESSAGE:SIGNATURE if needed
             let formattedHeader = header;
             if (!formattedHeader.includes(':')) {
@@ -314,8 +308,8 @@ export class NosanaService {
                 userAddress: owner
             };
         } catch (error: any) {
-            console.error(`[API Auth] SDK method failed:`, error.message);
-            
+            console.error(`[API Auth] SDK method failed`);
+
             // Fallback to external signature endpoint
             console.log(`[API Auth] Falling back to external signature endpoint...`);
             return this.generateExternalSignatureAuth(deploymentId);
@@ -337,6 +331,7 @@ export class NosanaService {
 
         try {
             const response = await fetch(`${NOSANA_CLIENT_MANAGER_URL}/auth/sign-message/external`, {
+                redirect: "error",
                 method: 'POST',
                 headers: {
                     'Authorization': `Bearer ${this.apiKey}`,
@@ -350,13 +345,11 @@ export class NosanaService {
             });
 
             if (!response.ok) {
-                const errorText = await response.text();
-                throw new Error(`External signature error (${response.status}): ${errorText}`);
+                await response.body?.cancel();
+                throw new Error(`External signature error (${response.status})`);
             }
 
             const result = await response.json() as { signature: string; message?: string; userAddress?: string };
-            
-            console.log(`[API Auth] Received external signature (first 20 chars): ${result.signature.substring(0, 20)}...`);
 
             let userAddress = result.userAddress || '';
             if (!userAddress && deploymentId) {
@@ -364,7 +357,7 @@ export class NosanaService {
                     const deployment = await this.getDeployment(deploymentId);
                     userAddress = deployment.owner || deployment.vault || '';
                 } catch (e) {
-                    console.warn(`[API Auth] Could not fetch deployment owner:`, e);
+                    console.warn(`[API Auth] Could not fetch deployment owner`);
                 }
             }
 
@@ -377,13 +370,12 @@ export class NosanaService {
                 timestamp: now
             };
 
-            console.log(`[API Auth] Generated auth header for deployment ${deploymentId} (user: ${userAddress})`);
             return {
                 header: formattedHeader,
                 userAddress: userAddress
             };
         } catch (error: any) {
-            console.error(`[API Auth] Failed to get external signature:`, error.message);
+            console.error(`[API Auth] Failed to get external signature`);
             throw error;
         }
     }
@@ -455,7 +447,7 @@ export class NosanaService {
         try {
             return await this.apiRequest(`/jobs/${jobAddress}`);
         } catch (error: any) {
-            console.warn(`[API] Failed to get job details for ${jobAddress}:`, error.message);
+            console.warn(`[API] Failed to get job details for ${jobAddress}`);
             return null;
         }
     }
@@ -494,10 +486,8 @@ export class NosanaService {
                 const secretKey = bs58.decode(this.privateKey);
                 const signer = await createKeyPairSignerFromBytes(secretKey);
                 this.client.wallet = signer;
-                const walletAddr = this.client.wallet ? this.client.wallet.address : "Unknown";
-                console.log(`Nosana Adapter initialized in WALLET mode. Wallet: ${walletAddr}`);
             } catch (e) {
-                console.error("Failed to initialize Nosana wallet:", e);
+                console.error("Failed to initialize Nosana wallet");
                 throw e;
             }
         } else if (this.authMode === 'api') {
@@ -507,13 +497,14 @@ export class NosanaService {
 
     /**
      * Launch a deployment using the Nosana Deployments API.
-     * 
+     *
      * Flow:
      * 1. POST /api/deployments/create   → creates deployment in DRAFT status
      * 2. POST /api/deployments/{id}/start → transitions to STARTING
      * 3. Poll GET /api/deployments/{id}   → wait for RUNNING, get endpoints & jobs
      */
     async launchJob(jobDefinition: any, marketAddress: string, isConfidential: boolean = true) {
+        if (this.retired) throw new Error('Nosana account is no longer active');
         try {
             let deploymentId = "unknown";
             let jobAddress = "unknown";
@@ -572,7 +563,6 @@ export class NosanaService {
                         // Get endpoints (service URLs)
                         if (status.endpoints && status.endpoints.length > 0) {
                             serviceUrl = status.endpoints[0].url;
-                            console.log(`[Launch] Service URL: ${serviceUrl}`);
                         }
 
                         // Get job addresses
@@ -583,45 +573,14 @@ export class NosanaService {
                                 console.log(`[Launch] Active job: ${jobAddress}`);
                             }
                         } catch (e) {
-                            console.warn(`[Launch] Could not fetch jobs for deployment:`, e);
+                            console.warn(`[Launch] Could not fetch jobs for deployment`);
                         }
 
                         break;
                     }
 
                     if (status.status === 'ERROR' || status.status === 'STOPPED') {
-                        // Nosana's deployment response does not carry an
-                        // error field when status=ERROR — most ERROR
-                        // transitions actually mean "scheduler couldn't
-                        // assign any matching node within the time budget."
-                        // Log the full object so future debugging has the
-                        // raw shape; surface the most likely cause + any
-                        // diagnostic fields the API does return.
-                        console.error(`[Launch] Deployment ${deploymentId} ERROR — full response:`, JSON.stringify(status));
-                        const sAny = status as any;
-                        let detail = `status=${status.status}`;
-                        detail += ` (active_jobs=${sAny.active_jobs ?? '?'}, no node assigned — likely no online node operators in market ${marketAddress})`;
-                        if (sAny.error) detail += ` error=${typeof sAny.error === 'string' ? sAny.error : JSON.stringify(sAny.error)}`;
-                        if (sAny.reason) detail += ` reason=${sAny.reason}`;
-                        if (sAny.last_status_message) detail += ` last_status_message=${sAny.last_status_message}`;
-                        try {
-                            const jobs = await this.getDeploymentJobs(deploymentId);
-                            if (jobs.jobs && jobs.jobs.length > 0) {
-                                const j = jobs.jobs[0];
-                                detail += ` job=${j.job} job_state=${j.state}`;
-                                try {
-                                    const jobDetail = await this.getDeploymentJob(deploymentId, j.job);
-                                    const jr: any = jobDetail.jobResult;
-                                    if (jr) {
-                                        detail += ` jobResult=${typeof jr === 'string' ? jr : JSON.stringify(jr)}`;
-                                    }
-                                    if (jobDetail.jobStatus) {
-                                        detail += ` jobStatus=${jobDetail.jobStatus}`;
-                                    }
-                                } catch {/* best-effort */}
-                            }
-                        } catch {/* best-effort */}
-                        throw new Error(`Deployment ${deploymentId} failed: ${detail}`);
+                        throw new Error(`Deployment ${deploymentId} failed with status ${status.status}`);
                     }
 
                     if (status.status === 'INSUFFICIENT_FUNDS') {
@@ -724,8 +683,8 @@ export class NosanaService {
                 serviceUrl: serviceUrl,
             };
         } catch (error: any) {
-            console.error("Launch Error:", error);
-            throw new Error(`Nosana SDK Error: ${error.message}`);
+            console.error("Launch Error");
+            throw new Error("Nosana SDK request failed");
         }
     }
 
@@ -749,7 +708,7 @@ export class NosanaService {
                     return;
                 }
             } catch (e: any) {
-                console.debug(`[Confidential] Retry poll error for job ${jobAddress}: ${e.message || 'unknown error'}`);
+                console.debug(`[Confidential] Retry poll error for job ${jobAddress}`);
             }
             // Increase polling interval to 3s to reduce load
             await new Promise(r => setTimeout(r, 3000));
@@ -762,7 +721,6 @@ export class NosanaService {
 
         try {
             let fetchHeaders: any = { 'Content-Type': 'application/json' };
-            let walletAddress: string | undefined;
 
             if (this.authMode === 'api' && deploymentUuid) {
                 // Use external signature endpoint directly for API key auth
@@ -770,8 +728,6 @@ export class NosanaService {
                 const apiAuth = await this.generateExternalSignatureAuth(deploymentUuid);
                 fetchHeaders['Authorization'] = apiAuth.header;
                 fetchHeaders['x-user-id'] = apiAuth.userAddress; // Node needs this to verify signature
-                walletAddress = apiAuth.userAddress;
-                console.log(`[Confidential] Got API auth header for deployment: ${deploymentUuid} (owner: ${walletAddress})`);
             } else {
                 const headers = await this.client.authorization.generateHeaders(dummyIpfsHash, { includeTime: true } as any);
                 headers.forEach((value, key) => { fetchHeaders[key] = value; });
@@ -781,17 +737,15 @@ export class NosanaService {
             const canonicalJobAddress = job.address.toString();
             const nodeUrl = `https://${job.node}.${domain}/job/${canonicalJobAddress}/job-definition`;
 
-            console.log(`[Confidential] Posting definition to ${nodeUrl}...`);
-
             const sendDef = async (headers: any) => {
                 const response = await fetch(nodeUrl, {
+                    redirect: "error",
                     method: "POST",
                     headers,
                     body: JSON.stringify(realJobDefinition)
                 });
                 if (!response.ok) {
-                    const text = await response.text();
-                    throw { status: response.status, message: text };
+                    throw { status: response.status };
                 }
                 return response;
             };
@@ -800,7 +754,7 @@ export class NosanaService {
                 await sendDef(fetchHeaders);
             } catch (e: any) {
                 if (e.status >= 400 && e.status < 500) {
-                    console.warn(`[Confidential] Node rejected definition (${e.status} - ${e.message}), retrying in 5s...`);
+                    console.warn(`[Confidential] Node rejected definition (${e.status}), retrying in 5s...`);
                     await new Promise(r => setTimeout(r, 5000));
 
                     // Regenerate headers - clear cache to force fresh signature
@@ -826,7 +780,6 @@ export class NosanaService {
                 if (services && services.length > 0) {
                     const domain = process.env.NOSANA_INGRESS_DOMAIN || "node.k8s.prd.nos.ci";
                     const serviceUrl = `https://${services[0].hash}.${domain}`;
-                    console.log(`[Confidential] Resolved Service URL from secret definition: ${serviceUrl}`);
 
                     const depInfo = this.findDeploymentByJobAddress(jobAddress);
                     if (depInfo) {
@@ -834,11 +787,11 @@ export class NosanaService {
                     }
                 }
             } catch (err) {
-                console.error(`[Confidential] Failed to resolve service URL from definition:`, err);
+                console.error(`[Confidential] Failed to resolve service URL from definition`);
             }
 
         } catch (e: any) {
-            console.error(`[Confidential] Failed to send definition to node:`, e.message || e);
+            console.error(`[Confidential] Failed to send definition to node`);
         }
     }
     private async sendAuditLog(event: {
@@ -857,16 +810,9 @@ export class NosanaService {
         };
 
         try {
-            await fetch(`${apiGatewayUrl}/audit/internal/log`, {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/json",
-                    "X-Internal-API-Key": process.env.INTERNAL_API_KEY || "dev-internal-key"
-                },
-                body: JSON.stringify(payload),
-            });
+            await internalRequest(`${apiGatewayUrl}/audit/internal/log`, payload);
         } catch (err) {
-            console.error(`[audit] Failed to send audit log for ${event.action}:`, err);
+            console.error(`[audit] Failed to send audit log for ${event.action}`);
         }
     }
 
@@ -908,7 +854,7 @@ export class NosanaService {
                     return { status: "stopped", deploymentId, deploymentStatus: result.status };
                 } catch (depError: any) {
                     // Fallback: If deployment-level stop fails, try job-level stop
-                    console.warn(`[API] Deployment-level stop failed, trying job-level stop: ${depError.message}`);
+                    console.warn(`[API] Deployment-level stop failed, trying job-level stop`);
                     const result = await this.apiRequest<{ tx: string; job: string; delisted: boolean }>(
                         `/jobs/${jobOrDeploymentId}/stop`,
                         { method: 'POST' }
@@ -940,14 +886,14 @@ export class NosanaService {
                 return { status: "stopped", txSignature: signature };
             }
         } catch (error: any) {
-            console.error("Stop Failed:", error);
+            console.error("Stop Failed");
             this.sendAuditLog({
                 action: "STOP_FAILED",
                 jobAddress: jobOrDeploymentId,
                 status: "error",
-                details: { error: error.message }
+                details: { error: "Provider request failed" }
             });
-            throw new Error(`Stop Error: ${error.message}`);
+            throw new Error("Could not stop job");
         }
     }
 
@@ -992,7 +938,7 @@ export class NosanaService {
                     return { status: "success", deploymentId, timeout: result.timeout };
                 } catch (depError: any) {
                     // Fallback to job-level extend
-                    console.warn(`[API] Deployment timeout update failed, trying job-level extend: ${depError.message}`);
+                    console.warn(`[API] Deployment timeout update failed, trying job-level extend`);
                     const result = await this.apiRequest<{ tx: string; job: string; credits: { costUSD: number; creditsUsed: number; reservationId: string } }>(
                         `/jobs/${jobOrDeploymentId}/extend`,
                         {
@@ -1021,14 +967,14 @@ export class NosanaService {
                 return { status: "success", jobAddress: jobOrDeploymentId, txSignature: signature };
             }
         } catch (error: any) {
-            console.error("Extend Error:", error);
+            console.error("Extend Error");
             this.sendAuditLog({
                 action: "EXTEND_FAILED",
                 jobAddress: jobOrDeploymentId,
                 status: "error",
-                details: { duration, error: error.message }
+                details: { duration, error: "Provider request failed" }
             });
-            throw new Error(`Nosana SDK Error: ${error.message}`);
+            throw new Error("Nosana SDK request failed");
         }
     }
 
@@ -1093,15 +1039,15 @@ export class NosanaService {
                                         nodeAddress = jobDetail.node;
                                         console.log(`[getJob] Found node: ${nodeAddress}`);
                                     }
-                                } catch (err) { 
-                                    console.log(`[getJob] Could not get job detail:`, err);
+                                } catch (err) {
+                                    console.log(`[getJob] Could not get job detail`);
                                 }
                             } else {
                                 console.log(`[getJob] No running jobs found for deployment ${idToQuery}`);
                             }
                         } catch (e) {
                             // Jobs might not be available yet
-                            console.log(`[getJob] Could not get deployment jobs:`, e);
+                            console.log(`[getJob] Could not get deployment jobs`);
                         }
 
                         // Map deployment status to a job-like state for backward compat
@@ -1138,7 +1084,7 @@ export class NosanaService {
                     } catch (depError: any) {
                         // Suppress expected 401/404 errors during fallback to avoid console noise
                         if (!depError.message?.includes('401') && !depError.message?.includes('404')) {
-                            console.warn(`[getJob] Deployment query failed for ${idToQuery}: ${depError.message}`);
+                            console.warn(`[getJob] Deployment query failed for ${idToQuery}`);
                         }
                     }
                 }
@@ -1195,7 +1141,7 @@ export class NosanaService {
                         }
                     }
                 } catch (e) {
-                    console.error("Failed to resolve service URL:", e);
+                    console.error("Failed to resolve service URL");
                 }
             }
 
@@ -1213,7 +1159,7 @@ export class NosanaService {
                 endpoints: [],
             };
         } catch (error: any) {
-            throw new Error(`Get Job Error: ${error.message}`);
+            throw new Error("Could not retrieve job");
         }
     }
 
@@ -1264,8 +1210,8 @@ export class NosanaService {
                 console.log(`[Confidential] IPFS fetch failed. Attempting direct node retrieval for ${jobAddress}...`);
                 return this.retrieveConfidentialResults(jobAddress);
             }
-            console.error("Get Logs Error:", error);
-            throw new Error(`Get Logs Error: ${error.message}`);
+            console.error("Get Logs Error");
+            throw new Error("Could not retrieve job logs");
         }
     }
 
@@ -1302,22 +1248,22 @@ export class NosanaService {
                 const domain = process.env.NOSANA_INGRESS_DOMAIN || "node.k8s.prd.nos.ci";
                 const nodeUrl = `https://${job.node}.${domain}/job/${jobAddress}/results`;
 
-                console.log(`[Confidential] Fetching results from ${nodeUrl}...`);
                 const response = await fetch(nodeUrl, {
+                    redirect: "error",
                     method: "GET",
                     headers: fetchHeaders
                 });
 
                 if (!response.ok) {
-                    throw new Error(`Node rejected result fetch: ${response.status} ${await response.text()}`);
+                    throw new Error(`Node rejected result fetch: ${response.status}`);
                 }
 
                 const results = await response.json();
                 return { status: "completed", isConfidential: true, result: results };
             }
         } catch (e: any) {
-            console.error(`[Confidential] Failed to retrieve results:`, e);
-            return { status: "error", logs: [`Failed to retrieve confidential results: ${e.message}`] };
+            console.error(`[Confidential] Failed to retrieve results`);
+            return { status: "error", logs: ["Failed to retrieve confidential results"] };
         }
     }
 
@@ -1341,7 +1287,7 @@ export class NosanaService {
                     address: "API_ACCOUNT"
                 };
             } catch (error: any) {
-                console.error('[API] Failed to get balance:', error.message);
+                console.error('[API] Failed to get balance:');
                 try {
                     const balance = await this.client.api.credits.balance();
                     return {
@@ -1365,8 +1311,7 @@ export class NosanaService {
 
     async recoverJobs(credentialName?: string) {
         if (this.authMode === 'api') {
-            const displayCred = credentialName || "default";
-            console.log(`[Recovery] Attempting to recover deployments for API mode (Credential: ${displayCred})...`);
+            console.log(`[Recovery] Attempting to recover deployments for API mode...`);
             try {
                 // Use the deployments list endpoint to find running deployments
                 try {
@@ -1399,20 +1344,13 @@ export class NosanaService {
                             // If job definition is missing, try to fetch it from the internal Orchestrator database
                             if (!recoveredJobDefinition) {
                                 try {
-                                    const orchResp = await fetch(`${orchestratorUrl}/deployment/status/${dep.id}`, {
-                                        headers: {
-                                            "X-Internal-API-Key": process.env.INTERNAL_API_KEY || "dev-internal-key"
-                                        }
-                                    });
-                                    if (orchResp.ok) {
-                                        const orchData = await orchResp.json();
-                                        if (orchData.configuration) {
-                                            recoveredJobDefinition = orchData.configuration;
-                                            console.log(`[Recovery] Successfully retrieved local configuration for deployment ${dep.id} from orchestrator.`);
-                                        }
+                                    const orchResp = await internalRequest(`${orchestratorUrl}/deployment/status/${dep.id}`);
+                                    const orchData = await orchResp.json();
+                                    if (orchData.configuration) {
+                                        recoveredJobDefinition = orchData.configuration;
                                     }
                                 } catch (e) {
-                                    console.warn(`[Recovery] Failed to reach orchestrator to fetch job definition for ${dep.id}:`, e);
+                                    console.warn(`[Recovery] Failed to reach orchestrator to fetch job definition for ${dep.id}`);
                                 }
                             }
 
@@ -1429,7 +1367,7 @@ export class NosanaService {
                         }
                     }
                 } catch (e: any) {
-                    console.warn(`[Recovery] Could not list deployments for ${displayCred}: ${e.message}`);
+                    console.warn(`[Recovery] Could not list deployments`);
                 }
 
                 // Also check any cached watched deployments
@@ -1443,13 +1381,13 @@ export class NosanaService {
                             this.watchedDeployments.delete(depId);
                         }
                     } catch (e: any) {
-                        console.warn(`[Recovery] Could not check deployment ${depId}:`, e.message || e);
+                        console.warn(`[Recovery] Could not check deployment ${depId}`);
                     }
                 }
 
-                console.log(`[Recovery] API mode recovery complete for ${displayCred}`);
+                console.log(`[Recovery] API mode recovery complete`);
             } catch (e: any) {
-                console.error(`[Recovery] Failed to recover deployments for ${displayCred}:`, e);
+                console.error(`[Recovery] Failed to recover deployments`);
             }
             return;
         }
@@ -1473,7 +1411,7 @@ export class NosanaService {
                 }
             }
         } catch (e: any) {
-            console.error("Failed to recover jobs:", e);
+            console.error("Failed to recover jobs");
         }
     }
 
@@ -1531,7 +1469,7 @@ export class NosanaService {
             details: { resources, strategy: depInfo.strategy }
         });
 
-        while (true) {
+        while (!this.retired) {
             try {
                 const currentTime = Date.now();
                 const currentDepInfo = this.watchedDeployments.get(deploymentId);
@@ -1546,7 +1484,7 @@ export class NosanaService {
                 try {
                     deployment = await this.getDeployment(deploymentId);
                 } catch (e: any) {
-                    console.error(`[watchdog] Failed to get deployment ${deploymentId}: ${e.message}`);
+                    console.error(`[watchdog] Failed to get deployment ${deploymentId}`);
                     await new Promise((r) => setTimeout(r, 60000));
                     continue;
                 }
@@ -1592,14 +1530,10 @@ export class NosanaService {
                                 state: "ready",
                                 expose_url: currentDepInfo.serviceUrl,
                             };
-                            await fetch(`${orchestratorUrl}/inventory/heartbeat`, {
-                                method: "POST",
-                                headers: { "Content-Type": "application/json", "X-Internal-API-Key": process.env.INTERNAL_API_KEY || "dev-internal-key" },
-                                body: JSON.stringify(payload),
-                            });
+                            await internalRequest(`${orchestratorUrl}/inventory/heartbeat`, payload);
                             lastHeartbeat = currentTime;
                         } catch (err) {
-                            console.error(`[heartbeat] Failed to send heartbeat for ${deploymentId}:`, err);
+                            console.error(`[heartbeat] Failed to send heartbeat for ${deploymentId}`);
                         }
                     }
                 }
@@ -1650,11 +1584,7 @@ export class NosanaService {
                                 health_score: 0,
                                 state: "failed",
                             };
-                            await fetch(`${orchestratorUrl}/inventory/heartbeat`, {
-                                method: "POST",
-                                headers: { "Content-Type": "application/json", "X-Internal-API-Key": process.env.INTERNAL_API_KEY || "dev-internal-key" },
-                                body: JSON.stringify(payload),
-                            });
+                            await internalRequest(`${orchestratorUrl}/inventory/heartbeat`, payload);
                         } catch (err) { }
                     } else if (shouldRedeploy) {
                         console.log(`[auto-redeploy] Attempting redeploy for ${deploymentId}...`);
@@ -1670,6 +1600,7 @@ export class NosanaService {
                                     await new Promise(r => setTimeout(r, retryCount * 15000));
                                 }
 
+                                if (this.retired || currentDepInfo.userStopped) return;
                                 const newResult = await this.launchJob(
                                     currentDepInfo.jobDefinition,
                                     currentDepInfo.marketAddress,
@@ -1690,11 +1621,7 @@ export class NosanaService {
                                         health_score: 50,
                                         state: "provisioning",
                                     };
-                                    await fetch(`${orchestratorUrl}/inventory/heartbeat`, {
-                                        method: "POST",
-                                        headers: { "Content-Type": "application/json", "X-Internal-API-Key": process.env.INTERNAL_API_KEY || "dev-internal-key" },
-                                        body: JSON.stringify(updatePayload),
-                                    });
+                                    await internalRequest(`${orchestratorUrl}/inventory/heartbeat`, updatePayload);
                                 } catch (err) { }
 
                                 this.watchDeployment(newDeploymentId, orchestratorUrl, {
@@ -1711,7 +1638,7 @@ export class NosanaService {
                                 console.log(`[auto-redeploy] Successfully redeployed ${deploymentId} to ${newDeploymentId}`);
                             } catch (redeployErr: any) {
                                 retryCount++;
-                                console.error(`[auto-redeploy] Failed attempt ${retryCount}/${maxRetries} for ${deploymentId}:`, redeployErr.message);
+                                console.error(`[auto-redeploy] Failed attempt ${retryCount}/${maxRetries} for ${deploymentId}`);
 
                                 // Keep sending provisioning heartbeats to prevent orchestrator from marking it FAILED
                                 try {
@@ -1724,13 +1651,9 @@ export class NosanaService {
                                         ram_gb_allocated: 0,
                                         health_score: 10,
                                         state: "provisioning", // Keeps it alive in the database
-                                        error_message: `Redeploy failed, retrying (${retryCount}/${maxRetries}): ${redeployErr.message}`
+                                        error_message: `Redeploy failed, retrying (${retryCount}/${maxRetries})`
                                     };
-                                    await fetch(`${orchestratorUrl}/inventory/heartbeat`, {
-                                        method: "POST",
-                                        headers: { "Content-Type": "application/json", "X-Internal-API-Key": process.env.INTERNAL_API_KEY || "dev-internal-key" },
-                                        body: JSON.stringify(payload),
-                                    });
+                                    await internalRequest(`${orchestratorUrl}/inventory/heartbeat`, payload);
                                 } catch (err) { }
                             }
                         }
@@ -1748,11 +1671,7 @@ export class NosanaService {
                                     health_score: 0,
                                     state: "failed",
                                 };
-                                await fetch(`${orchestratorUrl}/inventory/heartbeat`, {
-                                    method: "POST",
-                                    headers: { "Content-Type": "application/json", "X-Internal-API-Key": process.env.INTERNAL_API_KEY || "dev-internal-key" },
-                                    body: JSON.stringify(payload),
-                                });
+                                await internalRequest(`${orchestratorUrl}/inventory/heartbeat`, payload);
                             } catch (err) { }
                         }
                     }
@@ -1772,11 +1691,7 @@ export class NosanaService {
                                 health_score: 0,
                                 state: "terminated",
                             };
-                            await fetch(`${orchestratorUrl}/inventory/heartbeat`, {
-                                method: "POST",
-                                headers: { "Content-Type": "application/json", "X-Internal-API-Key": process.env.INTERNAL_API_KEY || "dev-internal-key" },
-                                body: JSON.stringify(payload),
-                            });
+                            await internalRequest(`${orchestratorUrl}/inventory/heartbeat`, payload);
                         } catch (err) { }
                     }
 
@@ -1785,7 +1700,7 @@ export class NosanaService {
                 }
 
             } catch (error) {
-                console.error(`[watchdog] Error loop ${deploymentId}:`, error);
+                console.error(`[watchdog] Error loop ${deploymentId}`);
             }
 
             await new Promise((r) => setTimeout(r, 60000));
@@ -1856,7 +1771,7 @@ export class NosanaService {
 
         console.log(`[watchdog] Started watching job: ${jobAddress}`);
 
-        while (true) {
+        while (!this.retired) {
             try {
                 const currentTime = Date.now();
                 const job = await this.getJob(jobAddress);
@@ -1886,14 +1801,10 @@ export class NosanaService {
                                 state: "ready",
                                 expose_url: job.serviceUrl,
                             };
-                            await fetch(`${orchestratorUrl}/inventory/heartbeat`, {
-                                method: "POST",
-                                headers: { "Content-Type": "application/json", "X-Internal-API-Key": process.env.INTERNAL_API_KEY || "dev-internal-key" },
-                                body: JSON.stringify(payload),
-                            });
+                            await internalRequest(`${orchestratorUrl}/inventory/heartbeat`, payload);
                             lastHeartbeat = currentTime;
                         } catch (err) {
-                            console.error(`[heartbeat] Failed for ${jobAddress}:`, err);
+                            console.error(`[heartbeat] Failed for ${jobAddress}`);
                         }
                     }
                 }
@@ -1944,13 +1855,9 @@ export class NosanaService {
                                 health_score: 0,
                                 state: "failed",
                             };
-                            await fetch(`${orchestratorUrl}/inventory/heartbeat`, {
-                                method: "POST",
-                                headers: { "Content-Type": "application/json", "X-Internal-API-Key": process.env.INTERNAL_API_KEY || "dev-internal-key" },
-                                body: JSON.stringify(payload),
-                            });
+                            await internalRequest(`${orchestratorUrl}/inventory/heartbeat`, payload);
                         } catch (err: any) {
-                            console.error(`[heartbeat] Failed to send failed heartbeat for short-lived job ${jobAddress}:`, err.message || err);
+                            console.error(`[heartbeat] Failed to send failed heartbeat for short-lived job ${jobAddress}`);
                         }
                     } else if (shouldRedeploy && redeployAttempt < MAX_WALLET_REDEPLOY_RETRIES) {
                         console.log(`[auto-redeploy] Attempting redeploy for ${jobAddress} (attempt ${redeployAttempt + 1}/${MAX_WALLET_REDEPLOY_RETRIES})...`);
@@ -1972,13 +1879,9 @@ export class NosanaService {
                                     health_score: 50,
                                     state: "provisioning",
                                 };
-                                await fetch(`${orchestratorUrl}/inventory/heartbeat`, {
-                                    method: "POST",
-                                    headers: { "Content-Type": "application/json", "X-Internal-API-Key": process.env.INTERNAL_API_KEY || "dev-internal-key" },
-                                    body: JSON.stringify(updatePayload),
-                                });
+                                await internalRequest(`${orchestratorUrl}/inventory/heartbeat`, updatePayload);
                             } catch (err: any) {
-                                console.error(`[heartbeat] Failed to send provisioning heartbeat for redeployed job ${newJob.jobAddress}:`, err.message || err);
+                                console.error(`[heartbeat] Failed to send provisioning heartbeat for redeployed job ${newJob.jobAddress}`);
                             }
 
                             this.watchJob(newJob.jobAddress, orchestratorUrl, {
@@ -1991,7 +1894,7 @@ export class NosanaService {
                             });
                             redeploySuccess = true;
                         } catch (redeployErr: any) {
-                            console.error(`[auto-redeploy] Failed:`, redeployErr);
+                            console.error(`[auto-redeploy] Failed`);
                             try {
                                 const payload = {
                                     provider: "nosana",
@@ -2002,13 +1905,9 @@ export class NosanaService {
                                     health_score: 0,
                                     state: "failed",
                                 };
-                                await fetch(`${orchestratorUrl}/inventory/heartbeat`, {
-                                    method: "POST",
-                                    headers: { "Content-Type": "application/json", "X-Internal-API-Key": process.env.INTERNAL_API_KEY || "dev-internal-key" },
-                                    body: JSON.stringify(payload),
-                                });
+                                await internalRequest(`${orchestratorUrl}/inventory/heartbeat`, payload);
                             } catch (err: any) {
-                                console.error(`[heartbeat] Failed to send failed heartbeat after redeploy error for ${jobAddress}:`, err.message || err);
+                                console.error(`[heartbeat] Failed to send failed heartbeat after redeploy error for ${jobAddress}`);
                             }
                         }
                     }
@@ -2025,13 +1924,9 @@ export class NosanaService {
                                 health_score: 0,
                                 state: "terminated",
                             };
-                            await fetch(`${orchestratorUrl}/inventory/heartbeat`, {
-                                method: "POST",
-                                headers: { "Content-Type": "application/json", "X-Internal-API-Key": process.env.INTERNAL_API_KEY || "dev-internal-key" },
-                                body: JSON.stringify(payload),
-                            });
+                            await internalRequest(`${orchestratorUrl}/inventory/heartbeat`, payload);
                         } catch (err: any) {
-                            console.error(`[heartbeat] Failed to send terminated heartbeat for ${jobAddress}:`, err.message || err);
+                            console.error(`[heartbeat] Failed to send terminated heartbeat for ${jobAddress}`);
                         }
                     }
 
@@ -2040,26 +1935,21 @@ export class NosanaService {
                 }
 
             } catch (error) {
-                console.error(`[watchdog] Error loop ${jobAddress}:`, error);
+                console.error(`[watchdog] Error loop ${jobAddress}`);
             }
 
             await new Promise((r) => setTimeout(r, 60000));
         }
     }
 
-    private startWatchdogSummary() {
-        if (this.summaryInterval) {
-            setInterval(() => {
-                this.logWatchdogSummary();
-            }, this.summaryInterval);
+    // Removed or replaced credentials must not trigger paid redeployments.
+    retire() {
+        this.retired = true;
+        this.cachedApiAuth = null;
+        for (const deployment of this.watchedDeployments.values()) {
+            deployment.userStopped = true;
         }
-    }
-
-    private logWatchdogSummary() {
-        const total = this.watchedDeployments.size;
-        if (total > 0) {
-            console.log(`[watchdog-summary] Currently watching ${total} deployments.`);
-        }
+        this.watchedDeployments.clear();
     }
 
     /**
@@ -2089,36 +1979,5 @@ export class NosanaService {
             }
         }
         return false;
-    }
-
-    /**
-     * Get all watched deployment IDs that use a specific credential.
-     */
-    getWatchedJobsByCredential(credentialName: string): string[] {
-        const ids: string[] = [];
-        for (const [depId, depInfo] of this.watchedDeployments.entries()) {
-            if (depInfo.credentialName === credentialName) {
-                ids.push(depId);
-            }
-        }
-        return ids;
-    }
-
-    /**
-     * Get all watched deployment IDs.
-     */
-    getAllWatchedJobs(): string[] {
-        return Array.from(this.watchedDeployments.keys());
-    }
-
-    /**
-     * Mark a deployment as user-stopped to prevent auto-redeploy.
-     */
-    markJobForNoRedeploy(jobOrDeploymentId: string): void {
-        const depInfo = this.watchedDeployments.get(jobOrDeploymentId) || this.findDeploymentByJobAddress(jobOrDeploymentId);
-        if (depInfo) {
-            depInfo.userStopped = true;
-            console.log(`[watchdog] Deployment ${depInfo.deploymentId} marked to skip auto-redeploy`);
-        }
     }
 }

@@ -11,11 +11,13 @@ from orchestration.provisioning.engine.base import (
     PricingModel,
     ProviderCapabilities,
 )
-from providers.nosana.job_builder import (
+from .job_builder import (
     build_job_definition,
     create_training_job,
 )
+from common.service_ports import depin_sidecar_url
 from orchestration.config import settings
+from .companion import COMPANION as NOSANA_COMPANION
 from orchestration.models.model_deployment.preflight import fetch_native_max_len
 
 logger = logging.getLogger(__name__)
@@ -76,9 +78,9 @@ internal_headers = {
 
 
 # Configuration with defaults
-NOSANA_SIDECAR_URL = settings.nosana_sidecar_url
-NOSANA_DISCOVERY_URL = getattr(
-    settings, "nosana_discovery_url", "https://dashboard.k8s.prd.nos.ci/api/markets"
+NOSANA_SIDECAR_URL = depin_sidecar_url()
+NOSANA_DISCOVERY_URL = os.getenv(
+    "NOSANA_DISCOVERY_URL", "https://dashboard.k8s.prd.nos.ci/api/markets"
 )
 
 
@@ -110,8 +112,9 @@ class NosanaAdapter(ProviderAdapter):
     - metadata["api_key"]  = Optional API key for Caddy auth (auto-generated if not provided)
     """
 
+    COMPANION = NOSANA_COMPANION
     DISPLAY_NAME = "Nosana"
-    DESCRIPTION = "Deploy a job through the DePIN sidecar."
+    DESCRIPTION = "Run a model on a Nosana GPU."
     POOL_MODE = "direct"
     CREDENTIAL_MODE = "managed"
     ADAPTER_TYPE = AdapterType.DEPIN
@@ -432,6 +435,7 @@ class NosanaAdapter(ProviderAdapter):
                     f"{NOSANA_SIDECAR_URL}/nosana/jobs/launch",
                     json=payload,
                     headers=internal_headers,
+                    allow_redirects=False,
                     timeout=aiohttp.ClientTimeout(total=60),
                 ) as resp:
                     if resp.status != 200:
@@ -488,6 +492,7 @@ class NosanaAdapter(ProviderAdapter):
                         f"{NOSANA_SIDECAR_URL}/nosana/jobs/{provider_instance_id}",
                         params=params,
                         headers=internal_headers,
+                        allow_redirects=False,
                         timeout=aiohttp.ClientTimeout(total=30),
                     ) as resp:
                         if resp.status == 200:
@@ -541,6 +546,7 @@ class NosanaAdapter(ProviderAdapter):
                     f"{NOSANA_SIDECAR_URL}/nosana/jobs/{provider_instance_id}",
                     params=params,
                     headers=internal_headers,
+                    allow_redirects=False,
                     timeout=aiohttp.ClientTimeout(total=30),
                 ) as resp:
                     if resp.status != 200:
@@ -575,6 +581,7 @@ class NosanaAdapter(ProviderAdapter):
                     f"{NOSANA_SIDECAR_URL}/nosana/jobs/{provider_instance_id}",
                     params=params,
                     headers=internal_headers,
+                    allow_redirects=False,
                     timeout=aiohttp.ClientTimeout(total=30),
                 ) as resp:
                     if resp.status != 200:
@@ -613,6 +620,7 @@ class NosanaAdapter(ProviderAdapter):
                     f"{NOSANA_SIDECAR_URL}/nosana/jobs/stop",
                     json=payload,
                     headers=internal_headers,
+                    allow_redirects=False,
                     timeout=aiohttp.ClientTimeout(total=30),
                 )
         except Exception:
@@ -636,6 +644,7 @@ class NosanaAdapter(ProviderAdapter):
                     f"{NOSANA_SIDECAR_URL}/nosana/jobs/{provider_instance_id}/logs",
                     params=params,
                     headers=internal_headers,
+                    allow_redirects=False,
                     timeout=aiohttp.ClientTimeout(total=30),
                 ) as resp:
                     if resp.status == 200:
@@ -657,6 +666,7 @@ class NosanaAdapter(ProviderAdapter):
                     f"{NOSANA_SIDECAR_URL}/nosana/jobs/{provider_instance_id}",
                     params=params,
                     headers=internal_headers,
+                    allow_redirects=False,
                     timeout=aiohttp.ClientTimeout(total=30),
                 ) as resp:
                     if resp.status == 200:
@@ -701,6 +711,7 @@ class NosanaAdapter(ProviderAdapter):
                     f"{NOSANA_SIDECAR_URL}/nosana/jobs/{provider_instance_id}",
                     params=params,
                     headers=internal_headers,
+                    allow_redirects=False,
                     timeout=aiohttp.ClientTimeout(total=30),
                 ) as resp:
                     if resp.status != 200:

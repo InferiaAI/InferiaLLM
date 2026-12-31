@@ -1,6 +1,6 @@
 import pytest
-from providers.nosana.nosana_adapter import _diffusion_job_overrides
-from providers.nosana.job_builder import create_inferia_diffusion_job, build_job_definition
+from inferia_nosana.nosana_adapter import _diffusion_job_overrides
+from inferia_nosana.job_builder import create_inferia_diffusion_job, build_job_definition
 
 
 @pytest.fixture(autouse=True)

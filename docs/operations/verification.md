@@ -1,5 +1,11 @@
 # Release verification
 
+For a particular build, start with its [release](https://github.com/InferiaAI/InferiaLLM/releases) and [checks](https://github.com/InferiaAI/InferiaLLM/actions/workflows/test.yml). Match the release commit to the console and worker. The Python package uses `0.2.0b1` for `v0.2.0-beta.1`. The optional plugin wheels require the same core version.
+
+The current checks cover Python 3.12 and 3.15, the minimum core install on 3.11, PostgreSQL 15 and 19 startup and restart, and simulated inference. The Qwen4 checks validate the Compose configuration without downloading the model. Run the [example](../../README.md#deploy-qwen4-on-one-gpu) on the target GPU before quoting throughput or opening access.
+
+## Earlier local checks
+
 Local checks on 31 December 2026, starting from InferiaLLM commit `2f04b580`. These results describe the working tree on the test host. They are not a customer capacity commitment, a security certification or a record of a live rollout.
 
 | Area | Result | What remains |

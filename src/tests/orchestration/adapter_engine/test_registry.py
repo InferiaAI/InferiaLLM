@@ -9,7 +9,7 @@ from orchestration.provisioning.engine.registry import (
     provider_prefers_origin_model_fetch,
     _deprovision_direct_node,
 )
-from providers.nosana.nosana_adapter import NosanaAdapter
+from inferia_nosana.nosana_adapter import NosanaAdapter
 from providers.pulumi.pulumi_aws_adapter import (
     PulumiAWSAdapter,
 )

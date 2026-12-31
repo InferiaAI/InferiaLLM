@@ -56,6 +56,12 @@ def test_postgres_releases_share_the_original_named_volume(render):
         assert mount["target"] == db["environment"]["PGDATA"] == "/var/lib/postgresql/data"
 
 
+def test_setup_keeps_the_optional_qwen4_service(render):
+    stack = render("COMPOSE_FILE=docker-compose.yml:deploy/compose.qwen4.yaml\n")
+    assert "qwen4" in stack
+    assert stack["app"]["environment"]["UPSTREAM_ALLOWED_INTERNAL_HOSTS"] == "qwen4"
+
+
 def test_core_mounts_only_read_only_recipes(render):
     services = render()
     assert set(services) == {"postgres", "redis", "app"}
@@ -81,7 +87,7 @@ def test_core_mounts_only_read_only_recipes(render):
     assert app["build"]["args"] == {
         "INFERIA_BUILD_PLUGINS": "",
         "INFERIA_BUILD_EXTRAS": "",
-        "INFERIA_WITH_DEPIN": "0",
+        "INFERIA_WITH_NOSANA": "0",
     }
 
 
@@ -134,6 +140,11 @@ def test_explicit_empty_extensions_survives_interpolation(render):
     assert app["environment"]["INFERIA_EXTENSIONS"] == ""
 
 
+def test_nosana_build_can_override_the_legacy_setting(render):
+    settings = "INFERIA_WITH_DEPIN=1\nINFERIA_WITH_NOSANA=0\n"
+    assert render(settings)["app"]["build"]["args"]["INFERIA_WITH_NOSANA"] == "0"
+
+
 def test_build_and_runtime_selections_are_independent(render, tmp_path):
     keys = tmp_path / "public-keys"
     keys.touch()
@@ -152,7 +163,7 @@ def test_build_and_runtime_selections_are_independent(render, tmp_path):
     assert app["build"]["args"] == {
         "INFERIA_BUILD_EXTRAS": "k8s,aws",
         "INFERIA_BUILD_PLUGINS": "hosted,managed-endpoints",
-        "INFERIA_WITH_DEPIN": "1",
+        "INFERIA_WITH_NOSANA": "1",
     }
     assert app["environment"]["INFERIA_COMPUTE_PROVIDERS"] == "worker,managed,aws"
     assert app["environment"]["INFERIA_EXTENSIONS"] == "hosted"

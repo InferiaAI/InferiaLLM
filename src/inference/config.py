@@ -5,6 +5,7 @@ Configuration for Inference Gateway.
 from typing import Any, Optional
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from common.version import APP_VERSION
 
 
 class Settings(BaseSettings):
@@ -29,7 +30,7 @@ class Settings(BaseSettings):
 
     # Application Settings
     app_name: str = "InferiaLLM Inference Gateway"
-    app_version: str = "0.1.0"
+    app_version: str = APP_VERSION
     environment: str = "development"
 
     # Server Settings

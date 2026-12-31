@@ -16,17 +16,14 @@ python - <<'PY'
 import asyncio
 import os
 from importlib.metadata import entry_points
-from pathlib import Path
 
 import asyncpg
 from cli.init import _require_env
-from orchestration.provisioning.engine.registry import ADAPTER_REGISTRY
 
-if any(cls.CAPABILITIES.requires_sidecar for cls in ADAPTER_REGISTRY.values()):
-    import orchestration
-    sidecar = Path(orchestration.__file__).parent / "services/depin-sidecar/dist/server.js"
-    if not sidecar.is_file():
-        raise SystemExit("Rebuild the image with INFERIA_WITH_DEPIN=1 for the selected provider")
+service = os.getenv("SERVICE_TYPE") or "unified"
+if service in ("unified", "orchestration"):
+    from cli import _orchestration_process_specs
+    _orchestration_process_specs("production", web=service == "unified")
 extensions = os.getenv("INFERIA_EXTENSIONS")
 hosted = extensions is None or "hosted" in (name.strip() for name in extensions.split(","))
 if hosted and os.getenv("INFERIA_HOSTED_ENABLED", "").strip().lower() == "true":

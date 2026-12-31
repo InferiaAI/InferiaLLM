@@ -286,6 +286,21 @@ async def test_unknown_api_path_is_json_error_not_spa(unified_client):
 
 
 @pytest.mark.asyncio
+async def test_services_report_installed_release(unified_client):
+    from importlib.metadata import version
+
+    from orchestration.config import settings as controller
+
+    expected = version("inferiallm")
+    assert controller.app_version == expected
+    for mount in ("/api", "/inf"):
+        health = await unified_client.get(f"{mount}/health")
+        schema = await unified_client.get(f"{mount}/openapi.json")
+        assert health.json()["version"] == expected
+        assert schema.json()["info"]["version"] == expected
+
+
+@pytest.mark.asyncio
 async def test_subapps_reachable(unified_client):
     """/inf and /api dispatch into their sub-apps (route exists, != 404)."""
     assert (await unified_client.get("/inf/v1/models")).status_code != 404

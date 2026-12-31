@@ -20,7 +20,7 @@ from orchestration.v1 import (
     compute_pool_pb2_grpc,
 )
 
-from common.service_ports import orchestration_grpc_addr, depin_sidecar_url
+from common.service_ports import orchestration_grpc_addr
 from orchestration.models.model_deployment.vllm_settings import (
     VLLM_ENGINES,
     invalid_settings,
@@ -100,7 +100,6 @@ def _resolve_postgres_dsn() -> str:
 
 POSTGRES_DSN = _resolve_postgres_dsn()
 GRPC_ADDR = orchestration_grpc_addr("127.0.0.1")
-NOSANA_SIDECAR_URL = depin_sidecar_url(env_var="NOSANA_SIDECAR_URL")
 NOSANA_CLIENT_MANAGER_URL = os.getenv(
     "NOSANA_CLIENT_MANAGER_URL", "https://client-manager.k8s.prd.nosana.com"
 )

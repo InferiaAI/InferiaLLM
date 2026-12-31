@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
-# BuildKit skips the sidecar stages unless explicitly selected.
+# Accept the legacy build argument for existing installations.
 ARG INFERIA_WITH_DEPIN=0
+ARG INFERIA_WITH_NOSANA=${INFERIA_WITH_DEPIN}
 
 FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS dashboard-build
 WORKDIR /dashboard
@@ -9,11 +10,11 @@ RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
 COPY apps/dashboard/ ./
 RUN npm run build && test -s dist/index.html
 
-FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS sidecar-build
+FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS nosana-build
 WORKDIR /sidecar
-COPY src/orchestration/services/depin-sidecar/package*.json ./
+COPY plugins/nosana/inferia_nosana/service/package*.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
-COPY src/orchestration/services/depin-sidecar/ ./
+COPY plugins/nosana/inferia_nosana/service/ ./
 RUN npm run build && npm prune --omit=dev --no-audit --no-fund && test -s dist/server.js
 
 FROM python:3.15-slim-bookworm@sha256:d774b04182cb28e408cc2857045ca7de23fcd4e813e901ea7c7038c0f43c8017 AS python-build
@@ -24,8 +25,11 @@ COPY pyproject.toml uv.lock MANIFEST.in README.md LICENSE ./
 COPY src/ src/
 COPY plugins/hosted/ plugins/hosted/
 COPY plugins/managed-endpoints/ plugins/managed-endpoints/
+COPY plugins/nosana/ plugins/nosana/
 COPY --from=dashboard-build /dashboard/dist/ src/dashboard/
-RUN rm -rf src/orchestration/services/depin-sidecar && touch src/dashboard/__init__.py
+RUN touch src/dashboard/__init__.py
+
+ARG INFERIA_WITH_NOSANA
 
 ARG INFERIA_BUILD_EXTRAS=""
 ARG INFERIA_BUILD_PLUGINS=""
@@ -44,6 +48,11 @@ def select(key, allowed):
 
 extras = select("INFERIA_BUILD_EXTRAS", {"k8s", "aws", "gcp", "azure", "all-providers"})
 plugins = select("INFERIA_BUILD_PLUGINS", {"hosted", "managed-endpoints"})
+with_nosana = os.environ.get("INFERIA_WITH_NOSANA", "0")
+if with_nosana not in {"0", "1"}:
+    raise SystemExit("INFERIA_WITH_NOSANA must be 0 or 1")
+if with_nosana == "1":
+    plugins.append("nosana")
 run = subprocess.check_call
 # Build with the pinned tools, then remove them from the runtime environment.
 run(["uv", "sync", "--locked", "--no-install-workspace", "--only-group", "build"])
@@ -64,6 +73,8 @@ if set(extras) - {"k8s"}:
 PY
 
 FROM python:3.15-slim-bookworm@sha256:d774b04182cb28e408cc2857045ca7de23fcd4e813e901ea7c7038c0f43c8017 AS runtime-0
+LABEL org.opencontainers.image.licenses="Apache-2.0"
+COPY LICENSE /usr/share/doc/inferiallm/LICENSE
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 INFERIA_ENV=container \
     PATH="/opt/inferia/bin:/opt/inferia/pulumi/bin:${PATH}"
 WORKDIR /app
@@ -80,15 +91,15 @@ ENTRYPOINT ["entrypoint.sh"]
 FROM runtime-0 AS runtime-1
 RUN apt-get update && apt-get install -y --no-install-recommends libstdc++6 libatomic1 \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=sidecar-build /usr/local/bin/node /usr/local/bin/node
+COPY --from=nosana-build /usr/local/bin/node /usr/local/bin/node
 RUN node --version
-WORKDIR /opt/inferia/site-packages/orchestration/services/depin-sidecar
-COPY --from=sidecar-build /sidecar/package.json ./
-COPY --from=sidecar-build /sidecar/dist ./dist
-COPY --from=sidecar-build /sidecar/node_modules ./node_modules
+WORKDIR /opt/inferia/site-packages/inferia_nosana/service
+COPY --from=nosana-build /sidecar/package.json ./
+COPY --from=nosana-build /sidecar/dist ./dist
+COPY --from=nosana-build /sidecar/node_modules ./node_modules
 WORKDIR /app
 
-FROM runtime-${INFERIA_WITH_DEPIN} AS runtime
+FROM runtime-${INFERIA_WITH_NOSANA} AS runtime
 USER inferia
 
 FROM runtime AS api-gateway

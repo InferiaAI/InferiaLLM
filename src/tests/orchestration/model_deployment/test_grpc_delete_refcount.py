@@ -233,7 +233,7 @@ async def test_grpc_aws_terminate_routes_through_core_not_deprovision(db_pool):
 
     # Adapter pinned to the real interface so a stray deprovision_node call is a
     # genuine signature-checked AsyncMock we can assert was NOT awaited.
-    from providers.nosana.nosana_adapter import (
+    from inferia_nosana.nosana_adapter import (
         NosanaAdapter,
     )
     # spec=NosanaAdapter is a concrete adapter that DEFINES deprovision_node, so
@@ -289,7 +289,7 @@ async def test_grpc_aws_terminate_with_other_deploy_keeps_node(db_pool):
     controller = AsyncMock(spec=WorkerController)
     worker = _make_worker(db_pool=db_pool, worker_controller=controller)
 
-    from providers.nosana.nosana_adapter import (
+    from inferia_nosana.nosana_adapter import (
         NosanaAdapter,
     )
     # spec=NosanaAdapter is a concrete adapter that DEFINES deprovision_node, so
@@ -343,7 +343,7 @@ async def test_grpc_reconciler_providers_never_deprovision(db_pool, provider):
         db_pool=db_pool, worker_controller=AsyncMock(spec=WorkerController),
     )
 
-    from providers.nosana.nosana_adapter import (
+    from inferia_nosana.nosana_adapter import (
         NosanaAdapter,
     )
     # spec=NosanaAdapter is a concrete adapter that DEFINES deprovision_node, so

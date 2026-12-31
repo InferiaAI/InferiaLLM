@@ -100,7 +100,6 @@ export class LogStreamer extends EventEmitter {
      */
     async connect(nodeAddress: string, jobAddress: string): Promise<void> {
         const url = `wss://${nodeAddress}.${FRP_SERVER_ADDR}`;
-        console.log(`[LogStreamer] Connecting to ${url} (mode: ${this.authMode})`);
 
         return new Promise((resolve, reject) => {
             this.ws = new WebSocket(url);
@@ -121,23 +120,19 @@ export class LogStreamer extends EventEmitter {
                         header: auth
                     };
 
-                    console.log(`[LogStreamer] Sending subscribe message:`, JSON.stringify(subscribeMessage, null, 2).substring(0, 500));
-                    console.log(`[LogStreamer] Subscribing to logs for job ${jobAddress} (wallet: ${walletAddress})`);
                     this.ws?.send(JSON.stringify(subscribeMessage));
                     resolve();
                 } catch (err) {
-                    console.error('[LogStreamer] Failed to send subscribe message:', err);
+                    console.error('[LogStreamer] Failed to subscribe');
                     reject(err);
                 }
             });
 
             this.ws.on('message', (data) => {
-                console.log(`[LogStreamer] Raw message received: ${data.toString().substring(0, 200)}`);
                 try {
                     const message = JSON.parse(data.toString());
 
-                    console.log(`[LogStreamer] Parsed message path: ${message.path}, keys: ${Object.keys(message).join(', ')}`);
-                    
+
                     if (message.path === 'log') {
                         // Parse the log data
                         const logData = JSON.parse(message.data);
@@ -155,20 +150,19 @@ export class LogStreamer extends EventEmitter {
                     }
                 } catch (err) {
                     // Raw log line
-                    console.log(`[LogStreamer] Raw non-JSON message: ${data.toString().substring(0, 100)}`);
                     this.emit('log', { raw: data.toString() });
                 }
             });
 
             this.ws.on('error', (err) => {
-                console.error('[LogStreamer] WebSocket error:', err.message);
+                console.error('[LogStreamer] WebSocket error');
                 this.emit('error', err);
             });
 
-            this.ws.on('close', (code, reason) => {
+            this.ws.on('close', (code) => {
                 // Ignore 1005 (No Status) and 1000 (Normal) if we are about to close anyway or if it's expected
                 if (code !== 1000 && code !== 1005) {
-                    console.log(`[LogStreamer] WebSocket closed. Code: ${code}, Reason: ${reason}`);
+                    console.log(`[LogStreamer] WebSocket closed. Code: ${code}`);
                 }
 
                 if (this.shouldReconnect && this.retryCount < this.maxRetries) {
@@ -176,7 +170,11 @@ export class LogStreamer extends EventEmitter {
                     // Exponential backoff: 2s, 4s, 8s, 16s... capped at 30s
                     const delay = Math.min(this.baseRetryDelay * Math.pow(2, this.retryCount - 1), 30000);
                     console.log(`[LogStreamer] Reconnecting in ${delay}ms (attempt ${this.retryCount}/${this.maxRetries})`);
-                    setTimeout(() => this.connect(nodeAddress, jobAddress), delay);
+                    setTimeout(() => {
+                        if (this.shouldReconnect) {
+                            this.connect(nodeAddress, jobAddress).catch(() => this.close());
+                        }
+                    }, delay);
                 } else {
                     if (this.retryCount >= this.maxRetries) {
                         console.error(`[LogStreamer] Max retries (${this.maxRetries}) exhausted for job ${jobAddress}. Log streaming stopped.`);

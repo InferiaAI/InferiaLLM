@@ -22,12 +22,12 @@ _mock_settings = MagicMock()
 _mock_settings.internal_api_key = "test-key"
 
 with patch("orchestration.config.settings", _mock_settings):
-    from providers.nosana.job_builder import (
+    from inferia_nosana.job_builder import (
         create_vllm_job,
         create_vllm_omni_job,
         build_job_definition,
     )
-    from providers.nosana.nosana_adapter import (
+    from inferia_nosana.nosana_adapter import (
         _clamp_max_model_len,
         DEFAULT_VLLM_MAX_MODEL_LEN,
     )
@@ -116,13 +116,13 @@ class TestGpuUtilNames:
     """The dashboard saves gpu_memory_utilization; older rows hold gpu_util."""
 
     def test_the_forms_name_is_read(self):
-        from providers.nosana.nosana_adapter import _gpu_util
+        from inferia_nosana.nosana_adapter import _gpu_util
         assert _gpu_util({"gpu_memory_utilization": 0.7}) == 0.7
 
     def test_the_older_name_still_works(self):
-        from providers.nosana.nosana_adapter import _gpu_util
+        from inferia_nosana.nosana_adapter import _gpu_util
         assert _gpu_util({"gpu_util": 0.6}) == 0.6
 
     def test_the_default_is_unchanged(self):
-        from providers.nosana.nosana_adapter import _gpu_util
+        from inferia_nosana.nosana_adapter import _gpu_util
         assert _gpu_util({}) == 0.80

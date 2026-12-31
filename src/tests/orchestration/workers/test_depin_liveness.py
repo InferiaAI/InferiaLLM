@@ -15,7 +15,7 @@ from orchestration.repositories.model_deployment_repo import (
 )
 from orchestration.repositories.inventory_repo import InventoryRepository
 from orchestration.repositories.pool_repo import ComputePoolRepository
-from providers.nosana.nosana_adapter import NosanaAdapter
+from inferia_nosana.nosana_adapter import NosanaAdapter
 
 pytestmark = pytest.mark.asyncio
 
@@ -446,28 +446,28 @@ class _FakeSession:
 
 
 async def test_get_node_status_normalizes_running(monkeypatch):
-    import providers.nosana.nosana_adapter as na
+    import inferia_nosana.nosana_adapter as na
     monkeypatch.setattr(na.aiohttp, "ClientSession", lambda *a, **k: _FakeSession(_FakeResp(200, {"jobState": 1})))
     out = await NosanaAdapter().get_node_status(provider_instance_id="job1")
     assert out == "RUNNING"
 
 
 async def test_get_node_status_terminal(monkeypatch):
-    import providers.nosana.nosana_adapter as na
+    import inferia_nosana.nosana_adapter as na
     monkeypatch.setattr(na.aiohttp, "ClientSession", lambda *a, **k: _FakeSession(_FakeResp(200, {"jobState": 2})))
     out = await NosanaAdapter().get_node_status(provider_instance_id="job1")
     assert out == "COMPLETED"
 
 
 async def test_get_node_status_non_200_is_unknown(monkeypatch):
-    import providers.nosana.nosana_adapter as na
+    import inferia_nosana.nosana_adapter as na
     monkeypatch.setattr(na.aiohttp, "ClientSession", lambda *a, **k: _FakeSession(_FakeResp(503, {})))
     out = await NosanaAdapter().get_node_status(provider_instance_id="job1")
     assert out == "unknown"
 
 
 async def test_get_node_status_error_is_unknown(monkeypatch):
-    import providers.nosana.nosana_adapter as na
+    import inferia_nosana.nosana_adapter as na
 
     def _boom(*a, **k):
         raise RuntimeError("network down")
@@ -477,7 +477,7 @@ async def test_get_node_status_error_is_unknown(monkeypatch):
 
 
 async def test_get_node_details_returns_live_fields(monkeypatch):
-    import providers.nosana.nosana_adapter as na
+    import inferia_nosana.nosana_adapter as na
     payload = {"jobState": 1, "nodeAddress": "nA", "serviceUrl": "https://s",
                "deploymentId": "dA", "runAddress": "rA", "price": "0"}
     monkeypatch.setattr(na.aiohttp, "ClientSession",
@@ -491,7 +491,7 @@ async def test_get_node_details_returns_live_fields(monkeypatch):
 
 
 async def test_get_node_details_empty_on_error(monkeypatch):
-    import providers.nosana.nosana_adapter as na
+    import inferia_nosana.nosana_adapter as na
     monkeypatch.setattr(na.aiohttp, "ClientSession",
                         lambda *a, **k: _FakeSession(_FakeResp(503, {})))
     out = await NosanaAdapter().get_node_details(provider_instance_id="job1")
@@ -524,7 +524,7 @@ class _FakeSeqSession:
 
 
 async def test_get_logs_terminal_message_is_accurate(monkeypatch):
-    import providers.nosana.nosana_adapter as na
+    import inferia_nosana.nosana_adapter as na
     # /logs -> non-200 (skip), then /{addr} -> terminal jobState=2 (COMPLETED)
     seq = [_FakeResp(503, {}), _FakeResp(200, {"jobState": 2})]
     monkeypatch.setattr(na.aiohttp, "ClientSession", lambda *a, **k: _FakeSeqSession(seq))
@@ -536,7 +536,7 @@ async def test_get_logs_terminal_message_is_accurate(monkeypatch):
 
 
 async def test_get_logs_pending_returns_running(monkeypatch):
-    import providers.nosana.nosana_adapter as na
+    import inferia_nosana.nosana_adapter as na
     seq = [_FakeResp(200, {"status": "pending", "logs": ["Job is running..."]})]
     monkeypatch.setattr(na.aiohttp, "ClientSession", lambda *a, **k: _FakeSeqSession(seq))
     out = await NosanaAdapter().get_logs(provider_instance_id="job1")

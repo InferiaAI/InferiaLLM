@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Any
 from enum import Enum
@@ -95,6 +96,22 @@ class ProviderCapabilities:
         }
 
 
+@dataclass(frozen=True)
+class ProviderCompanion:
+    """An optional process owned by an enabled compute adapter.
+
+    Use module-level functions so the supervisor can spawn a fresh interpreter.
+    check(env) runs before any service starts. run(queue, env=...) reports
+    startup and blocks until shutdown. build() is for explicit dev init only.
+    Ports are pairs of environment variable and default port.
+    """
+
+    run: Callable[..., None]
+    check: Callable[[str], None]
+    build: Callable[[], None] | None = None
+    ports: tuple[tuple[str, str], ...] = ()
+
+
 class ProviderAdapter(ABC):
     """
     Strict provider adapter contract.
@@ -114,6 +131,7 @@ class ProviderAdapter(ABC):
     CREDENTIAL_MODE = "operator"
     ADAPTER_TYPE: AdapterType = AdapterType.CLOUD
     CAPABILITIES: ProviderCapabilities = ProviderCapabilities()
+    COMPANION: ProviderCompanion | None = None
 
     @classmethod
     def get_capabilities(cls) -> ProviderCapabilities:

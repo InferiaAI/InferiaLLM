@@ -21,7 +21,7 @@ import pytest
 
 from orchestration.models.model_deployment import deployment_server
 from orchestration.provisioning.engine import registry as engine_registry
-from providers.nosana.nosana_adapter import NosanaAdapter
+from inferia_nosana.nosana_adapter import NosanaAdapter
 
 pytestmark = pytest.mark.asyncio
 

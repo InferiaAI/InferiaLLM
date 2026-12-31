@@ -21,6 +21,7 @@ export default defineConfig({
     },
   },
   build: {
+    license: { fileName: "third-party-licenses.md" },
     outDir: "dist",
     emptyOutDir: true,
     chunkSizeWarningLimit: 1600,
