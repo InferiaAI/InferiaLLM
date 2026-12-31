@@ -20,7 +20,7 @@ authors = [
 dependencies = [
   # Web / API
   "fastapi>=0.128,<1",
-  "uvicorn[standard]>=0.40,<1",
+  "uvicorn[standard]>=0.58.0,<1",
   "httpx>=0.28.1,<1",
   "aiohttp>=3.13.3,<4",
 
@@ -43,7 +43,7 @@ dependencies = [
   "qrcode[png]>=8.2",
 
   # Databases / Cache
-  "asyncpg==0.31.0",
+  "asyncpg==0.32.0",
   "redis>=5.0",
   "sqlalchemy>=2.0",
   "greenlet",
@@ -78,7 +78,7 @@ Documentation = "https://github.com/InferiaAI/InferiaLLM/tree/main/docs"
 # ---------------------------------
 [project.optional-dependencies]
 k8s = ["kubernetes>=33.1.0,<40"]
-aws = ["pulumi>=3.140.0,<4", "pulumi-aws>=6.50.0,<7", "boto3>=1.42.10,<2"]
+aws = ["pulumi>=3.140.0,<4", "pulumi-aws>=7.58.0,<8", "boto3>=1.42.10,<2"]
 gcp = ["pulumi>=3.140.0,<4", "pulumi-gcp>=8.0.0,<9"]
 azure = ["pulumi>=3.140.0,<4", "pulumi-azure-native>=2.50.0,<3"]
 all-providers = ["inferiallm[aws,azure,gcp,k8s]"]
