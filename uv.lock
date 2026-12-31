@@ -3,8 +3,8 @@ revision = 5
 requires-python = ">=3.11, <3.16"
 resolution-markers = [
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy'",
-    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy'",
     "python_full_version >= '3.15' and platform_python_implementation == 'PyPy'",
+    "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy'",
     "python_full_version == '3.14.*' and platform_python_implementation == 'PyPy'",
     "python_full_version == '3.13.*'",
     "python_full_version == '3.12.*' and sys_platform == 'emscripten'",
@@ -15,6 +15,7 @@ resolution-markers = [
 members = [
     "inferia-hosted",
     "inferia-managed-endpoints",
+    "inferia-nosana",
     "inferiallm",
 ]
 
@@ -1514,7 +1515,7 @@ wheels = [
 
 [[package]]
 name = "inferia-hosted"
-version = "0.1.0"
+version = "0.2.0b1"
 source = { editable = "plugins/hosted" }
 dependencies = [
     { name = "asyncpg" },
@@ -1537,7 +1538,7 @@ requires-dist = [
 
 [[package]]
 name = "inferia-managed-endpoints"
-version = "0.1.0"
+version = "0.2.0b1"
 source = { editable = "plugins/managed-endpoints" }
 dependencies = [
     { name = "httpx" },
@@ -1552,6 +1553,21 @@ requires-dist = [
     { name = "inferiallm", editable = "." },
     { name = "pydantic", specifier = ">=2" },
     { name = "pyyaml", specifier = ">=6" },
+]
+
+[[package]]
+name = "inferia-nosana"
+version = "0.2.0b1"
+source = { editable = "plugins/nosana" }
+dependencies = [
+    { name = "aiohttp" },
+    { name = "inferiallm" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "aiohttp", specifier = ">=3.13.3,<4" },
+    { name = "inferiallm", editable = "." },
 ]
 
 [[package]]

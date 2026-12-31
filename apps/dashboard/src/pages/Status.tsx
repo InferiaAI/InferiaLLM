@@ -1,6 +1,6 @@
 import React from "react"
 import { useQuery } from "@tanstack/react-query"
-import { Activity, Server, Database, Zap, Cloud, Check, X, RefreshCw, Clock, AlertTriangle } from "lucide-react"
+import { Activity, Server, Database, Zap, Check, X, RefreshCw, Clock, AlertTriangle } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { useState } from "react"
 import { MANAGEMENT_URL } from "@/lib/api"
@@ -29,14 +29,12 @@ const iconMap: Record<string, React.ComponentType<{ className?: string }>> = {
     "API Gateway": Activity,
     "Inference Gateway": Zap,
     "Orchestration": Server,
-    "DePIN Sidecar": Cloud,
 }
 
 const descriptionMap: Record<string, string> = {
     "API Gateway": "Authentication, RBAC, and service routing",
     "Inference Gateway": "OpenAI-compatible LLM inference API",
     "Orchestration": "Deployment management and compute orchestration",
-    "DePIN Sidecar": "Decentralized compute job management",
 }
 
 async function checkSystemHealth(): Promise<SystemHealthResponse> {

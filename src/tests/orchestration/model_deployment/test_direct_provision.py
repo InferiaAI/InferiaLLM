@@ -26,7 +26,7 @@ from orchestration.repositories.inventory_repo import InventoryRepository
 from orchestration.repositories.model_deployment_repo import (
     ModelDeploymentRepository,
 )
-from providers.nosana.nosana_adapter import NosanaAdapter
+from inferia_nosana.nosana_adapter import NosanaAdapter
 
 # Capture the real probe before the autouse fixture patches it, so the helper
 # tests below exercise the actual implementation (not the mock).

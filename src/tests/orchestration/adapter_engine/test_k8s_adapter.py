@@ -1616,7 +1616,7 @@ def test_vllm_matches_the_nosana_path():
     """The library path works around a bug in this exact image."""
     import inspect
 
-    from providers.nosana.job_builder import (
+    from inferia_nosana.job_builder import (
         CUDA_DRIVER_LD_LIBRARY_PATH,
         create_vllm_job,
     )

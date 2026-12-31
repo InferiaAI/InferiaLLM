@@ -22,7 +22,7 @@ uv audit --locked
 uv audit --locked --project plugins/hosted
 uv audit --locked --project plugins/managed-endpoints
 (cd apps/dashboard && npm ci --ignore-scripts && npm audit)
-(cd src/orchestration/services/depin-sidecar && npm ci --ignore-scripts && npm audit)
+(cd plugins/nosana/inferia_nosana/service && npm ci --ignore-scripts && npm audit)
 (cd apps/worker && go mod verify && go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...)
 ```
 

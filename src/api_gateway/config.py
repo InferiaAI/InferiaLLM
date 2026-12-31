@@ -9,6 +9,7 @@ import warnings
 from pydantic import Field, BaseModel, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from common.service_ports import orchestration_http_url
+from common.version import APP_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -122,7 +123,7 @@ class Settings(BaseSettings):
 
     # Application Settings
     app_name: str = "InferiaLLM API Gateway"
-    app_version: str = "0.1.0"
+    app_version: str = APP_VERSION
     environment: Literal["development", "staging", "production"] = "development"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
 

@@ -21,6 +21,7 @@ co-located DEFAULT.
 from __future__ import annotations
 
 import os
+from collections.abc import Iterable
 
 # Canonical defaults — keep in sync with .env / .env.example.
 DEFAULT_HTTP_PORT = "8080"
@@ -69,7 +70,9 @@ def depin_sidecar_url(suffix: str = "", *, env_var: str = "NOSANA_SIDECAR_URL") 
     return f"http://localhost:{depin_sidecar_port()}{suffix}"
 
 
-def validate_listener_ports(*, web: bool = True, sidecar: bool = False) -> None:
+def validate_listener_ports(
+    *, web: bool = True, extra_ports: Iterable[tuple[str, str]] = (),
+) -> None:
     """Check enabled listeners before spawning services or opening sockets."""
     listeners = {
         "HTTP_PORT": orchestration_http_port(),
@@ -77,8 +80,10 @@ def validate_listener_ports(*, web: bool = True, sidecar: bool = False) -> None:
     }
     if web:
         listeners["APP_PORT"] = os.getenv("APP_PORT", "8000")
-    if sidecar:
-        listeners["DEPIN_SIDECAR_PORT"] = depin_sidecar_port()
+    for name, default in extra_ports:
+        if name in listeners:
+            raise ValueError(f"Multiple listeners configured with {name}")
+        listeners[name] = os.getenv(name, default)
     seen = {}
     for name, value in listeners.items():
         if not value.isascii() or not value.isdecimal() or not 1 <= int(value) <= 65535:

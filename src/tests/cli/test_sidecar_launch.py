@@ -1,82 +1,134 @@
-"""run_nosana_sidecar must hand the DePIN sidecar subprocess the env it needs to
-reach (and bind) the right ports when the internal ports are remapped for host
-networking — ORCHESTRATOR_URL (its callback to the orchestration control plane,
-derived from HTTP_PORT) and DEPIN_SIDECAR_PORT (its own bind). Otherwise the
-sidecar's watchdog/job-monitoring dials a stale :8080 and its bind diverges from
-the URL the control plane dials.
-"""
-from unittest.mock import Mock
+"""Lifecycle and process isolation for the optional Nosana service."""
+
+import signal
+import subprocess
+from unittest.mock import Mock, call
 
 import pytest
 
 import cli
+from inferia_nosana import companion
+from orchestration.provisioning.engine import registry
+from startup_events import ServiceFailed, ServiceStarted, ServiceStarting
 
 
-def _run_and_capture(monkeypatch, env_overrides):
-    for k, v in env_overrides.items():
-        monkeypatch.setenv(k, v)
-    # An operator hasn't pinned the sidecar/orchestration URLs explicitly.
-    for v in ("ORCHESTRATOR_URL", "ORCHESTRATION_URL", "API_GATEWAY_URL"):
-        monkeypatch.delenv(v, raising=False)
-    # Pretend the sidecar dir + node_modules already exist → skip npm install.
-    monkeypatch.setattr("os.path.isdir", lambda _p: True)
+@pytest.fixture
+def service(monkeypatch, tmp_path):
+    for name in (
+        "package-lock.json", "tsconfig.json", "node_modules/express/package.json", "dist/server.js",
+        "node_modules/ts-node/dist/bin.js", "src/server.ts",
+    ):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    for key in (
+        "API_GATEWAY_URL", "ORCHESTRATOR_URL", "ORCHESTRATION_URL", "HTTP_PORT",
+        "APP_PORT", "DEPIN_SIDECAR_PORT", "GRPC_PORT",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("INTERNAL_API_KEY", "internal")
+    monkeypatch.setenv("DATABASE_URL", "private")
+    monkeypatch.setattr(companion, "SERVICE", tmp_path)
+    monkeypatch.setattr(companion.shutil, "which", lambda cmd: cmd)
+    monkeypatch.setattr(subprocess, "run", Mock())
+    launch = Mock()
+    launch.return_value.wait.return_value = 23
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    return launch
 
-    captured = {}
 
-    process = Mock()
-    process.wait.return_value = 23
-
-    def launch(cmd, cwd, env):
-        captured.update(cmd=cmd, cwd=cwd, env=env)
-        return process
-
-    monkeypatch.setattr(cli.subprocess, "Popen", launch)
+@pytest.mark.parametrize("env,cmd,node_env", [
+    ("production", ["node", "dist/server.js"], "production"),
+    ("dev", ["node", "node_modules/ts-node/dist/bin.js", "src/server.ts"], "development"),
+])
+def test_enabled_plugin_launches_packaged_entrypoint(monkeypatch, service, env, cmd, node_env):
+    monkeypatch.setattr(registry, "ADAPTER_REGISTRY", registry.load_providers("nosana"))
+    target = dict(cli._unified_process_specs(env))["nosana-sidecar"]
+    queue = Mock()
+    previous = signal.getsignal(signal.SIGTERM)
     with pytest.raises(SystemExit) as exited:
-        cli.run_nosana_sidecar(env="production")
+        target(queue)
     assert exited.value.code == 23
-    process.wait.assert_called_once_with()
-    return captured
+    assert signal.getsignal(signal.SIGTERM) == previous
+    assert queue.put.call_args_list == [
+        call(ServiceStarting("nosana-sidecar")), call(ServiceStarted("nosana-sidecar", "Node.js"))
+    ]
+    subprocess.run.assert_not_called()
+    assert service.call_args.args == (cmd,)
+    assert service.call_args.kwargs["cwd"] == companion.SERVICE
+    child = service.call_args.kwargs["env"]
+    assert child["NODE_ENV"] == node_env
+    assert child["INTERNAL_API_KEY"] == "internal"
+    assert "DATABASE_URL" not in child
+    assert child["API_GATEWAY_URL"] == "http://localhost:8000/api"
+    assert child["ORCHESTRATOR_URL"] == "http://localhost:8080"
+    assert child["DEPIN_SIDECAR_PORT"] == "3000"
 
 
-def test_sidecar_env_derives_from_port_vars(monkeypatch):
-    cap = _run_and_capture(monkeypatch, {
-        "HTTP_PORT": "18080", "DEPIN_SIDECAR_PORT": "3055", "APP_PORT": "8000",
-    })
-    env = cap["env"]
-    # callback to orchestration follows HTTP_PORT...
+def test_remapped_ports_and_explicit_urls(monkeypatch, service):
+    monkeypatch.setenv("APP_PORT", "9100")
+    monkeypatch.setenv("HTTP_PORT", "18080")
+    monkeypatch.setenv("DEPIN_SIDECAR_PORT", "3055")
+    env = companion._environment("production")
+    assert env["API_GATEWAY_URL"] == "http://localhost:9100/api"
     assert env["ORCHESTRATOR_URL"] == "http://localhost:18080"
-    # ...and the sidecar's own bind port is passed through so it matches the URL
-    # the control plane derives (also from DEPIN_SIDECAR_PORT).
     assert env["DEPIN_SIDECAR_PORT"] == "3055"
-    # gateway base for credential polling stays on the unified /api mount.
-    assert env["API_GATEWAY_URL"].endswith("/api")
-
-
-def test_sidecar_env_defaults_when_ports_unset(monkeypatch):
-    for v in ("HTTP_PORT", "DEPIN_SIDECAR_PORT"):
-        monkeypatch.delenv(v, raising=False)
-    cap = _run_and_capture(monkeypatch, {"APP_PORT": "8000"})
-    assert cap["env"]["ORCHESTRATOR_URL"] == "http://localhost:8080"
-    assert cap["env"]["DEPIN_SIDECAR_PORT"] == "3000"
-
-
-def test_sidecar_env_explicit_orchestrator_url_wins(monkeypatch):
-    cap = _run_and_capture(monkeypatch, {"HTTP_PORT": "18080", "APP_PORT": "8000"})
-    assert cap["env"]["ORCHESTRATOR_URL"].endswith(":18080")
+    monkeypatch.setenv("API_GATEWAY_URL", "http://gw.internal:8000")
     monkeypatch.setenv("ORCHESTRATOR_URL", "http://orch.remote:9000")
-    process = Mock()
-    process.wait.side_effect = [KeyboardInterrupt(), 0]
+    env = companion._environment("production")
+    assert env["API_GATEWAY_URL"] == "http://gw.internal:8000"
+    assert env["ORCHESTRATOR_URL"] == "http://orch.remote:9000"
+
+
+def test_missing_assets_never_trigger_runtime_installs(service):
+    (companion.SERVICE / "dist/server.js").unlink()
+    queue = Mock()
+    with pytest.raises(RuntimeError, match="dist/server.js"):
+        companion.run(queue)
+    assert isinstance(queue.put.call_args.args[0], ServiceFailed)
+    subprocess.run.assert_not_called()
+    service.assert_not_called()
+
+
+def test_missing_key_or_runtime_is_actionable(monkeypatch, service):
+    monkeypatch.delenv("INTERNAL_API_KEY")
+    with pytest.raises(RuntimeError, match="INTERNAL_API_KEY"):
+        companion.check()
+    monkeypatch.setattr(companion.shutil, "which", lambda cmd: None)
+    with pytest.raises(RuntimeError, match="Node.js"):
+        companion.check()
+
+
+def test_missing_node_modules_requires_an_explicit_build(service):
+    (companion.SERVICE / "node_modules/express/package.json").unlink()
+    with pytest.raises(RuntimeError, match="npm ci --omit=dev"):
+        companion.check()
+    subprocess.run.assert_not_called()
+
+
+def test_development_build_uses_lock_without_service_credentials(service):
+    companion.build()
+    assert [inv.args[0] for inv in subprocess.run.call_args_list] == [
+        ["npm", "ci"], ["npm", "run", "build"]
+    ]
+    for invocation in subprocess.run.call_args_list:
+        assert invocation.kwargs["check"]
+        assert invocation.kwargs["cwd"] == companion.SERVICE
+        assert not {"DATABASE_URL", "INTERNAL_API_KEY"} & invocation.kwargs["env"].keys()
+
+
+def test_dev_init_on_wheel_skips_dependency_install(service):
+    (companion.SERVICE / "src/server.ts").unlink()
+    with pytest.raises(RuntimeError, match="source checkout"):
+        companion.build()
+    subprocess.run.assert_not_called()
+
+
+def test_shutdown_reaps_even_a_stalled_child(service):
+    process = service.return_value
     process.poll.return_value = None
-    start = Mock(return_value=process)
-    monkeypatch.setattr(cli.subprocess, "Popen", start)
-    cli.run_nosana_sidecar(env="production")
-    assert start.call_args.kwargs["env"]["ORCHESTRATOR_URL"] == "http://orch.remote:9000"
-    process.terminate.assert_called_once()
-    assert process.wait.call_count == 2
-
-
-def test_production_starts_node_without_installing_or_inheriting_db_credentials(monkeypatch):
-    cap = _run_and_capture(monkeypatch, {"DATABASE_URL": "private", "INTERNAL_API_KEY": "internal"})
-    assert cap["cmd"] == ["node", "dist/server.js"]
-    assert "DATABASE_URL" not in cap["env"]
-    assert cap["env"]["INTERNAL_API_KEY"] == "internal"
+    process.wait.side_effect = [KeyboardInterrupt(), subprocess.TimeoutExpired("node", 10), 0]
+    companion.run()
+    process.terminate.assert_called_once_with()
+    process.kill.assert_called_once_with()
+    assert process.wait.call_args_list == [call(), call(timeout=10), call()]

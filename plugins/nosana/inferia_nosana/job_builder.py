@@ -10,7 +10,6 @@ import json
 import os
 import re
 import shlex
-from orchestration.config import settings
 
 _OLLAMA_IMAGE = "docker.io/ollama/ollama:0.40.26@sha256:668c3d617fb5909328accbb74eb435e2fde5573a6b8227636c6d90fa0abf52b5"
 _INFINITY_IMAGE = "docker.io/michaelf34/infinity:0.0.80@sha256:65bb78e332654e02b35997d1a044dd11a164965228801e4ec6809693e23e9426"

@@ -206,7 +206,7 @@ async def test_delete_depin_pool_deprovisions_each_node_inline():
     """
     from unittest.mock import AsyncMock as _AsyncMock
     from orchestration.provisioning.engine import registry as _registry
-    from providers.nosana.nosana_adapter import NosanaAdapter
+    from inferia_nosana.nosana_adapter import NosanaAdapter
 
     pid = uuid4()
     nodes = [
@@ -259,7 +259,7 @@ async def test_delete_aws_pool_does_not_deprovision_inline():
     inline — it tears down via the reconciler force-cancel SQL."""
     from unittest.mock import AsyncMock as _AsyncMock
     from orchestration.provisioning.engine import registry as _registry
-    from providers.nosana.nosana_adapter import NosanaAdapter
+    from inferia_nosana.nosana_adapter import NosanaAdapter
 
     pid = uuid4()
     conn = _FakeConn(

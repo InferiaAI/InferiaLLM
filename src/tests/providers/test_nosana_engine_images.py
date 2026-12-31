@@ -4,7 +4,7 @@ import re
 
 import pytest
 
-from providers.nosana.job_builder import (
+from inferia_nosana.job_builder import (
     build_job_definition,
     create_localai_job,
     create_tei_job,

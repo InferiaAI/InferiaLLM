@@ -1,57 +1,34 @@
 import express from 'express';
 import http from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
-import dotenv from 'dotenv';
-import cors from 'cors';
-import axios from 'axios';
+import { checkInternalKey, internalRequest } from './internal';
 import crypto from 'crypto';
 import { NosanaService } from './modules/nosana/nosana_service';
 
-dotenv.config();
-
 const app = express();
 export const server = http.createServer(app);
-const wss = new WebSocketServer({ server });
+const wss = new WebSocketServer({
+    server,
+    maxPayload: 16 * 1024,
+    verifyClient: ({ req }: { req: http.IncomingMessage }) => checkInternalKey(req) === 200,
+});
 // DEPIN_SIDECAR_PORT lets host-network deployments remap the sidecar off 3000;
 // PORT kept as a fallback for backward compat. The control plane derives the
 // sidecar URL from the SAME DEPIN_SIDECAR_PORT (see common/service_ports.py).
-const PORT: number = Number(process.env.DEPIN_SIDECAR_PORT || process.env.PORT) || 3000;
-
-app.use(cors());
-
-// --- Configuration Constants ---
-const API_GATEWAY_URL = process.env.API_GATEWAY_URL || "http://localhost:8000";
-const INTERNAL_API_KEY = process.env.INTERNAL_API_KEY?.trim();
-if (!INTERNAL_API_KEY) {
-    throw new Error("Set INTERNAL_API_KEY before starting the optional compute sidecar");
+const PORT = Number(process.env.DEPIN_SIDECAR_PORT || process.env.PORT || 3000);
+if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
+    throw new Error('Invalid DEPIN_SIDECAR_PORT');
 }
 
-console.log(`[Sidecar] Configured to fetch settings from: ${API_GATEWAY_URL}`);
+const API_GATEWAY_URL = process.env.API_GATEWAY_URL || "http://localhost:8000";
 
-// --- Internal Auth Middleware ---
-const internalAuthMiddleware = (req: express.Request, res: express.Response, next: express.NextFunction) => {
-    // Skip health check
-    if (req.path === '/health') {
-        return next();
-    }
-
-    const apiKey = req.headers['x-internal-api-key'] || req.headers['x-internal-key'];
-
-    if (!apiKey) {
-        console.warn(`[Sidecar] Unauthorized access attempt to ${req.path}: Missing API Key`);
-        return res.status(401).json({ error: "Missing X-Internal-API-Key header" });
-    }
-
-    if (apiKey !== INTERNAL_API_KEY) {
-        console.warn(`[Sidecar] Unauthorized access attempt to ${req.path}: Invalid API Key`);
-        return res.status(403).json({ error: "Invalid internal API key" });
-    }
-
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+    if (req.path === '/health') return next();
+    const status = checkInternalKey(req);
+    if (status !== 200) return res.status(status).json({ error: 'Internal authentication required' });
     next();
-};
-
-// Apply auth middleware to all routes
-app.use(internalAuthMiddleware);
+});
 
 // Retired before credential handling. This path previously submitted a paid
 // transaction without a working manifest delivery or shutdown implementation.
@@ -62,19 +39,13 @@ app.use('/akash', (_req, res) => {
 
 // Multi-credential support: Map of credential name -> NosanaService
 const nosanaServices: Map<string, NosanaService> = new Map();
-let defaultNosanaService: NosanaService | null = null;
+let defaultCredential = 'default';
 
-// Helper to get Nosana service by credential name
-const getNosanaService = (credentialName?: string): NosanaService | null => {
-    if (credentialName) {
-        const service = nosanaServices.get(credentialName);
-        if (service) return service;
-
-        // Never spend another account's balance when a named credential is unavailable.
-        return null;
-    }
-    return defaultNosanaService;
-};
+// Never substitute a different account for a missing named credential.
+// Older single-account installs may omit the name.
+function getNosanaService(credentialName?: string): NosanaService | null {
+    return nosanaServices.get(credentialName ?? defaultCredential) ?? null;
+}
 
 // Helper to initialize/refresh a single Nosana service
 const initNosanaService = async (
@@ -88,44 +59,35 @@ const initNosanaService = async (
     }
 
     try {
-        const mode = apiKey ? "API" : "WALLET";
-        console.log(`[Sidecar] Initializing Nosana Service '${name}' in ${mode} mode...`);
         const service = new NosanaService({ privateKey, apiKey, rpcUrl: rpc });
         await service.init();
-        console.log(`[Sidecar] Nosana Service '${name}' Initialized`);
         await service.recoverJobs(name);
         return service;
-    } catch (e) {
-        console.error(`[Sidecar] Failed to init Nosana Service '${name}':`, e);
+    } catch {
+        console.error('[Sidecar] Could not initialize the configured Nosana account');
         return null;
     }
 };
 
 
 // --- Polling Logic (Fetch from Gateway) ---
-let configFetchedOnce = false;
+let fetchingConfig = false;
 
 // Track credential fingerprints to detect changes (avoids unnecessary re-init)
 const credentialFingerprints: Map<string, string> = new Map();
 
 const computeFingerprint = (key?: string, apiKey?: string): string => {
-    const raw = `${key || ''}:${apiKey || ''}`;
+    const raw = JSON.stringify([key, apiKey]);
     return crypto.createHash('sha256').update(raw).digest('hex');
 };
 
-const fetchConfigFromGateway = async () => {
+export async function fetchConfigFromGateway() {
+    if (fetchingConfig) return;
+    fetchingConfig = true;
     try {
-        // Use /config/credentials endpoint for unmasked credentials
-        const url = `${API_GATEWAY_URL}/internal/config/credentials`;
-        const response = await axios.get(url, {
-            headers: {
-                "X-Internal-API-Key": INTERNAL_API_KEY
-            },
-            timeout: 5000
-        });
-
-        const data = response.data;
-        if (!data || !data.providers) return;
+        const response = await internalRequest(`${API_GATEWAY_URL}/internal/config/credentials`);
+        const data = await response.json();
+        if (!data || !data.providers) throw new Error('Invalid configuration');
 
         const providers = data.providers;
         const depin = providers.depin || {};
@@ -151,8 +113,8 @@ const fetchConfigFromGateway = async () => {
             if (entry.is_active === false) continue; // Skip disabled credentials
 
             // Validate credential name
-            if (!entry.name || entry.name.trim() === '') {
-                console.warn(`[Sidecar] Skipping Nosana credential with empty name`);
+            if (typeof entry.name !== 'string' || !entry.name.trim() || typeof entry.key !== 'string' || !entry.key.trim()) {
+                console.warn(`[Sidecar] Skipping Nosana credential with a missing name or key`);
                 continue;
             }
 
@@ -169,7 +131,7 @@ const fetchConfigFromGateway = async () => {
 
             // Skip duplicates within the api_keys list
             if (desiredCredentials.has(credName)) {
-                console.warn(`[Sidecar] Duplicate credential name '${credName}' in api_keys. Keeping first occurrence.`);
+                console.warn(`[Sidecar] Duplicate credential name in api_keys. Keeping first occurrence.`);
                 continue;
             }
 
@@ -178,93 +140,33 @@ const fetchConfigFromGateway = async () => {
             });
         }
 
-        // --- Reconcile: Init new, update changed, remove stale ---
-        const activeCredNames = new Set(desiredCredentials.keys());
-
-        // Remove services for credentials that no longer exist
+        defaultCredential = desiredCredentials.size === 1
+            ? desiredCredentials.keys().next().value! : 'default';
+        // Stop selecting removed or rotated keys before trying replacements.
+        // Failed initialization must never keep a stale credential active.
         for (const [name, service] of nosanaServices) {
-            if (!activeCredNames.has(name)) {
-                // Check for running jobs using this credential before removing
-                const runningJobs = service.getWatchedJobsByCredential(name);
-                if (runningJobs.length > 0) {
-                    console.warn(`[Sidecar] WARNING: Removing Nosana Service '${name}' with ${runningJobs.length} running job(s): ${runningJobs.join(', ')}`);
-                    console.warn(`[Sidecar] These jobs will continue but will not auto-redeploy. Consider stopping them manually.`);
-                    // Mark jobs to skip auto-redeploy since credential is gone
-                    for (const jobAddress of runningJobs) {
-                        service.markJobForNoRedeploy(jobAddress);
-                    }
-                }
-
-                console.log(`[Sidecar] Removing Nosana Service '${name}' (credential removed from config)`);
-                nosanaServices.delete(name);
-                credentialFingerprints.delete(name);
-                if (name === 'default') {
-                    defaultNosanaService = null;
-                }
-            }
-        }
-
-        // Initialize or update services for each credential
-        for (const [name, cred] of desiredCredentials) {
-            const newFingerprint = computeFingerprint(cred.privateKey, cred.apiKey);
-            const existingFingerprint = credentialFingerprints.get(name);
-
-            // Skip if credential hasn't changed and service already exists
-            if (existingFingerprint === newFingerprint && nosanaServices.has(name)) {
+            const next = desiredCredentials.get(name);
+            if (next && credentialFingerprints.get(name) === computeFingerprint(next.privateKey, next.apiKey)) {
                 continue;
             }
-
-            // Keep reference to old service in case init fails
-            const oldService = nosanaServices.get(name);
-
-            // Initialize (or re-initialize) this credential's service
-            const service = await initNosanaService(
-                name,
-                cred.privateKey,
-                cred.apiKey,
-                process.env.SOLANA_RPC_URL
-            );
-
+            service.retire();
+            nosanaServices.delete(name);
+            credentialFingerprints.delete(name);
+        }
+        for (const [name, cred] of desiredCredentials) {
+            if (nosanaServices.has(name)) continue;
+            const service = await initNosanaService(name, cred.privateKey, cred.apiKey, process.env.SOLANA_RPC_URL);
             if (service) {
                 nosanaServices.set(name, service);
-                credentialFingerprints.set(name, newFingerprint);
-                if (name === 'default') {
-                    defaultNosanaService = service;
-                }
-            } else {
-                // Init failed - log error and keep old service if it exists
-                console.error(`[Sidecar] Failed to init Nosana Service '${name}'. ${oldService ? 'Keeping existing service.' : 'No fallback available.'}`);
-                if (oldService) {
-                    console.warn(`[Sidecar] Service '${name}' may be using stale credentials until next successful init.`);
-                }
+                credentialFingerprints.set(name, computeFingerprint(cred.privateKey, cred.apiKey));
             }
         }
-
-        // If no "default" service set but we have at least one, pick the first
-        if (!defaultNosanaService && nosanaServices.size > 0) {
-            const firstName = nosanaServices.keys().next().value;
-            if (firstName) {
-                defaultNosanaService = nosanaServices.get(firstName)!;
-                console.log(`[Sidecar] No 'default' credential found. Using '${firstName}' as default service.`);
-            }
-        }
-
-        if (nosanaServices.size === 0 && !configFetchedOnce) {
-            console.warn("[Sidecar] No Nosana credentials configured. Nosana module disabled.");
-        } else if (nosanaServices.size > 0) {
-            console.log(`[Sidecar] Active Nosana credentials: [${Array.from(nosanaServices.keys()).join(', ')}]`);
-        }
-
-        configFetchedOnce = true;
-
-    } catch (e: any) {
-        if (e.code === 'ECONNREFUSED') {
-            console.warn("[Sidecar] Gateway unavailable. Retrying...");
-        } else {
-            console.error(`[Sidecar] Error fetching config: ${e.message}`);
-        }
+    } catch {
+        console.error('[Sidecar] Could not refresh credentials from the gateway. Retrying.');
+    } finally {
+        fetchingConfig = false;
     }
-};
+}
 
 // --- NOSANA ROUTES ---
 const nosanaRouter = express.Router();
@@ -277,13 +179,14 @@ const isJobTerminated = (state: any): boolean => {
 
 // Middleware to check initialization
 nosanaRouter.use((req, res, next) => {
-    const credName = req.body?.credentialName || req.query?.credentialName;
-    const service = getNosanaService(credName as string);
+    const credName = req.body?.credentialName ?? req.query?.credentialName;
+    if (credName !== undefined && (typeof credName !== 'string' || !credName.trim())) {
+        return res.status(400).json({ error: 'Invalid credential name' });
+    }
+    const service = getNosanaService(credName);
     if (!service) {
         return res.status(503).json({
-            error: credName
-                ? `Nosana Service '${credName}' not initialized`
-                : "Nosana Service not initialized"
+            error: "Nosana account unavailable"
         });
     }
     (req as any).nosanaService = service;
@@ -295,13 +198,13 @@ nosanaRouter.get('/balance', async (req, res) => {
         const service = (req as any).nosanaService as NosanaService;
         const balance = await service.getBalance();
         res.json(balance);
-    } catch (e: any) {
-        res.status(500).json({ error: e.message });
+    } catch {
+        res.status(500).json({ error: "Nosana request failed" });
     }
 });
 
 nosanaRouter.post('/jobs/launch', async (req, res) => {
-    const { jobDefinition, marketAddress, resources_allocated, isConfidential = true, credentialName } = req.body;
+    const { jobDefinition, marketAddress, resources_allocated, isConfidential = true, credentialName } = req.body ?? {};
     if (!jobDefinition || !marketAddress) return res.status(400).json({ error: "Missing definition/market" });
 
     try {
@@ -320,16 +223,16 @@ nosanaRouter.post('/jobs/launch', async (req, res) => {
                 resources_allocated: resources_allocated || { gpu_allocated: 1, vcpu_allocated: 8, ram_gb_allocated: 32 },
                 credentialName,
             }
-        ).catch(console.error);
+        ).catch(() => console.error('[Sidecar] Job monitoring stopped unexpectedly'));
 
         res.json(result);
-    } catch (e: any) {
-        res.status(500).json({ error: e.message });
+    } catch {
+        res.status(500).json({ error: "Nosana request failed" });
     }
 });
 
 nosanaRouter.post('/jobs/stop', async (req, res) => {
-    const { jobAddress } = req.body;
+    const { jobAddress } = req.body ?? {};
     if (!jobAddress) return res.status(400).json({ error: "Missing jobAddress" });
 
     try {
@@ -337,8 +240,8 @@ nosanaRouter.post('/jobs/stop', async (req, res) => {
         service.markJobAsStopping(jobAddress);
         const result = await service.stopJob(jobAddress);
         res.json(result);
-    } catch (e: any) {
-        res.status(500).json({ error: e.message });
+    } catch {
+        res.status(500).json({ error: "Nosana request failed" });
     }
 });
 
@@ -347,8 +250,8 @@ nosanaRouter.get('/jobs/:address', async (req, res) => {
         const service = (req as any).nosanaService as NosanaService;
         const result = await service.getJob(req.params.address);
         res.json(result);
-    } catch (e: any) {
-        res.status(500).json({ error: e.message });
+    } catch {
+        res.status(500).json({ error: "Nosana request failed" });
     }
 });
 
@@ -357,23 +260,26 @@ nosanaRouter.get('/jobs/:address/logs', async (req, res) => {
         const service = (req as any).nosanaService as NosanaService;
         const result = await service.getJobLogs(req.params.address);
         res.json(result);
-    } catch (e: any) {
-        res.status(500).json({ error: e.message });
+    } catch {
+        res.status(500).json({ error: "Nosana request failed" });
     }
 });
 
 app.use('/nosana', express.json(), nosanaRouter);
+// Never let Express echo malformed job payloads or stack traces.
+const rejectBody: express.ErrorRequestHandler = (error, _req, res, _next) => {
+    res.status(error.status === 413 ? 413 : 400).json({ error: 'Invalid request body' });
+};
+app.use(rejectBody);
 
 
 // --- GLOBAL HEALTH ---
 app.get('/health', (req, res) => {
     res.json({
         status: "ok",
-        service: "depin-sidecar",
+        service: "inferia-nosana",
         modules: {
-            akash: "disabled",
-            nosana: defaultNosanaService ? "active" : "disabled",
-            credentials: Array.from(nosanaServices.keys())
+            nosana: nosanaServices.size ? "active" : "disabled"
         },
         config_source: "gateway-api"
     });
@@ -381,7 +287,7 @@ app.get('/health', (req, res) => {
 
 // --- WEBSOCKET LOG STREAMING ---
 wss.on('connection', (ws: WebSocket) => {
-    console.log("[WS] New client connected");
+    ws.on('error', () => console.warn('[WS] Log connection closed unexpectedly'));
     let streamer: any = null;
 
     ws.on('message', async (message: string) => {
@@ -405,9 +311,7 @@ wss.on('connection', (ws: WebSocket) => {
                     if (!service) {
                         ws.send(JSON.stringify({
                             type: 'error',
-                            message: credentialName
-                                ? `Nosana Service '${credentialName}' not initialized`
-                                : 'Nosana Service not initialized'
+                            message: 'Nosana account unavailable'
                         }));
                         return;
                     }
@@ -428,7 +332,7 @@ wss.on('connection', (ws: WebSocket) => {
                                 const sendLogs = (logs: any) => {
                                     if (Array.isArray(logs)) {
                                         logs.forEach(l => {
-                                            const line = typeof l === 'string' ? l : (l.log || l.message || (l.logs ? null : JSON.stringify(l)));
+                                            const line = typeof l === 'string' ? l : (l.log || l.message);
                                             if (line) {
                                                 ws.send(JSON.stringify({ type: 'log', data: line }));
                                             } else if (l.logs) {
@@ -458,7 +362,7 @@ wss.on('connection', (ws: WebSocket) => {
                                     }
 
                                     if (!foundLogs) {
-                                        ws.send(JSON.stringify({ type: 'log', data: `[SYSTEM] Raw Result: ${JSON.stringify(result, null, 2)}` }));
+                                        ws.send(JSON.stringify({ type: 'log', data: '[SYSTEM] No historical logs found.' }));
                                     }
                                 }
 
@@ -473,8 +377,8 @@ wss.on('connection', (ws: WebSocket) => {
                         // Pass Nosana deployment ID for SDK auth header generation
                         const nosanaDeploymentId = (job as any).deploymentId || jobId;
                         // Get the actual job address (not deployment ID) for log streaming
-                        const nosanaJobAddress = (job as any).jobAddress && (job as any).jobAddress.length >= 43 
-                            ? (job as any).jobAddress 
+                        const nosanaJobAddress = (job as any).jobAddress && (job as any).jobAddress.length >= 43
+                            ? (job as any).jobAddress
                             : jobId;
                         streamer = await service.getLogStreamer(nosanaDeploymentId);
 
@@ -502,7 +406,7 @@ wss.on('connection', (ws: WebSocket) => {
                                             const sendLogs = (logs: any) => {
                                                 if (Array.isArray(logs)) {
                                                     logs.forEach((l: any) => {
-                                                        const line = typeof l === 'string' ? l : (l.log || l.message || (l.logs ? null : JSON.stringify(l)));
+                                                        const line = typeof l === 'string' ? l : (l.log || l.message);
                                                         if (line) {
                                                             ws.send(JSON.stringify({ type: 'log', data: line }));
                                                         } else if (l.logs) {
@@ -533,8 +437,8 @@ wss.on('connection', (ws: WebSocket) => {
                                     ws.send(JSON.stringify({ type: 'log', data: `[SYSTEM] Job still running (state: ${jobStatus.jobState})...` }));
 
                                 } catch (err: any) {
-                                    console.error(`[WS] Polling error:`, err.message);
-                                    ws.send(JSON.stringify({ type: 'error', message: err.message }));
+                                    console.error('[WS] Log polling failed');
+                                    ws.send(JSON.stringify({ type: 'error', message: 'Log stream unavailable' }));
                                     clearInterval(pollInterval);
                                 }
                             }, 10000); // Poll every 10 seconds
@@ -552,7 +456,7 @@ wss.on('connection', (ws: WebSocket) => {
 
                         streamer.on('error', (err: Error) => {
                             if (ws.readyState === WebSocket.OPEN) {
-                                ws.send(JSON.stringify({ type: 'error', message: err.message }));
+                                ws.send(JSON.stringify({ type: 'error', message: 'Log stream unavailable' }));
                             }
                         });
 
@@ -561,7 +465,7 @@ wss.on('connection', (ws: WebSocket) => {
                         // We need to fetch the actual job address from the deployment
                         const returnedJobAddress = job.jobAddress;
                         let activeJobAddress = returnedJobAddress;
-                        
+
                         // If jobAddress is a deployment ID (short), we need to get the actual job address
                         if (!activeJobAddress || activeJobAddress.length < 43) {
                             // Try to get the actual job address from the deployment
@@ -576,22 +480,22 @@ wss.on('connection', (ws: WebSocket) => {
                                     }
                                 }
                             } catch (e) {
-                                console.log(`[WS] Could not resolve job address:`, e);
+                                console.warn("[WS] Could not resolve job address");
                             }
                         }
-                        
+
                         // Fallback to deployment ID if we can't resolve job address
                         if (!activeJobAddress || activeJobAddress.length < 43) {
                             activeJobAddress = jobId;
                         }
-                        
+
                         const activeNodeAddress = nodeAddress || job.nodeAddress;
 
                         if (!activeNodeAddress) {
                             // Deployment not found or finished - fetch historical logs instead
                             console.log(`[WS] No active node address - deployment may be finished. Fetching historical logs...`);
                             ws.send(JSON.stringify({ type: 'log', data: "[SYSTEM] Deployment appears to be finished. Fetching historical logs..." }));
-                            
+
                             try {
                                 const logsData = await service.getJobLogs(jobId);
                                 if (logsData.status === 'completed') {
@@ -599,7 +503,7 @@ wss.on('connection', (ws: WebSocket) => {
                                     const sendLogs = (logs: any) => {
                                         if (Array.isArray(logs)) {
                                             logs.forEach((l: any) => {
-                                                const line = typeof l === 'string' ? l : (l.log || l.message || (l.logs ? null : JSON.stringify(l)));
+                                                const line = typeof l === 'string' ? l : (l.log || l.message);
                                                 if (line) {
                                                     ws.send(JSON.stringify({ type: 'log', data: line }));
                                                 } else if (l.logs) {
@@ -627,7 +531,7 @@ wss.on('connection', (ws: WebSocket) => {
                                     ws.send(JSON.stringify({ type: 'log', data: "[SYSTEM] Historical logs are not available." }));
                                 }
                             } catch (e: any) {
-                                ws.send(JSON.stringify({ type: 'error', message: `Could not fetch logs: ${e.message}` }));
+                                ws.send(JSON.stringify({ type: 'error', message: 'Could not fetch logs' }));
                             }
                             return;
                         }
@@ -635,14 +539,14 @@ wss.on('connection', (ws: WebSocket) => {
                         console.log(`[WS] Subscribed to Nosana live logs: ${activeJobAddress} on node ${activeNodeAddress}`);
                         await streamer.connect(activeNodeAddress, activeJobAddress);
                     } catch (e: any) {
-                        ws.send(JSON.stringify({ type: 'error', message: `Failed to initialize logs: ${e.message}` }));
+                        ws.send(JSON.stringify({ type: 'error', message: 'Failed to initialize logs' }));
                     }
                 } else if (provider === 'akash') {
                     ws.send(JSON.stringify({ type: 'error', message: retiredProvider }));
                 }
             }
         } catch (e) {
-            console.error("[WS] Error handling message:", e);
+            ws.send(JSON.stringify({ type: "error", message: "Invalid log subscription" }));
         }
     });
 
@@ -661,8 +565,8 @@ wss.on('connection', (ws: WebSocket) => {
 });
 
 if (require.main === module) {
-    server.listen(PORT, '0.0.0.0', () => {
-        console.log(`DePIN Sidecar (HTTP + WS) running on port ${PORT}`);
+    server.listen(PORT, process.env.DEPIN_SIDECAR_HOST || '127.0.0.1', () => {
+        console.log(`Nosana service listening on port ${PORT}`);
         const polling = setInterval(fetchConfigFromGateway, 10000);
         server.once('close', () => clearInterval(polling));
         void fetchConfigFromGateway();

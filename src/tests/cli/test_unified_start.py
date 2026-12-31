@@ -1,181 +1,138 @@
-"""Tests for the unified-start CLI process specification.
+"""Composition of the unified web service, orchestration and optional helpers."""
 
-Verifies that _unified_process_specs() collapses the three separate web
-processes (api-gateway, inference, dashboard) into a single unified-web
-process, while keeping non-web services exactly as before.
-"""
+import os
+import subprocess
+import sys
+from unittest.mock import Mock
 
+import pytest
 
-
-def test_unified_process_specs_collapses_web_into_one():
-    from cli import _unified_process_specs
-
-    specs = _unified_process_specs()
-    names = {n for n, _ in specs}
-
-    # The unified web process must be present
-    assert "unified-web" in names
-
-    # The three separate web processes must be gone
-    old_web = {"api-gateway", "inference", "dashboard"}
-    overlap = old_web & names
-    assert old_web.isdisjoint(names), (
-        f"Expected old web processes removed, but found: {overlap}"
-    )
-
-    # Non-web services stay separate
-    assert "orchestration-api" in names
+import cli
+from common.service_ports import validate_listener_ports
+from orchestration.provisioning.engine import registry
+from orchestration.provisioning.engine.base import (
+    ProviderCapabilities,
+    ProviderCompanion,
+)
+from orchestration.provisioning.engine.catalog import ProviderConfigError
+from providers.worker.worker_adapter import WorkerAdapter
 
 
-def test_unified_web_target_is_run_unified_web():
-    from cli import _unified_process_specs, run_unified_web
-
-    specs = dict(_unified_process_specs())
-    assert specs["unified-web"] is run_unified_web
-
-
-def test_default_services_only_start_web_and_orchestration(monkeypatch):
-    from cli import _unified_process_specs
-    from orchestration.provisioning.engine import registry
+@pytest.fixture(autouse=True)
+def worker_only(monkeypatch):
     monkeypatch.setattr(registry, "ADAPTER_REGISTRY", registry.load_providers("worker"))
-    monkeypatch.delenv("INFERIA_INPROC_DEPLOYMENT_WORKER", raising=False)
-    assert list(dict(_unified_process_specs())) == ["unified-web", "orchestration-api"]
+    for key in ("INFERIA_INPROC_DEPLOYMENT_WORKER", "APP_PORT", "HTTP_PORT", "GRPC_PORT"):
+        monkeypatch.delenv(key, raising=False)
 
 
-def test_sidecar_and_standalone_worker_are_opt_in(monkeypatch):
-    from cli import _unified_process_specs, run_worker, run_nosana_sidecar
-    from orchestration.provisioning.engine import registry
-    monkeypatch.setattr(registry, "ADAPTER_REGISTRY", registry.load_providers("nosana"))
-    monkeypatch.setenv("INFERIA_INPROC_DEPLOYMENT_WORKER", "0")
-    specs = dict(_unified_process_specs())
-    assert specs["orchestration-worker"] is run_worker
-    assert specs["nosana-sidecar"] is run_nosana_sidecar
+def test_default_stack_has_one_web_listener_and_no_helpers():
+    assert cli._unified_process_specs() == [
+        ("unified-web", cli.run_unified_web),
+        ("orchestration-api", cli.run_orchestration_service),
+    ]
 
 
-def test_unified_process_specs_no_duplicate_names():
-    """Process names must be unique."""
-    from cli import _unified_process_specs
-
-    specs = _unified_process_specs()
-    names = [n for n, _ in specs]
-    assert len(names) == len(set(names)), f"Duplicate process names found: {names}"
-
-
-def test_run_unified_web_is_callable():
-    """run_unified_web must be importable and callable."""
-    from cli import run_unified_web
-
-    assert callable(run_unified_web)
-
-
-def test_unified_process_specs_returns_list_of_tuples():
-    """Return type must be a list of (str, callable) tuples."""
-    from cli import _unified_process_specs
-
-    specs = _unified_process_specs()
-    assert isinstance(specs, list), "Expected a list"
-    for item in specs:
-        assert isinstance(item, tuple) and len(item) == 2, f"Expected (name, target) tuple, got: {item}"
-        name, target = item
-        assert isinstance(name, str), f"Name must be a string, got: {type(name)}"
-        assert callable(target), f"Target must be callable, got: {type(target)}"
-
-
-def test_loopback_env_points_services_at_mount_prefixes(monkeypatch):
-    """In unified mode the co-located services must call each other via the
-    mount prefixes (/api, /inf) on the loopback, or bare /internal POSTs fall
-    through to the SPA catch-all and 405."""
-    from cli import _set_unified_loopback_env
-
-    monkeypatch.delenv("API_GATEWAY_URL", raising=False)
-    monkeypatch.delenv("INFERENCE_URL", raising=False)
-
-    _set_unified_loopback_env(8000)
-
-    import os
-    assert os.environ["API_GATEWAY_URL"] == "http://localhost:8000/api"
-    assert os.environ["INFERENCE_URL"] == "http://localhost:8000/inf"
-
-
-def test_loopback_env_honors_app_port(monkeypatch):
-    from cli import _set_unified_loopback_env
-
-    monkeypatch.delenv("API_GATEWAY_URL", raising=False)
-    monkeypatch.delenv("INFERENCE_URL", raising=False)
-
-    _set_unified_loopback_env(9100)
-
-    import os
-    assert os.environ["API_GATEWAY_URL"] == "http://localhost:9100/api"
-    assert os.environ["INFERENCE_URL"] == "http://localhost:9100/inf"
-
-
-def test_loopback_env_does_not_override_explicit(monkeypatch):
-    """setdefault: an explicit env (e.g. split mode) must win."""
-    from cli import _set_unified_loopback_env
-
-    monkeypatch.setenv("API_GATEWAY_URL", "http://gw.internal:8000")
-    monkeypatch.setenv("INFERENCE_URL", "http://inf.internal:8001")
-
-    _set_unified_loopback_env(8000)
-
-    import os
-    assert os.environ["API_GATEWAY_URL"] == "http://gw.internal:8000"
-    assert os.environ["INFERENCE_URL"] == "http://inf.internal:8001"
-
-
-# --- DePIN sidecar gateway URL (the Nosana "Service not initialized" fix) ---
-# The sidecar runs as its own process and must derive the /api mount itself;
-# without /api its config poll hits the SPA catch-all and no DePIN credentials
-# load (nosana "disabled" -> deploy 503).
-
-
-def test_sidecar_gateway_url_defaults_to_api_mount():
-    from cli import _sidecar_api_gateway_url
-
-    assert _sidecar_api_gateway_url({}) == "http://localhost:8000/api"
-
-
-def test_sidecar_gateway_url_honors_app_port():
-    from cli import _sidecar_api_gateway_url
-
-    assert _sidecar_api_gateway_url({"APP_PORT": "9100"}) == "http://localhost:9100/api"
-
-
-def test_sidecar_gateway_url_preserves_explicit():
-    """Split-mode operators set API_GATEWAY_URL to the gateway's own host."""
-    from cli import _sidecar_api_gateway_url
-
-    assert (
-        _sidecar_api_gateway_url({"API_GATEWAY_URL": "http://gw.internal:8000"})
-        == "http://gw.internal:8000"
+def test_worker_only_start_does_not_import_optional_plugin(monkeypatch):
+    monkeypatch.setenv("INFERIA_COMPUTE_PROVIDERS", "worker")
+    subprocess.run(
+        [sys.executable, "-c", """
+import sys, cli
+cli._unified_process_specs()
+assert "inferia_nosana" not in sys.modules
+"""],
+        check=True,
     )
 
 
-def test_sidecar_gateway_url_never_bare_localhost_without_api():
-    """Regression: the old fallback was bare http://localhost:8000 (no /api),
-    which made the sidecar poll the SPA catch-all and load zero credentials."""
-    from cli import _sidecar_api_gateway_url
+@pytest.fixture
+def optional_service(monkeypatch):
+    class Adapter(WorkerAdapter):
+        COMPANION = ProviderCompanion(
+            run=Mock(), check=Mock(), build=Mock(), ports=(("HELPER_PORT", "3022"),)
+        )
 
-    url = _sidecar_api_gateway_url({})
-    assert url.endswith("/api"), f"sidecar gateway URL must include /api mount, got {url!r}"
+    monkeypatch.setattr(registry, "ADAPTER_REGISTRY", {"test": Adapter, "alias": Adapter})
+    monkeypatch.delenv("HELPER_PORT", raising=False)
+    return Adapter.COMPANION
+
+
+def test_standalone_worker_and_one_helper_per_adapter(monkeypatch, optional_service):
+    monkeypatch.setenv("INFERIA_INPROC_DEPLOYMENT_WORKER", "0")
+    specs = cli._unified_process_specs("dev")
+    assert [name for name, _ in specs] == [
+        "unified-web", "orchestration-api", "orchestration-worker", "test-sidecar",
+    ]
+    targets = dict(specs)
+    assert targets["orchestration-worker"] is cli.run_worker
+    queue = Mock()
+    targets["test-sidecar"](queue)
+    optional_service.check.assert_called_once_with("dev")
+    optional_service.run.assert_called_once_with(queue, env="dev")
+
+
+def test_only_development_init_builds_enabled_helpers(monkeypatch, optional_service):
+    monkeypatch.setattr("cli.init.init_databases", Mock())
+    monkeypatch.setattr(cli, "build_dashboard", Mock())
+    cli.run_init()
+    optional_service.build.assert_not_called()
+    cli.run_init("dev")
+    optional_service.build.assert_called_once_with()
+
+
+def test_missing_required_companion_reports_provider(monkeypatch):
+    class Incomplete(WorkerAdapter):
+        CAPABILITIES = ProviderCapabilities(requires_sidecar=True)
+
+    monkeypatch.setattr(registry, "ADAPTER_REGISTRY", {"incomplete": Incomplete})
+    with pytest.raises(ProviderConfigError, match="incomplete.*companion"):
+        cli._unified_process_specs()
+
+
+@pytest.mark.parametrize("start", [cli.run_all, cli.run_orchestration_stack])
+def test_failed_companion_preflight_stops_entire_start(monkeypatch, optional_service, start):
+    monkeypatch.setattr(cli, "_supervise", Mock())
+    optional_service.check.side_effect = RuntimeError("missing dependency")
+    with pytest.raises(RuntimeError, match="missing dependency"):
+        start()
+    optional_service.check.assert_called_once_with("production")
+    cli._supervise.assert_not_called()
+
+
+def test_only_enabled_listeners_reserve_ports(monkeypatch, optional_service):
+    monkeypatch.setenv("HELPER_PORT", "8000")
+    cli._orchestration_process_specs()
+    with pytest.raises(ValueError, match="HELPER_PORT and APP_PORT"):
+        cli._unified_process_specs()
+    monkeypatch.setenv("HELPER_PORT", "8080")
+    with pytest.raises(ValueError, match="HELPER_PORT and HTTP_PORT"):
+        cli._orchestration_process_specs()
 
 
 def test_port_collisions_and_invalid_values_fail_before_start(monkeypatch):
-    import pytest
-    from common.service_ports import validate_listener_ports
-
     monkeypatch.setenv("APP_PORT", "8080")
-    monkeypatch.setenv("HTTP_PORT", "8080")
-    monkeypatch.setenv("GRPC_PORT", "50051")
     with pytest.raises(ValueError, match="APP_PORT and HTTP_PORT"):
         validate_listener_ports()
     monkeypatch.setenv("APP_PORT", "8181")
-    monkeypatch.setenv("DEPIN_SIDECAR_PORT", "8181")
-    validate_listener_ports()
-    with pytest.raises(ValueError, match="DEPIN_SIDECAR_PORT"):
-        validate_listener_ports(sidecar=True)
+    with pytest.raises(ValueError, match="Multiple listeners configured with HTTP_PORT"):
+        validate_listener_ports(extra_ports=[("HTTP_PORT", "9001")])
     for port in ("0", "65536", "wrong"):
         monkeypatch.setenv("GRPC_PORT", port)
         with pytest.raises(ValueError, match="GRPC_PORT"):
             validate_listener_ports()
+
+
+@pytest.mark.parametrize("port", [8000, 9100])
+def test_unified_services_use_mount_prefixes(monkeypatch, port):
+    monkeypatch.delenv("API_GATEWAY_URL", raising=False)
+    monkeypatch.delenv("INFERENCE_URL", raising=False)
+    cli._set_unified_loopback_env(port)
+    assert os.environ["API_GATEWAY_URL"] == f"http://localhost:{port}/api"
+    assert os.environ["INFERENCE_URL"] == f"http://localhost:{port}/inf"
+
+
+def test_loopback_env_does_not_override_explicit(monkeypatch):
+    monkeypatch.setenv("API_GATEWAY_URL", "http://gw.internal:8000")
+    monkeypatch.setenv("INFERENCE_URL", "http://inf.internal:8001")
+    cli._set_unified_loopback_env(8000)
+    assert os.environ["API_GATEWAY_URL"] == "http://gw.internal:8000"
+    assert os.environ["INFERENCE_URL"] == "http://inf.internal:8001"

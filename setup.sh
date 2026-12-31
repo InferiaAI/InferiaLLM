@@ -332,10 +332,14 @@ generate_env() {
 # ---- docker helpers ---------------------------------------------------------
 compose() {
   local files=(-f "$BASE_COMPOSE_FILE")
-  local providers ssh_file
+  local providers ssh_file overrides
   # Explicit -f arguments take precedence over the COMPOSE_FILE in .env.
-  # Honor the same kind override on later setup --build and --down calls.
-  if [[ ":$(_env_get COMPOSE_FILE):" == *":$KIND_OVERRIDE:"* ]]; then
+  # Reuse the bundled overrides on later setup --build and --down calls.
+  overrides=":$(_env_get COMPOSE_FILE):"
+  if [[ "$overrides" == *":deploy/compose.qwen4.yaml:"* ]]; then
+    files+=(-f "$SCRIPT_DIR/deploy/compose.qwen4.yaml")
+  fi
+  if [[ "$overrides" == *":$KIND_OVERRIDE:"* ]]; then
     files+=(-f "$SCRIPT_DIR/$KIND_OVERRIDE")
     if [[ "${SEED_KIND_CONFIG:-0}" == 1 ]]; then
       files+=(-f "$SCRIPT_DIR/deploy/compose.kind-init.yaml")

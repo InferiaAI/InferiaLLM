@@ -1,6 +1,8 @@
 {
-    "name": "depin-sidecar",
-    "version": "1.0.0",
+    "name": "inferia-nosana-service",
+    "private": true,
+    "version": "0.2.0-beta.1",
+    "license": "Apache-2.0",
     "description": "Optional Nosana compute sidecar",
     "main": "dist/server.js",
     "scripts": {
@@ -12,23 +14,18 @@
     "dependencies": {
         "@nosana/kit": "2.27.2",
         "@solana/kit": "8.3.0",
-        "axios": "1.23.0",
         "bs58": "6.0.0",
-        "cors": "2.8.6",
-        "dotenv": "16.6.1",
         "express": "4.22.3",
         "ws": "8.23.4"
     },
     "devDependencies": {
         "@nosana/types": "2.27.0",
-        "@types/cors": "2.8.19",
         "@types/express": "4.17.25",
         "@types/node": "22.20.8",
         "@types/ws": "8.18.2",
         "ts-node": "10.9.2",
         "typescript": "5.9.3"
     },
-    "private": true,
     "engines": {
         "node": ">=22.12.0"
     }

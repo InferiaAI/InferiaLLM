@@ -13,7 +13,7 @@ from unittest.mock import patch
 # job_builder computes INTERNAL_API_KEY from settings AT IMPORT, so patch first.
 _mock_settings = type("Settings", (), {"internal_api_key": "test-key"})()
 with patch("orchestration.config.settings", _mock_settings):
-    from providers.nosana.job_builder import (
+    from inferia_nosana.job_builder import (
         _sanitize_op_id,
         _OPID_MAX_LEN,
         create_vllm_job,

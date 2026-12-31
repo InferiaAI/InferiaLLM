@@ -1,6 +1,7 @@
 import argparse
 import sys
 import signal
+from functools import partial
 from multiprocessing.connection import wait
 import os
 import shutil
@@ -9,7 +10,8 @@ import multiprocessing
 import traceback
 from startup_ui import StartupUI
 from dotenv import load_dotenv, find_dotenv
-from common.service_ports import orchestration_http_url, depin_sidecar_port
+from common.service_ports import orchestration_http_url, validate_listener_ports
+from common.version import APP_VERSION
 
 
 def _load_env():
@@ -126,98 +128,6 @@ def run_worker(queue=None):
             queue.put(ServiceFailed("Orchestration Worker", error=str(e)))
 
 
-def run_nosana_sidecar(queue=None, env: str = "production"):
-    """
-    Runs the DePIN Sidecar (Node.js service).
-    """
-    from startup_events import ServiceStarting, ServiceStarted, ServiceFailed
-
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    sidecar_dir = os.path.join(
-        base_dir, "orchestration/services/depin-sidecar"
-    )
-
-    print(f"[DePIN] Starting Sidecar from {sidecar_dir}")
-
-    if not os.path.isdir(sidecar_dir):
-        print(f"[DePIN] Error: Sidecar directory not found at {sidecar_dir}")
-        return
-
-    node_modules = os.path.join(sidecar_dir, "node_modules")
-
-    try:
-        if queue:
-            queue.put(ServiceStarting("nosana-sidecar"))
-        if not os.path.isdir(node_modules):
-            if env != "dev":
-                raise RuntimeError("Rebuild the optional compute component before starting it")
-            subprocess.run(["npm", "ci"], cwd=sidecar_dir, check=True)
-
-        # Keep database credentials, worker signing keys and unrelated provider
-        # settings out of the optional child process.
-        allowed = {
-            "PATH", "HOME", "TMPDIR", "LANG", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE",
-            "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "APP_PORT", "API_GATEWAY_URL",
-            "INTERNAL_API_KEY", "ORCHESTRATOR_URL", "DEPIN_SIDECAR_PORT",
-            "DEPLOYMENT_START_TIMEOUT_MS", "NOSANA_API_URL", "NOSANA_CLIENT_MANAGER_URL",
-            "NOSANA_INGRESS_DOMAIN", "SOLANA_RPC_URL",
-        }
-        node_env = {key: value for key, value in os.environ.items() if key in allowed}
-        node_env["NODE_ENV"] = "development" if env == "dev" else "production"
-        # Unified single-port deployment mounts the gateway at /api on APP_PORT;
-        # the sidecar must poll /api/internal/config/credentials or it hits the
-        # SPA catch-all and loads no DePIN credentials. See
-        # _sidecar_api_gateway_url. An explicit API_GATEWAY_URL (split mode) wins.
-        node_env["API_GATEWAY_URL"] = _sidecar_api_gateway_url(node_env)
-        # The sidecar also calls BACK to the orchestration control plane
-        # (watchdog + job monitoring) via ORCHESTRATOR_URL, and binds its own
-        # HTTP/WS port. Derive both from the same env knobs the Python side uses
-        # so a host-network port remap reaches the right place and the sidecar's
-        # bind matches the URL the control plane dials. setdefault → an explicit
-        # ORCHESTRATOR_URL / DEPIN_SIDECAR_PORT (split mode) still wins.
-        node_env.setdefault("ORCHESTRATOR_URL", orchestration_http_url())
-        node_env.setdefault("DEPIN_SIDECAR_PORT", depin_sidecar_port())
-
-        print("[DePIN] Launching sidecar...")
-        cmd = ["node", "dist/server.js"]
-        if env == "dev":
-            cmd = ["node", "node_modules/ts-node/dist/bin.js", "src/server.ts"]
-
-        # Keep this child alive for the supervisor, and reap Node on shutdown.
-        previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
-        try:
-            process = subprocess.Popen(cmd, cwd=sidecar_dir, env=node_env)
-            try:
-                if queue:
-                    queue.put(ServiceStarted("nosana-sidecar", "Node.js"))
-                raise SystemExit(process.wait())
-            finally:
-                if process.poll() is None:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
-        finally:
-            signal.signal(signal.SIGTERM, previous)
-
-    except FileNotFoundError as e:
-        print("[Nosana] Error: missing Node.js runtime or build tool.")
-        if queue:
-            queue.put(ServiceFailed("nosana-sidecar", str(e)))
-    except KeyboardInterrupt:
-        pass
-    except subprocess.CalledProcessError as e:
-        print("[DePIN] Sidecar process failed")
-        if queue:
-            queue.put(ServiceFailed("nosana-sidecar", str(e)))
-    except Exception as e:
-        print(f"[Nosana] Error: {e}")
-        if queue:
-            queue.put(ServiceFailed("nosana-sidecar", str(e)))
-
-
 def _set_unified_loopback_env(port: int) -> None:
     """Point the co-located services at each other through the unified MOUNT
     prefixes on the loopback. In unified mode the gateway is mounted at /api and
@@ -235,26 +145,6 @@ def _set_unified_loopback_env(port: int) -> None:
     """
     os.environ.setdefault("API_GATEWAY_URL", f"http://localhost:{port}/api")
     os.environ.setdefault("INFERENCE_URL", f"http://localhost:{port}/inf")
-
-
-def _sidecar_api_gateway_url(env: dict) -> str:
-    """Gateway base URL the DePIN sidecar polls for /internal/config/credentials.
-
-    The sidecar runs as its OWN process (it does not inherit
-    _set_unified_loopback_env's os.environ mutations), so it must derive the
-    same unified mount itself. In unified single-port mode the gateway is
-    mounted at ``/api`` on APP_PORT; WITHOUT the ``/api`` prefix the request
-    falls through to the ``/`` SPA StaticFiles catch-all and returns HTML, so
-    ``data.providers`` is undefined, the sidecar loads ZERO credentials, and
-    the optional sidecar reports ``disabled`` -> deploys 503
-    with "Nosana Service '<name>' not initialized". An explicit API_GATEWAY_URL
-    (split mode, where the gateway is a different host) is preserved.
-    """
-    explicit = env.get("API_GATEWAY_URL")
-    if explicit:
-        return explicit
-    port = env.get("APP_PORT", "8000")
-    return f"http://localhost:{port}/api"
 
 
 def run_unified_web(queue=None):
@@ -294,21 +184,50 @@ def run_unified_web(queue=None):
         raise
 
 
-def _orchestration_process_specs():
+def _provider_companions():
+    from orchestration.provisioning.engine.base import ProviderCompanion
+    from orchestration.provisioning.engine.catalog import ProviderConfigError
     from orchestration.provisioning.engine.registry import ADAPTER_REGISTRY
 
+    # Multiple provider IDs can refer to the same adapter class.
+    seen = set()
+    for name, adapter in ADAPTER_REGISTRY.items():
+        if adapter in seen:
+            continue
+        seen.add(adapter)
+        helper = adapter.COMPANION
+        if helper is None and not adapter.CAPABILITIES.requires_sidecar:
+            continue
+        if (
+            not isinstance(helper, ProviderCompanion)
+            or not callable(helper.run)
+            or not callable(helper.check)
+            or (helper.build is not None and not callable(helper.build))
+        ):
+            raise ProviderConfigError(f"Compute plugin {name!r} has no valid companion")
+        yield f"{name}-sidecar", helper
+
+
+def _orchestration_process_specs(env="production", *, web=False):
     from orchestration.recipes import known_engines
+
     known_engines()  # Validate overrides before starting either service.
+    companions = list(_provider_companions())
+    validate_listener_ports(
+        web=web,
+        extra_ports=(port for _, helper in companions for port in helper.ports),
+    )
     processes = [("orchestration-api", run_orchestration_service)]
     if os.environ.get("INFERIA_INPROC_DEPLOYMENT_WORKER", "1") == "0":
         processes.append(("orchestration-worker", run_worker))
-    if any(c.CAPABILITIES.requires_sidecar for c in ADAPTER_REGISTRY.values()):
-        processes.append(("nosana-sidecar", run_nosana_sidecar))
+    for name, helper in companions:
+        helper.check(env)
+        processes.append((name, partial(helper.run, env=env)))
     return processes
 
 
-def _unified_process_specs():
-    return [("unified-web", run_unified_web), *_orchestration_process_specs()]
+def _unified_process_specs(env="production"):
+    return [("unified-web", run_unified_web), *_orchestration_process_specs(env, web=True)]
 
 
 def run_dashboard(queue=None):
@@ -399,42 +318,6 @@ def build_dashboard():
     shutil.copytree(source / "dist", base / "dashboard", dirs_exist_ok=True)
 
 
-def build_sidecar():
-    """
-    Builds the DePIN Sidecar (Node.js service).
-    """
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    sidecar_dir = os.path.join(
-        base_dir, "orchestration/services/depin-sidecar"
-    )
-
-    print(f"[inferia:init] Building Sidecar at {sidecar_dir}")
-
-    if not os.path.isdir(sidecar_dir):
-        print(f"[inferia:init] Error: Sidecar directory not found at {sidecar_dir}")
-        return
-
-    node_modules = os.path.join(sidecar_dir, "node_modules")
-
-    try:
-        if not os.path.isdir(node_modules):
-            print("[inferia:init] Installing sidecar dependencies...")
-            subprocess.run(["npm", "ci"], cwd=sidecar_dir, check=True)
-
-        print("[inferia:init] Building sidecar...")
-        subprocess.run(["npm", "run", "build"], cwd=sidecar_dir, check=True)
-        print("[inferia:init] Sidecar built successfully.")
-
-    except FileNotFoundError:
-        print(
-            "[inferia:init] Error: 'npm' command not found. Ensure Node.js is installed."
-        )
-    except subprocess.CalledProcessError as e:
-        print(f"[inferia:init] Sidecar build failed: {e}")
-    except Exception as e:
-        print(f"[inferia:init] Error building sidecar: {e}")
-
-
 def run_write_dashboard_config(dashboard_dir: str | None = None) -> None:
     """Write window.__RUNTIME_CONFIG__ = {...}; to the installed dashboard's config.js.
 
@@ -510,25 +393,21 @@ def run_init(env: str = "production"):
     init_databases()
     if env == "dev":
         build_dashboard()
-        if "nosana-sidecar" in dict(_orchestration_process_specs()):
-            build_sidecar()
+        for _, helper in _provider_companions():
+            if helper.build is not None:
+                helper.build()
     else:
         print("[inferia:init] Running in production mode: skipping builds.")
 
 
-def _supervise(specs, env):
+def _supervise(specs):
     """Stop siblings on exit so a partial control plane cannot appear healthy."""
-    from common.service_ports import validate_listener_ports
-
-    names = {name for name, _ in specs}
-    validate_listener_ports(web="unified-web" in names, sidecar="nosana-sidecar" in names)
     queue = multiprocessing.Queue()
     children = []
     previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
         for name, target in specs:
-            args = (queue, env) if target is run_nosana_sidecar else (queue,)
-            child = multiprocessing.Process(target=target, name=name, args=args)
+            child = multiprocessing.Process(target=target, name=name, args=(queue,))
             child.start()
             children.append(child)
         ui = StartupUI(queue, total=len(children))
@@ -556,11 +435,11 @@ def _supervise(specs, env):
 
 
 def run_orchestration_stack(env: str = "production"):
-    _supervise(_orchestration_process_specs(), env)
+    _supervise(_orchestration_process_specs(env))
 
 
 def run_all(env: str = "production"):
-    _supervise(_unified_process_specs(), env)
+    _supervise(_unified_process_specs(env))
 
 
 def main(argv=None):
@@ -571,24 +450,24 @@ def main(argv=None):
 
     parser = argparse.ArgumentParser(
         prog="inferiallm",
-        description="InferiaLLM CLI – distributed inference & orchestration platform",
+        description="Manage InferiaLLM services, compute and model deployments.",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {APP_VERSION}")
     sub = parser.add_subparsers(
         dest="command", required=True, help="Available commands"
     )
 
-    init_parser = sub.add_parser("init", help="Initialize Inferia databases")
+    init_parser = sub.add_parser("init", help="Initialize InferiaLLM databases")
     init_parser.add_argument(
         "--env",
         choices=["dev", "production"],
         default="production",
-        help="Environment to initialize for (default: production)",
+        help="Use dev to build the dashboard and enabled provider services",
     )
 
     sub.add_parser("migrate", help="Apply pending database migrations")
 
-    # --- New START Command ---
-    start_parser = sub.add_parser("start", help="Start Inferia services")
+    start_parser = sub.add_parser("start", help="Start InferiaLLM services")
     start_parser.add_argument(
         "service",
         nargs="?",
@@ -621,10 +500,12 @@ def main(argv=None):
         help="Override the installed dashboard directory (useful for tests)",
     )
 
-    # --- providers sub-command ---
+    from cli.providers import _ALL_PROVIDERS
+
+    credential_providers = sorted(_ALL_PROVIDERS)
     providers_parser = sub.add_parser(
         "providers",
-        help="Manage provider credentials (DB-backed)",
+        help="List enabled compute providers and manage credentials",
     )
     providers_sub = providers_parser.add_subparsers(
         dest="providers_action", required=True, help="Action"
@@ -636,14 +517,14 @@ def main(argv=None):
     list_p = providers_sub.add_parser("list", help="List provider credentials")
     list_p.add_argument(
         "--provider",
-        choices=["aws", "gcp", "azure", "ibm", "nosana"],
+        choices=credential_providers,
         default=None,
         help="Filter by provider",
     )
 
     # add
     add_p = providers_sub.add_parser("add", help="Add a provider credential")
-    add_p.add_argument("provider", choices=["aws", "gcp", "azure", "ibm", "nosana"])
+    add_p.add_argument("provider", choices=credential_providers)
     add_p.add_argument("--name", required=True, help="Credential name (e.g. prod, default)")
     add_p.add_argument("--type", required=True, dest="type", help="Credential type (e.g. api_key, access_key_id)")
     add_p.add_argument("--value", required=True, help="Credential value (plaintext)")
@@ -651,12 +532,12 @@ def main(argv=None):
 
     # remove
     rm_p = providers_sub.add_parser("remove", help="Remove a provider credential")
-    rm_p.add_argument("provider", choices=["aws", "gcp", "azure", "ibm", "nosana"])
+    rm_p.add_argument("provider", choices=credential_providers)
     rm_p.add_argument("--name", required=True, help="Credential name to remove")
 
     # update
     upd_p = providers_sub.add_parser("update", help="Update an existing provider credential")
-    upd_p.add_argument("provider", choices=["aws", "gcp", "azure", "ibm", "nosana"])
+    upd_p.add_argument("provider", choices=credential_providers)
     upd_p.add_argument("--name", required=True, help="Credential name to update")
     upd_p.add_argument("--type", default=None, dest="type", help="Credential type (required for cloud providers)")
     upd_p.add_argument("--value", default=None, help="New value")
@@ -705,7 +586,7 @@ def main(argv=None):
     # --- worker sub-command -------------------------------------------------
     worker_parser = sub.add_parser(
         "worker",
-        help="Incubate an inferia-worker node (mint bootstrap token, scaffold compose)",
+        help="Set up and list GPU workers",
     )
     worker_sub = worker_parser.add_subparsers(
         dest="worker_action", required=True, help="Action",
@@ -714,7 +595,7 @@ def main(argv=None):
     # worker token — mint and print
     tok_p = worker_sub.add_parser(
         "token",
-        help="Mint a bootstrap token for a pool and print a .env snippet",
+        help="Create a token to connect a worker to a pool",
     )
     tok_p.add_argument("--pool-id", required=True, help="UUID of the target compute pool")
     tok_p.add_argument(
@@ -739,7 +620,7 @@ def main(argv=None):
     # worker compose — scaffold a ready-to-run docker-compose directory
     cmp_p = worker_sub.add_parser(
         "compose",
-        help="Scaffold an inferia-worker compose dir for a fresh GPU host",
+        help="Generate Docker Compose files for a GPU host",
     )
     cmp_p.add_argument("--pool-id", required=True, help="UUID of the target compute pool")
     cmp_p.add_argument(
@@ -785,7 +666,7 @@ def main(argv=None):
     # worker list — show workers in a pool
     list_w = worker_sub.add_parser(
         "list",
-        help="List inferia-worker rows in a pool",
+        help="List workers in a pool",
     )
     list_w.add_argument("--pool-id", required=True, help="UUID of the target compute pool")
     list_w.add_argument(
@@ -885,7 +766,7 @@ def main(argv=None):
     np_cfg.add_argument("--root-gb", type=int, default=None, dest="root_gb",
                         help="Root EBS volume in GB (10..16384, default 100)")
     np_cfg.add_argument("--image-tag", default=None, dest="image_tag",
-                        help="inferia-worker Docker image tag (default 'latest')")
+                        help="Worker image tag (defaults to the control plane setting)")
     np_cfg.add_argument("--orchestration-url", default=None)
     np_cfg.add_argument("--internal-api-key", default=None)
     np_cfg.add_argument("--org-id", default=None)

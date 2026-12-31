@@ -1,6 +1,8 @@
-# Send only Go sources and dependency manifests to the builder.
+# Send only the inputs needed to package the worker.
 *
 !go.mod
 !go.sum
 !cmd/
 !internal/
+!LICENSE
+!package.sh

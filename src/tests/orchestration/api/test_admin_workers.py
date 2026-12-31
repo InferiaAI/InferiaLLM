@@ -464,7 +464,7 @@ def aws_app_and_deps():
 
 
 from orchestration.provisioning.engine import registry as engine_registry  # noqa: E402
-from providers.nosana.nosana_adapter import NosanaAdapter  # noqa: E402
+from inferia_nosana.nosana_adapter import NosanaAdapter  # noqa: E402
 
 
 class DepinFakeInventory(FakeInventory):

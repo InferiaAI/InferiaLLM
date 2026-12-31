@@ -62,7 +62,7 @@ services:
       args:
         INFERIA_BUILD_EXTRAS: "${INFERIA_BUILD_EXTRAS:-}"
         INFERIA_BUILD_PLUGINS: "${INFERIA_BUILD_PLUGINS:-}"
-        INFERIA_WITH_DEPIN: "${INFERIA_WITH_DEPIN:-0}"
+        INFERIA_WITH_NOSANA: "${INFERIA_WITH_NOSANA:-${INFERIA_WITH_DEPIN:-0}}"
     container_name: inferia-app
     init: true
     restart: unless-stopped
