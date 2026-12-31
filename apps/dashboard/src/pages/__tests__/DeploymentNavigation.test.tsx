@@ -8,12 +8,13 @@ import Sandbox from "../Sandbox";
 
 const get = vi.hoisted(() => vi.fn());
 let isSuperadmin = false;
+let identity = { user_id: "operator", org_id: "org" };
 vi.mock("@/lib/api", () => ({
   computeApi: { get }, managementApi: { get }, api: { get }, INFERENCE_URL: "/inf",
 }));
 vi.mock("@/context/AuthContext", () => ({
   useAuth: () => ({
-    user: { email: "operator@example.org", totp_enabled: true },
+    user: { ...identity, email: "operator@example.org", totp_enabled: true },
     isSuperadmin,
     hasPermission: (permission: string) => ["deployment:list", "model:list"].includes(permission),
   }),
@@ -49,6 +50,8 @@ afterEach(() => vi.unstubAllGlobals());
 
 beforeEach(() => {
   isSuperadmin = false;
+  identity = { user_id: "operator", org_id: "org" };
+  sessionStorage.clear();
   get.mockReset().mockImplementation(async (path: string) => {
     if (path === "/deployment/deployments") return { data: { deployments: [first, deployment] } };
     if (path === "/deployment/pool/pool") return { data: { pool_name: "Managed pool" } };
@@ -195,6 +198,49 @@ describe("deployment navigation", () => {
     expect(get).toHaveBeenCalledWith("/deployment/status/" + id);
     expect(screen.getByRole("combobox", { name: "Deployment" })).toHaveValue(id);
     expect(screen.queryByText("Chat for first")).not.toBeInTheDocument();
+  });
+
+  it("isolates the same deployment's history across operators and organizations", async () => {
+    const omni = { ...first, engine: "vllm-omni" };
+    get.mockImplementation(async path => ({
+      data: path === "/deployment/deployments" ? { deployments: [omni] } : omni,
+    }));
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ choices: [{ message: { content: "Done" } }] })));
+    const page = renderRoute("/dashboard/sandbox");
+    fireEvent.change(await screen.findByLabelText("Image prompt"), { target: { value: "Private text" } });
+    fireEvent.click(screen.getByRole("button", { name: "Generate" }));
+    await screen.findByText("Done");
+    page.unmount();
+    for (const account of [{ user_id: "other", org_id: "org" }, { user_id: "operator", org_id: "other" }]) {
+      identity = account;
+      const other = renderRoute("/dashboard/sandbox");
+      await screen.findByLabelText("Image prompt");
+      expect(screen.queryByText("Private text")).not.toBeInTheDocument();
+      other.unmount();
+    }
+    identity = { user_id: "operator", org_id: "org" };
+    renderRoute("/dashboard/sandbox");
+    expect(await screen.findByText("Private text")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["embedding", "Text to embed", "Compute embeddings"],
+    ["image_generation", "Image prompt", "Generate"],
+  ])("cancels a pending %s request when leaving the deployment", async (model_type, field, action) => {
+    const model = { ...first, model_type, engine: "vllm-omni" };
+    get.mockResolvedValueOnce({ data: { deployments: [model, deployment] } }).mockResolvedValueOnce({ data: model });
+    const request = vi.fn((_url: string, init: RequestInit) => new Promise<Response>((_, reject) => {
+      init.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+    }));
+    vi.stubGlobal("fetch", request);
+    renderRoute("/dashboard/sandbox");
+    fireEvent.change(await screen.findByLabelText(field), { target: { value: "test" } });
+    fireEvent.click(screen.getByRole("button", { name: action }));
+    const signal = request.mock.calls[0][1].signal;
+    expect(signal?.aborted).toBe(false);
+    fireEvent.change(screen.getByRole("combobox", { name: "Deployment" }), { target: { value: "second" } });
+    await screen.findByText("Chat for second");
+    expect(signal?.aborted).toBe(true);
   });
 
   it("never uses another deployment for a stopped link", async () => {

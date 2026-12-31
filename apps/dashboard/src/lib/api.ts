@@ -140,8 +140,8 @@ const createApiClient = (baseURL: string): AxiosInstance => {
                 if (!token || getToken() !== token) return Promise.reject(error);
                 originalRequest.headers.Authorization = `Bearer ${token}`;
                 return instance(originalRequest);
-            } else if (status === 403) {
-                toast.error(detail || "You don't have permission for this action.");
+            } else if (status === 403 && !(originalRequest.url === "/auth/login" && detail === "TOTP_REQUIRED")) {
+                toast.error(typeof detail === "string" && detail ? detail : "You don't have permission for this action.");
             }
             return Promise.reject(error);
         }

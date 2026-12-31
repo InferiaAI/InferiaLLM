@@ -297,6 +297,20 @@ describe("shared session refresh", () => {
         vi.resetModules();
     });
 
+    it("leaves the verification step to the login form and still reports a permission denial", async () => {
+        const { api } = await importApi();
+        const { toast } = await import("sonner");
+        const notify = vi.spyOn(toast, "error").mockReturnValue(0);
+        const adapter: import("axios").AxiosAdapter = async config => {
+            const detail = config.url === "/auth/login" ? "TOTP_REQUIRED" : "Denied";
+            throw { config, response: { status: 403, data: { detail } } };
+        };
+        await expect(api.post("/auth/login", {}, { adapter })).rejects.toBeDefined();
+        expect(notify).not.toHaveBeenCalled();
+        await expect(api.get("/private", { adapter })).rejects.toBeDefined();
+        expect(notify).toHaveBeenCalledWith("Denied");
+    });
+
     async function concurrentRequests() {
         const { api, computeApi } = await importApi();
         const store = await import("./tokenStore");

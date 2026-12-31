@@ -33,15 +33,43 @@ export interface InsightsThroughput {
     requests_per_minute: number;
     tokens_per_second: number;
     avg_tokens_per_second: number;
+    /** Mean per-stream rate after the first token. Older gateways omit both fields. */
+    avg_decode_tokens_per_second?: number | null;
+    decode_samples?: number;
+}
+
+interface ServiceTargets {
+    success_pct: number;
+    first_token_ms: number;
+    first_token_pct: number;
+    on_time_streams: number;
+}
+
+export interface PerformanceQuery {
+    minutes: 15 | 60 | 1440;
+    model?: string;
+}
+
+export interface PerformanceReport {
+    start_time: string;
+    end_time: string;
+    interval_seconds: number;
+    models: string[];
+    targets: ServiceTargets;
+    buckets: {
+        bucket_start: string;
+        requests: number;
+        failed_requests: number;
+        ttft_samples: number;
+        on_time_streams: number;
+        p95_ttft_ms: number | null;
+        prompt_tokens: number;
+        completion_tokens: number;
+    }[];
 }
 
 export interface InsightsSummaryResponse {
-    targets?: {
-        success_pct: number;
-        first_token_ms: number;
-        first_token_pct: number;
-        on_time_streams: number;
-    };
+    targets?: ServiceTargets;
     recent_latency_ms?: number[];
     totals: InsightsTotals;
     latency_ms: InsightsLatency;
@@ -60,6 +88,7 @@ export interface InsightsTimeseriesBucket {
     avg_latency_ms: number;
     /** null when nothing streamed in this bucket. */
     avg_ttft_ms: number | null;
+    avg_decode_tokens_per_second?: number | null;
 }
 
 export interface InsightsTimeseriesResponse {
@@ -151,7 +180,7 @@ export interface InsightsTimeseriesQueryParams extends InsightsQueryParams {
 // filters when the operator changes the window, organization or page.
 let pending = Promise.resolve();
 
-function report<T>(name: string, params: InsightsQueryParams, signal?: AbortSignal): Promise<T> {
+function report<T>(name: string, params: InsightsQueryParams | PerformanceQuery, signal?: AbortSignal): Promise<T> {
     const request = pending.then(async () => {
         signal?.throwIfAborted();
         const { data } = await api.get<T>(`/management/insights/${name}`, {
@@ -165,6 +194,9 @@ function report<T>(name: string, params: InsightsQueryParams, signal?: AbortSign
 }
 
 export const insightsService = {
+    getPerformance(params: PerformanceQuery, signal?: AbortSignal) {
+        return report<PerformanceReport>("performance", params, signal);
+    },
     getSummary(params: InsightsQueryParams & { include_samples?: boolean }, signal?: AbortSignal) {
         return report<InsightsSummaryResponse>("summary", params, signal);
     },

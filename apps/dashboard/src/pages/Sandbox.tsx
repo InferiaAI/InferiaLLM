@@ -1,3 +1,4 @@
+import { useAuth } from "@/context/AuthContext";
 import { Select } from "@/components/ui/select";
 import { useState, useRef, useEffect } from "react";
 import { Link, useSearchParams } from "react-router-dom";
@@ -36,6 +37,7 @@ function linkedDeployment(status: DeploymentStatus | undefined, id: string | nul
 }
 
 export default function Sandbox() {
+  const { user } = useAuth();
   const [params, setParams] = useSearchParams();
   const requestedId = params.get("deployment");
   const list = useReadyDeployments();
@@ -46,8 +48,11 @@ export default function Sandbox() {
   const linkedId = requestedId && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(requestedId)
     ? requestedId : undefined;
   const selectedId = listed?.id ?? linkedId;
+  const threadId = user?.user_id && selectedId
+    ? JSON.stringify([user.user_id, user.org_id, selectedId])
+    : null;
   const details = useQuery({
-    queryKey: ["deployment-details", selectedId],
+    queryKey: ["deployment-details", user?.user_id, user?.org_id, selectedId],
     queryFn: async () => {
       const { data } = await computeApi.get<DeploymentStatus>(`/deployment/status/${selectedId}`);
       return data;
@@ -66,32 +71,29 @@ export default function Sandbox() {
   ) : "inference";
 
   return (
-    <div className="mx-auto max-w-5xl space-y-5">
-      <header className="flex flex-wrap items-center justify-between gap-2">
+    <div className="mx-auto max-w-6xl space-y-5">
+      <header className="flex min-w-0 flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <h1 className="text-2xl font-semibold tracking-tight">Sandbox</h1>
-        {!isLoading && !isError && deployments.length > 0 && (
-          <span className="text-sm text-muted-foreground">{deployments.length} deployment{deployments.length === 1 ? "" : "s"} ready</span>
+        {deployments.length > 0 && (
+          <div className="flex min-w-0 items-center gap-3">
+            <label htmlFor="sandbox-deployment" className="sr-only text-sm text-muted-foreground sm:not-sr-only">Deployment</label>
+            <Select id="sandbox-deployment" value={selectedDeployment?.id ?? ""}
+              onChange={event => setParams({ deployment: event.target.value }, { replace: true })} className="flex-1 sm:w-64 sm:flex-initial">
+              {!selectedDeployment && <option value="" disabled>Choose a deployment</option>}
+              {deployments.map(dep => <option key={dep.id} value={dep.id}>{dep.name}</option>)}
+            </Select>
+            {selectedDeployment && (
+              <span className="flex shrink-0 items-center gap-2 text-[13px] capitalize">
+                <span aria-hidden="true" className="size-2 bg-foreground" />
+                {selectedDeployment.status.toLowerCase()}
+              </span>
+            )}
+          </div>
         )}
       </header>
 
-      {deployments.length > 0 && (
-        <div className="flex flex-wrap items-center gap-3">
-          <label htmlFor="sandbox-deployment" className="text-sm font-medium">Deployment</label>
-          <Select id="sandbox-deployment" value={selectedDeployment?.id ?? ""}
-            onChange={event => setParams({ deployment: event.target.value }, { replace: true })} className="sm:w-80">
-            {!selectedDeployment && <option value="" disabled>Choose a deployment</option>}
-            {deployments.map(dep => <option key={dep.id} value={dep.id}>{dep.name}</option>)}
-          </Select>
-          {selectedDeployment && (
-            <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
-              <span className="capitalize text-emerald-700 dark:text-emerald-400">{selectedDeployment.status.toLowerCase()}</span>
-            </div>
-          )}
-        </div>
-      )}
-
       {!selectedDeployment ? (
-        <div className="space-y-2 border border-border bg-card p-8 text-center text-sm">
+        <div role={isError ? "alert" : "status"} className="flex min-h-64 flex-col items-center justify-center gap-3 border bg-card p-6 text-center text-sm">
           <h2 className="font-medium">
             {isLoading ? "Loading deployments…" : isError ? "Could not load deployments" :
               requestedId ? "This deployment is unavailable" : "No deployments are ready yet"}
@@ -108,11 +110,9 @@ export default function Sandbox() {
           ))}
         </div>
       ) : (
-        <section key={selectedId} className="border border-border bg-card">
+        <section key={threadId} className="min-w-0 border bg-card">
           {effectiveCategory === "inference" && (
-            <div className="flex max-h-[max(420px,calc(100dvh-16rem))] flex-col">
-              <ChatInterface deployment={selectedDeployment} />
-            </div>
+            <ChatInterface deployment={{ ...selectedDeployment, threadId }} />
           )}
           {effectiveCategory === "audio" && (
             <div className="space-y-3 p-5 text-sm">
@@ -122,8 +122,8 @@ export default function Sandbox() {
           )}
           {effectiveCategory === "embedding" && <EmbeddingInterface deployment={selectedDeployment} />}
           {effectiveCategory === "image" && selectedDeployment.engine === "vllm-omni" && (
-            <div className="flex max-h-[max(420px,calc(100dvh-16rem))] flex-col">
-              <OmniImageInterface deployment={selectedDeployment} />
+            <div className="flex h-[max(24rem,calc(100dvh-14rem))] flex-col sm:h-[max(24rem,calc(100dvh-12rem))]">
+              <OmniImageInterface deployment={selectedDeployment} threadId={threadId} />
             </div>
           )}
           {(effectiveCategory === "video" || (effectiveCategory === "image" && selectedDeployment.engine !== "vllm-omni")) && (
@@ -140,26 +140,33 @@ function EmbeddingInterface({ deployment }: { deployment: Deployment }) {
   const [embeddings, setEmbeddings] = useState<number[] | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [copied, setCopied] = useState(false);
+  const request = useRef<AbortController | null>(null);
+  useEffect(() => () => request.current?.abort(), []);
 
   const handleGenerate = async () => {
-    if (!input.trim() || isLoading) return;
+    if (!input.trim() || request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
     setIsLoading(true);
     try {
       const inferenceBaseUrl = INFERENCE_URL.replace(/\/$/, "");
       const token = getToken();
       const response = await fetch(`${inferenceBaseUrl}/v1/embeddings`, {
         method: "POST",
+        signal: controller.signal,
         headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}`, "x-sandbox": "true" },
         body: JSON.stringify({ model: deployment.modelName, input: input.trim() }),
       });
       if (!response.ok) throw new Error(`API Error: ${response.status}`);
       const data = await response.json();
+      controller.signal.throwIfAborted();
       const embedding = data.data?.[0]?.embedding;
       if (embedding) setEmbeddings(embedding);
       else throw new Error("No embedding returned");
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Failed");
+      if (!controller.signal.aborted) toast.error(error instanceof Error ? error.message : "Failed");
     } finally {
+      request.current = null;
       setIsLoading(false);
     }
   };
@@ -211,8 +218,8 @@ interface OmniParams {
 
 // Legacy Omni deployments use chat. The gateway resolves image_generation
 // deployments only through its images API, even when the engine is the same.
-function OmniImageInterface({ deployment }: { deployment: Deployment }) {
-  const { messages, send, clear, isLoading } = useSandboxChat(deployment.id, {
+function OmniImageInterface({ deployment, threadId }: { deployment: Deployment; threadId: string | null }) {
+  const { messages, send, clear, isLoading } = useSandboxChat(threadId, {
     modelName: deployment.modelName,
     isImageModel: deployment.model_type === "image_generation",
   });

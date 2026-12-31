@@ -6,7 +6,7 @@ import { loadChat, saveChat, type ChatMessage } from "@/lib/sandboxChatStore";
 
 vi.mock("@/lib/tokenStore", () => ({ getToken: () => "test-token" }));
 
-const deployment = { id: "dep-1", modelName: "test-model" };
+const deployment = { threadId: "dep-1", modelName: "test-model" };
 
 function okResponse(content: string, reasoning?: string) {
   return {
@@ -23,7 +23,7 @@ function lastRequestBody(fetchMock: ReturnType<typeof vi.fn>) {
   return JSON.parse((call?.[1] as RequestInit).body as string);
 }
 
-beforeEach(() => localStorage.clear());
+beforeEach(() => sessionStorage.clear());
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
@@ -53,12 +53,54 @@ describe("ChatInterface", () => {
     await user.click(screen.getByRole("button", { name: /settings/i }));
     fireEvent.change(screen.getByLabelText("Max tokens"), { target: { value: "128" } });
     fireEvent.change(screen.getByLabelText("Temperature"), { target: { value: "0.5" } });
-    await user.click(screen.getByLabelText("Stream output"));
+    expect(screen.getByLabelText("Stream output")).toBeChecked();
     await user.click(screen.getByRole("button", { name: /settings/i }));
     await user.type(screen.getByLabelText("Message"), "hello{Enter}");
     expect(await screen.findByText("2 tokens")).toBeInTheDocument();
-    expect(lastRequestBody(fetchMock)).toMatchObject({ max_tokens: 128, temperature: 0.5, stream: true });
+    expect(screen.getByText(/first text .* ms/i)).toBeInTheDocument();
+    expect(lastRequestBody(fetchMock)).toMatchObject({ max_tokens: 128, temperature: 0.5, stream: true, stream_options: { include_usage: true } });
     expect(loadChat("dep-1").map(message => message.content)).toEqual(["hello", "AB"]);
+    expect(loadChat("dep-1")[1].firstTextMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it("fills an editable example without sending and can request a non-streaming response", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(okResponse("answer"));
+    vi.stubGlobal("fetch", fetchMock);
+    const user = userEvent.setup();
+    render(<ChatInterface deployment={deployment} />);
+    await user.click(screen.getByRole("button", { name: "Short answer" }));
+    const composer = screen.getByLabelText("Message");
+    expect(composer).toHaveFocus();
+    expect(composer).toHaveValue("Explain why the sky is blue in two sentences.");
+    expect(fetchMock).not.toHaveBeenCalled();
+    await user.type(composer, " Use simple words.");
+    expect(screen.getByRole("button", { name: "Compare" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: /settings/i }));
+    await user.click(screen.getByLabelText("Stream output"));
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    expect(await screen.findByText("answer")).toBeInTheDocument();
+    expect(lastRequestBody(fetchMock)).toMatchObject({ stream: false });
+    expect(lastRequestBody(fetchMock)).not.toHaveProperty("stream_options");
+    expect(screen.queryByText(/first text/i)).not.toBeInTheDocument();
+  });
+
+  it("stops generation, restores the input, and excludes interrupted turns from the next prompt", async () => {
+    const fetchMock = vi.fn()
+      .mockImplementationOnce((_url, init) => new Promise((_, reject) => {
+        init.signal.addEventListener("abort", () => reject(init.signal.reason));
+      }))
+      .mockResolvedValueOnce(okResponse("done"));
+    vi.stubGlobal("fetch", fetchMock);
+    const user = userEvent.setup();
+    render(<ChatInterface deployment={deployment} />);
+    const composer = screen.getByLabelText("Message");
+    await user.type(composer, "hello{Enter}");
+    await user.click(await screen.findByRole("button", { name: "Stop" }));
+    expect(composer).toHaveValue("hello");
+    expect(loadChat("dep-1")).toEqual([]);
+    await user.type(composer, " again{Enter}");
+    expect(await screen.findByText("done")).toBeInTheDocument();
+    expect(lastRequestBody(fetchMock).messages).toEqual([{ role: "user", content: "hello again" }]);
   });
 
   it("sends a message and renders the markdown answer with collapsed thinking", async () => {
@@ -118,7 +160,7 @@ describe("ChatInterface", () => {
     expect(body.messages[0]).toEqual({ role: "system", content: "be terse" });
   });
 
-  it("surfaces an API error via a toast and does not append an assistant message", async () => {
+  it("surfaces an API error and keeps a failed prompt editable without persisting it", async () => {
     const { toast } = await import("sonner");
     const toastErr = vi.spyOn(toast, "error").mockImplementation(() => "id");
     const fetchMock = vi.fn().mockResolvedValue({
@@ -134,8 +176,8 @@ describe("ChatInterface", () => {
     await user.click(screen.getByRole("button", { name: /send/i }));
 
     await waitFor(() => expect(toastErr).toHaveBeenCalledWith("boom"));
-    // user message persisted, but no assistant reply
-    await waitFor(() => expect(loadChat("dep-1")).toHaveLength(1));
+    expect(screen.getByLabelText("Message")).toHaveValue("hi");
+    expect(loadChat("dep-1")).toEqual([]);
   });
 
   it("uses a separate reasoning_content field and omits the token count when usage is absent", async () => {
@@ -290,16 +332,32 @@ describe("ChatMessageItem", () => {
     expect(screen.getByText("hi there")).toBeInTheDocument();
   });
 
-  it("resets the copied indicator after the timeout", () => {
+  it("resets the copied indicator after the timeout", async () => {
     vi.useFakeTimers();
     Object.defineProperty(navigator, "clipboard", {
       value: { writeText: vi.fn().mockResolvedValue(undefined) },
       configurable: true,
     });
     const { container } = render(<ChatMessageItem message={base({ content: "hello answer" })} />);
-    fireEvent.click(screen.getByRole("button", { name: /copy message/i }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /copy message/i }));
+    });
     expect(container.querySelector(".lucide-check")).not.toBeNull();
     act(() => vi.advanceTimersByTime(2100));
+    expect(container.querySelector(".lucide-check")).toBeNull();
+  });
+
+  it("reports a blocked clipboard without showing a success indicator", async () => {
+    const { toast } = await import("sonner");
+    const toastErr = vi.spyOn(toast, "error").mockImplementation(() => "id");
+    const user = userEvent.setup();
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: vi.fn().mockRejectedValue(new Error("disabled")) },
+      configurable: true,
+    });
+    const { container } = render(<ChatMessageItem message={base({ content: "answer" })} />);
+    await user.click(screen.getByRole("button", { name: /copy message/i }));
+    expect(toastErr).toHaveBeenCalledWith(expect.stringContaining("Could not copy"));
     expect(container.querySelector(".lucide-check")).toBeNull();
   });
 

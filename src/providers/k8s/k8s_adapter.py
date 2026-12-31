@@ -35,6 +35,7 @@ _MODEL_VOLUME_NAME = "models"
 _MIN_READY_ANNOTATION = "inferia.ai/min-ready-replicas"
 _MODEL_LOAD_SECONDS = 1800
 _STARTUP_PERIOD = 10
+_KV_EVENTS_PORT = 5556
 
 _LOG_QUEUE_LIMIT = 2000
 _LOG_BATCH_LIMIT = 500
@@ -92,6 +93,32 @@ def _ollama_startup(model_id: str, keep_alive: str):
     )
     env = [client.V1EnvVar(name="OLLAMA_KEEP_ALIVE", value=keep_alive)]
     return ["/bin/sh", "-c"], [script], env
+
+
+def _validate_event_publisher(
+    model: str, port: int, env: Optional[Dict], image: str, expected_image: str, recipe_env: Dict,
+) -> None:
+    if not 1 <= port <= 65535 or port == _KV_EVENTS_PORT:
+        raise ValueError("Choose a valid HTTP port other than the llm-d event port 5556")
+    # Kubelet expands $(NAME) in args even without a shell. Only the
+    # Downward API field may expand, and @ delimits the topic fields.
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)?", model):
+        raise ValueError("llm-d events require a plain model ID or organization/model")
+    if image != expected_image:
+        raise ValueError("llm-d events require the operator's vLLM image")
+    supplied = env if env is not None else {}
+    if (
+        not isinstance(supplied, dict)
+        or set(supplied) - {"HF_TOKEN", "HF_ENDPOINT"}
+        or "POD_IP" in recipe_env
+    ):
+        raise ValueError("llm-d events reserve the runtime environment for the operator")
+    if "HF_ENDPOINT" in supplied:
+        from orchestration.config import settings as site
+
+        mirror = (site.model_mirror_base or "").rstrip("/")
+        if not mirror or supplied["HF_ENDPOINT"] != mirror + "/hf":
+            raise ValueError("llm-d events require the configured site mirror")
 
 
 def _vllm_args(model_id: str, port: int, settings: Optional[Dict] = None):
@@ -634,6 +661,11 @@ class KubernetesAdapter(ProviderAdapter):
             resource_requests[accelerator] = resource_limits[accelerator] = str(gpu_allocated)
 
         port = _engine_port(metadata)
+        kv_events = profile is not None and profile.llm_d_kv_events
+        if kv_events:
+            _validate_event_publisher(
+                _model, port, md.get("env"), image, profile.image or recipe.image, recipe.env,
+            )
         labels = {
             "inferia": "worker",
             "pool_id": str(pool_id),
@@ -657,7 +689,19 @@ class KubernetesAdapter(ProviderAdapter):
             )
             if profile:
                 profile.configure_parallelism(settings, md, gpu_allocated)
+            if kv_events:
+                if settings.get("enable_prefix_caching") is False:
+                    raise ValueError("llm-d events require prefix caching")
+                settings["enable_prefix_caching"] = True
             args = _vllm_args(_model, port, settings)
+            if kv_events:
+                labels["inferia-kv-events"] = "llm-d"
+                args.extend(["--kv-events-config", json.dumps({
+                    "enable_kv_cache_events": True,
+                    "publisher": "zmq",
+                    "endpoint": f"tcp://*:{_KV_EVENTS_PORT}",
+                    "topic": f"kv@$(POD_IP):{port}@{_model}",
+                })])
             # Limit the flag to the verified upstream image and entrypoint.
             # Older engines, custom commands and private images may reject it.
             drain_vllm = (
@@ -706,6 +750,18 @@ class KubernetesAdapter(ProviderAdapter):
                 secret_key_ref=client.V1SecretKeySelector(name=secret_name, key=k),
             )) for k in sorted(env_values)
         ]
+        ports = [client.V1ContainerPort(container_port=port, name="http")]
+        if kv_events:
+            env.append(client.V1EnvVar(
+                name="POD_IP",
+                value_from=client.V1EnvVarSource(field_ref=client.V1ObjectFieldSelector(
+                    api_version="v1", field_path="status.podIP",
+                )),
+            ))
+            # Subscribers discover pods individually. The Service stays HTTP-only.
+            ports.append(client.V1ContainerPort(
+                container_port=_KV_EVENTS_PORT, name="kv-events", protocol="TCP",
+            ))
 
         startup, readiness, liveness = _probes(
             _engine, port, _model, recipe.health_path or ("/health" if profile else None),
@@ -722,7 +778,7 @@ class KubernetesAdapter(ProviderAdapter):
             command=command,
             args=args,
             env=env or None,
-            ports=[client.V1ContainerPort(container_port=port, name="http")],
+            ports=ports,
             resources=client.V1ResourceRequirements(
                 requests=resource_requests,
                 limits=resource_limits,

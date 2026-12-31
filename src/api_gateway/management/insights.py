@@ -1,9 +1,10 @@
 from datetime import datetime, timedelta, timezone
-from typing import Any, List
+from typing import Annotated, Any, List
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from sqlalchemy import func, select
+from sqlalchemy import Float, and_, cast, func, select, true
+from sqlalchemy.dialects.postgresql import array_agg
 from sqlalchemy.ext.asyncio import AsyncSession
 from common.inference_privacy import client_ip_logging_enabled
 
@@ -18,6 +19,7 @@ from api_gateway.management.dependencies import (
 )
 from api_gateway.rbac.authorization import authz_service
 from api_gateway.schemas.auth import PermissionEnum
+from api_gateway.schemas.common import utcnow_naive
 from api_gateway.schemas.insights import (
     InsightsDeploymentFilterOption,
     InsightsDeploymentTypeFilter,
@@ -25,6 +27,8 @@ from api_gateway.schemas.insights import (
     InsightsGranularity,
     InsightsLogsResponse,
     InsightsPagination,
+    InsightsPerformanceBucket,
+    InsightsPerformanceResponse,
     InsightsStatusFilter,
     InsightsSummaryResponse,
     InsightsThroughput,
@@ -42,6 +46,7 @@ from api_gateway.schemas.insights import (
 router = APIRouter(prefix="/insights", tags=["Insights"])
 
 MAX_RANGE_DAYS = 90
+PERFORMANCE_INTERVAL_SECONDS = {15: 30, 60: 60, 1440: 1800}
 
 
 def _to_utc_naive(value: datetime) -> datetime:
@@ -148,6 +153,116 @@ def _active_duration_expr():
     return DBInferenceLog.latency_ms
 
 
+def _decode_sample():
+    log = DBInferenceLog
+    return and_(
+        log.status_code < 400,
+        log.is_streaming.is_(True),
+        log.ttft_ms >= 0,
+        log.completion_tokens > 1,
+        log.latency_ms > log.ttft_ms,
+    )
+
+
+def _avg_decode_rate():
+    """Mean output rate after the first token, measured at the gateway."""
+    log = DBInferenceLog
+    # Cast before the arithmetic so long responses cannot overflow INT4.
+    tokens = cast(log.completion_tokens, Float) - 1
+    elapsed_ms = cast(log.latency_ms, Float) - log.ttft_ms
+    rate = tokens * 1000.0 / func.nullif(elapsed_ms, 0)
+    return func.avg(rate).filter(_decode_sample()).label("avg_decode_tokens_per_second")
+
+
+def _service_targets(on_time_streams: int) -> ServiceTargets:
+    return ServiceTargets(
+        success_pct=settings.target_success_pct,
+        first_token_ms=settings.target_first_token_ms,
+        first_token_pct=settings.target_first_token_pct,
+        on_time_streams=on_time_streams,
+    )
+
+
+@router.get("/performance", response_model=InsightsPerformanceResponse)
+async def get_insights_performance(
+    request: Request,
+    minutes: Annotated[
+        int, Query(description="Window in minutes (15, 60 or 1440)")
+    ] = 60,
+    model: Annotated[str | None, Query(min_length=1)] = None,
+    db: AsyncSession = Depends(aggregate_report, scope="function"),
+):
+    """Return occupied intervals and the active models in the same UTC window."""
+    user_ctx = get_current_user_context(request)
+    authz_service.require_permission(user_ctx, PermissionEnum.DEPLOYMENT_LIST)
+    if not user_ctx.org_id:
+        raise HTTPException(
+            status_code=400, detail="Action requires organization context"
+        )
+
+    seconds = PERFORMANCE_INTERVAL_SECONDS.get(minutes)
+    if seconds is None:
+        raise HTTPException(status_code=422, detail="Choose 15, 60 or 1440 minutes")
+    end = utcnow_naive()
+    start = end - timedelta(minutes=minutes)
+    log = DBInferenceLog
+    bucket_start = func.date_bin(
+        timedelta(seconds=seconds), log.created_at, start
+    ).label("bucket_start")
+
+    # Filter the measurements, leaving the model picker independent of the
+    # selection. Both use one read of the same tenant and half-open window.
+    selected = log.model == model if model is not None else true()
+    measured = selected & log.ttft_ms.isnot(None)
+    stmt = (
+        select(
+            bucket_start,
+            array_agg(log.model.distinct())[1:500].label("models"),
+            func.count().filter(selected).label("requests"),
+            func.count()
+            .filter(selected, log.status_code >= 400)
+            .label("failed_requests"),
+            func.count().filter(measured).label("ttft_samples"),
+            func.count()
+            .filter(measured, log.ttft_ms <= settings.target_first_token_ms)
+            .label("on_time_streams"),
+            func.percentile_cont(0.95)
+            .within_group(log.ttft_ms)
+            .filter(measured)
+            .label("p95_ttft_ms"),
+            func.coalesce(func.sum(log.prompt_tokens).filter(selected), 0).label(
+                "prompt_tokens"
+            ),
+            func.coalesce(func.sum(log.completion_tokens).filter(selected), 0).label(
+                "completion_tokens"
+            ),
+        )
+        .select_from(log)
+        .join(DBDeployment, log.deployment_id == DBDeployment.id)
+        .where(
+            DBDeployment.org_id == user_ctx.org_id,
+            log.created_at >= start,
+            log.created_at < end,
+        )
+        .group_by(bucket_start)
+        .order_by(bucket_start)
+    )
+    rows = (await db.execute(stmt)).all()
+    buckets = [
+        InsightsPerformanceBucket.model_validate(row, from_attributes=True)
+        for row in rows
+        if row.requests
+    ]
+    return InsightsPerformanceResponse(
+        start_time=start,
+        end_time=end,
+        interval_seconds=seconds,
+        models=sorted({name for row in rows for name in row.models if name})[:500],
+        targets=_service_targets(sum(bucket.on_time_streams for bucket in buckets)),
+        buckets=buckets,
+    )
+
+
 @router.get("/summary", response_model=InsightsSummaryResponse)
 async def get_insights_summary(
     request: Request,
@@ -220,6 +335,8 @@ async def get_insights_summary(
             func.avg(DBInferenceLog.tokens_per_second)
             .filter(DBInferenceLog.tokens_per_second.isnot(None))
             .label("avg_tokens_per_second"),
+            _avg_decode_rate(),
+            func.count().filter(_decode_sample()).label("decode_samples"),
         )
         .select_from(DBInferenceLog)
         .join(DBDeployment, DBInferenceLog.deployment_id == DBDeployment.id)
@@ -265,12 +382,7 @@ async def get_insights_summary(
         recent = list(reversed(timings.all()))
 
     return InsightsSummaryResponse(
-        targets=ServiceTargets(
-            success_pct=settings.target_success_pct,
-            first_token_ms=settings.target_first_token_ms,
-            first_token_pct=settings.target_first_token_pct,
-            on_time_streams=_to_int(getattr(summary, "on_time_streams", 0)),
-        ),
+        targets=_service_targets(_to_int(getattr(summary, "on_time_streams", 0))),
         recent_latency_ms=recent,
         totals=InsightsTotals(
             requests=requests,
@@ -287,6 +399,10 @@ async def get_insights_summary(
             requests_per_minute=requests_per_minute,
             tokens_per_second=tokens_per_second,
             avg_tokens_per_second=avg_tokens_per_second,
+            avg_decode_tokens_per_second=getattr(
+                summary, "avg_decode_tokens_per_second", None
+            ),
+            decode_samples=_to_int(getattr(summary, "decode_samples", 0)),
         ),
     )
 
@@ -352,6 +468,7 @@ async def get_insights_timeseries(
             func.avg(_ttft_expr())
             .filter(_ttft_expr().isnot(None))
             .label("avg_ttft_ms"),
+            _avg_decode_rate(),
             func.count(DBInferenceLog.id)
             .filter(success_condition)
             .label("successful_requests"),
@@ -384,6 +501,9 @@ async def get_insights_timeseries(
                 completion_tokens=_to_int(row.completion_tokens),
                 total_tokens=_to_int(row.total_tokens),
                 avg_latency_ms=_to_float(row.avg_latency_ms),
+                avg_decode_tokens_per_second=getattr(
+                    row, "avg_decode_tokens_per_second", None
+                ),
                 # Deliberately not _to_float: None here means nothing
                 # streamed in this bucket, which is not the same as 0 ms.
                 avg_ttft_ms=(

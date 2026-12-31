@@ -1,6 +1,7 @@
 import { ServiceTargets } from "@/components/insights/ServiceTargets";
 import { useAuth } from "@/context/AuthContext";
 import { Select } from "@/components/ui/select";
+import { InfoHint } from "@/components/ui/info-hint";
 import { type ComponentType, type ReactNode, useCallback, useEffect, useMemo, useReducer } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -11,13 +12,12 @@ import {
     RotateCcw,
     TrendingUp,
     TriangleAlert,
-    Zap,
     MessageSquare,
     VectorSquare,
 } from "lucide-react";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { Suspense, lazy } from "react";
-import { ResponsiveContainer, LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend } from "recharts";
+import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip } from "recharts";
 
 const RequestVolumeChart = lazy(() => import("@/components/insights/InsightsCharts").then(m => ({ default: m.RequestVolumeChart })));
 const TokenUsageChart = lazy(() => import("@/components/insights/InsightsCharts").then(m => ({ default: m.TokenUsageChart })));
@@ -29,7 +29,9 @@ import { Skeleton } from "@/components/ui/Skeleton";
 import { EmptyState } from "@/components/ui/empty-state";
 import { cn } from "@/lib/utils";
 import {
+    type InferenceLogItem,
     type InsightsGranularity,
+    type InsightsTimeseriesBucket,
     type InsightsQueryParams,
     type InsightsStatus,
     type InsightsDeploymentType,
@@ -56,6 +58,25 @@ function parseLocalDateTimeInputValue(value: string): Date | null {
 
 function formatNumber(value: number, maxFractionDigits = 2): string {
     return new Intl.NumberFormat(undefined, { maximumFractionDigits: maxFractionDigits }).format(value);
+}
+
+function measure(value: number | null | undefined, unit: string): string {
+    return value == null ? "—" : `${formatNumber(value)} ${unit}`;
+}
+
+// Mirror the gateway's per-stream calculation. The stored tokens_per_second
+// includes the initial wait and measures the whole request.
+function outputSpeed(log: InferenceLogItem): number | null {
+    const { ttft_ms, latency_ms, completion_tokens } = log;
+    if (!log.is_streaming || log.status_code >= 400 || ttft_ms == null || ttft_ms < 0 ||
+        latency_ms == null || latency_ms <= ttft_ms || completion_tokens <= 1) return null;
+    return (completion_tokens - 1) * 1000 / (latency_ms - ttft_ms);
+}
+
+function csvCell(value: string | number): string {
+    if (typeof value === "number") return String(value);
+    const text = /^\s*[=+@-]/.test(value) ? "'" + value : value;
+    return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
 }
 
 function formatBucketLabel(value: string, granularity: InsightsGranularity): string {
@@ -344,37 +365,22 @@ function Usage({ scope }: { scope: string }) {
         const totalRequests = chartData.reduce((sum, item) => sum + item.requests, 0);
         const totalSuccess = chartData.reduce((sum, item) => sum + item.successful_requests, 0);
         const totalFailed = chartData.reduce((sum, item) => sum + item.failed_requests, 0);
-        const totalPrompt = chartData.reduce((sum, item) => sum + item.prompt_tokens, 0);
-        const totalCompletion = chartData.reduce((sum, item) => sum + item.completion_tokens, 0);
         const avgReqPerBucket = totalRequests / totalBuckets;
         const peakRequestsBucket = chartData.reduce(
             (acc, item) => (item.requests > acc.requests ? item : acc),
             chartData[0] || { label: "-", requests: 0 }
         );
-        const slowestLatencyBucket = chartData.reduce(
-            (acc, item) => (item.avg_latency_ms > acc.avg_latency_ms ? item : acc),
-            chartData[0] || { label: "-", avg_latency_ms: 0 }
-        );
-        const fastestLatencyBucket = chartData.reduce(
-            (acc, item) => (item.avg_latency_ms < acc.avg_latency_ms ? item : acc),
-            chartData[0] || { label: "-", avg_latency_ms: 0 }
-        );
-
         return {
-            totalBuckets,
             totalRequests,
             totalSuccess,
             totalFailed,
-            totalPrompt,
-            totalCompletion,
             avgReqPerBucket,
             peakRequestsBucket,
-            slowestLatencyBucket,
-            fastestLatencyBucket,
         };
     }, [chartData]);
 
     const totalItems = logs?.pagination.total ?? 0;
+    const historyColumns = 7 + Number(showIps) + (isEmbedding ? 0 : 2);
     const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
 
     const isInitialLoading =
@@ -393,7 +399,12 @@ function Usage({ scope }: { scope: string }) {
 
     const exportLogsToCSV = useCallback(() => {
         if (!logs?.items.length) return;
-        const headers = ["Timestamp", "Request ID", "Deployment ID", "Model", ...(showIps ? ["IP Address"] : []), "Prompt Tokens", "Completion Tokens", "Total Tokens", "Latency (ms)", "Status"];
+        const headers = [
+            "Timestamp", "Request ID", "Deployment ID", "Model", ...(showIps ? ["IP Address"] : []),
+            "Prompt Tokens", "Completion Tokens", "Total Tokens",
+            ...(isEmbedding ? [] : ["Time to first token (ms)", "Estimated output speed (tokens/s)", "Full request rate (tokens/s)"]),
+            "Total duration (ms)", "Status",
+        ];
         const rows = logs.items.map((log) => [
             log.created_at,
             log.request_id || "",
@@ -403,17 +414,18 @@ function Usage({ scope }: { scope: string }) {
             log.prompt_tokens,
             log.completion_tokens,
             log.total_tokens,
+            ...(isEmbedding ? [] : [log.ttft_ms ?? "", outputSpeed(log) ?? "", log.tokens_per_second ?? ""]),
             log.latency_ms ?? "",
             log.status_code,
         ]);
-        const csvContent = [headers, ...rows].map((row) => row.join(",")).join("\n");
+        const csvContent = [headers, ...rows].map((row) => row.map(csvCell).join(",")).join("\n");
         const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
         const link = document.createElement("a");
         link.href = URL.createObjectURL(blob);
         link.download = `insights-logs-${new Date().toISOString().split("T")[0]}.csv`;
         link.click();
         URL.revokeObjectURL(link.href);
-    }, [logs, showIps]);
+    }, [logs, showIps, isEmbedding]);
 
     return (
         <div className="space-y-6">
@@ -603,8 +615,20 @@ function Usage({ scope }: { scope: string }) {
                     <button className="underline" onClick={() => failedReports.forEach(query => void query.refetch())}>Retry report</button>
                 </div>
             ) : <>
+            {summary && !isEmbedding && (
+                <div className="grid gap-3 lg:grid-cols-2">
+                    <StreamMetric title="Time to first token" unit="ms"
+                        samples={summary.ttft_ms?.samples ?? 0} average={summary.ttft_ms?.avg}
+                        data={chartData} field="avg_ttft_ms" granularity={granularity}
+                        help="The average wait until the gateway receives the first token (TTFT). Only streams with a recorded first token count." />
+                    <StreamMetric title="Output speed" unit="tokens/s"
+                        samples={summary.throughput.decode_samples ?? 0} average={summary.throughput.avg_decode_tokens_per_second}
+                        data={chartData} field="avg_decode_tokens_per_second" granularity={granularity}
+                        help="Estimated tokens per second (TPS) after the first token. Each successful stream with at least two output tokens and measurable time after the first counts once. The gateway includes the time to finish the stream." />
+                </div>
+            )}
             {summary && (
-                <div className={cn("grid gap-3 sm:grid-cols-2", isEmbedding ? "xl:grid-cols-4" : "md:grid-cols-3 xl:grid-cols-6")}>
+                <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
                     <MetricCard icon={Activity} title="Requests" value={formatNumber(summary.totals.requests, 0)}
                         subtitle={`${formatNumber(summary.totals.successful_requests, 0)} successful`} />
                     <MetricCard icon={TrendingUp} title="Success rate"
@@ -612,17 +636,11 @@ function Usage({ scope }: { scope: string }) {
                         subtitle={`${formatNumber(summary.totals.failed_requests, 0)} failed`} />
                     <MetricCard icon={Layers3} title="Tokens" value={formatNumber(summary.totals.total_tokens, 0)}
                         subtitle={isEmbedding ? "Processed" : `${formatNumber(summary.totals.prompt_tokens, 0)} in · ${formatNumber(summary.totals.completion_tokens, 0)} out`} />
-                    <MetricCard icon={Gauge} title="Response time"
-                        value={summary.latency_ms.samples ? `${formatNumber(summary.latency_ms.avg)} ms` : "—"}
-                        subtitle="Average duration" />
-                    {!isEmbedding && <>
-                        <MetricCard icon={MessageSquare} title="First token"
-                            value={summary.ttft_ms?.samples ? `${formatNumber(summary.ttft_ms.avg)} ms` : "—"}
-                            subtitle={`Average over ${formatNumber(summary.ttft_ms?.samples || 0, 0)} streams`} />
-                        <MetricCard icon={Zap} title="Tokens / sec"
-                            value={summary.totals.completion_tokens ? formatNumber(summary.throughput.avg_tokens_per_second) : "—"}
-                            subtitle="Average per request" />
-                    </>}
+                    <MetricCard icon={Gauge} title="Total duration"
+                        value={summary.latency_ms.samples ? measure(summary.latency_ms.avg, "ms") : "—"}
+                        subtitle={!isEmbedding && summary.throughput.avg_tokens_per_second > 0
+                            ? `Full request · ${measure(summary.throughput.avg_tokens_per_second, "tokens/s")}`
+                            : "Average from start to finish"} />
                 </div>
             )}
             {summary && status === "all" && !ip && <ServiceTargets summary={summary} streams={!isEmbedding} />}
@@ -728,43 +746,11 @@ function Usage({ scope }: { scope: string }) {
                         )}
                     </div>
 
-                    <ChartCard
-                        title="Average response time"
-                    >
-                        <ChartLegend items={[{ label: "Avg Latency (ms)", colorClass: "bg-sky-500" }]} />
-                        <ResponsiveContainer width="100%" height={300}>
-                            <LineChart data={chartData}>
-                                <CartesianGrid strokeDasharray="3 3" opacity={0.2} />
-                                <XAxis dataKey="label" tick={{ fontSize: 11 }} minTickGap={20} />
-                                <YAxis tick={{ fontSize: 11 }} />
-                                <Tooltip />
-                                <Legend />
-                                <Line
-                                    type="monotone"
-                                    dataKey="avg_latency_ms"
-                                    stroke="hsl(var(--foreground))"
-                                    strokeWidth={2}
-                                    dot={false}
-                                    name="Avg Latency (ms)"
-                                />
-                            </LineChart>
-                        </ResponsiveContainer>
-                        <ChartSummary
-                            items={[
-                                `Average: ${formatNumber(summary?.latency_ms.avg || 0)} ms`,
-                                `Fastest: ${peakBucketText(
-                                    chartTotals.fastestLatencyBucket.label,
-                                    chartTotals.fastestLatencyBucket.avg_latency_ms,
-                                    "ms"
-                                )}`,
-                                `Slowest: ${peakBucketText(
-                                    chartTotals.slowestLatencyBucket.label,
-                                    chartTotals.slowestLatencyBucket.avg_latency_ms,
-                                    "ms"
-                                )}`,
-                            ]}
-                        />
-                    </ChartCard>
+                    {isEmbedding && chartData.length > 0 && (
+                        <ChartCard title="Average total duration" subtitle="Time to complete each embedding request">
+                            <Trend data={chartData} field="avg_latency_ms" unit="ms" granularity={granularity} />
+                        </ChartCard>
+                    )}
 
                     <div className="rounded-xl border bg-card shadow-sm overflow-hidden">
                         <div className="border-b px-4 py-3">
@@ -777,7 +763,11 @@ function Usage({ scope }: { scope: string }) {
                                         <th className="px-4 py-3 text-left font-medium">Time</th>
                                         <th className="px-4 py-3 text-left font-medium">Requests</th>
                                         <th className="px-4 py-3 text-left font-medium">Success %</th>
-                                        <th className="px-4 py-3 text-left font-medium">Response time</th>
+                                        {!isEmbedding && <>
+                                            <th className="px-4 py-3 text-left font-medium">Avg. first token</th>
+                                            <th className="px-4 py-3 text-left font-medium">Avg. output speed</th>
+                                        </>}
+                                        <th className="px-4 py-3 text-left font-medium">Avg. total duration</th>
                                         <th className="px-4 py-3 text-left font-medium">Total Tokens</th>
                                     </tr>
                                 </thead>
@@ -789,7 +779,11 @@ function Usage({ scope }: { scope: string }) {
                                             </td>
                                             <td className="px-4 py-3">{formatNumber(bucket.requests, 0)}</td>
                                             <td className="px-4 py-3">{formatNumber(bucket.success_rate)}%</td>
-                                            <td className="px-4 py-3">{formatNumber(bucket.avg_latency_ms)} ms</td>
+                                            {!isEmbedding && <>
+                                                <td className="px-4 py-3 tabular-nums">{measure(bucket.avg_ttft_ms, "ms")}</td>
+                                                <td className="px-4 py-3 tabular-nums">{measure(bucket.avg_decode_tokens_per_second, "tokens/s")}</td>
+                                            </>}
+                                            <td className="px-4 py-3 tabular-nums">{measure(bucket.avg_latency_ms, "ms")}</td>
                                             <td className="px-4 py-3">{formatNumber(bucket.total_tokens, 0)}</td>
                                         </tr>
                                     ))}
@@ -843,7 +837,11 @@ function Usage({ scope }: { scope: string }) {
                                 <th className="px-4 py-3 text-left font-medium">Model</th>
                                 {showIps && <th className="px-4 py-3 text-left font-medium">IP</th>}
                                 <th className="px-4 py-3 text-left font-medium">{isEmbedding ? "Tokens" : "Tokens (In/Out)"}</th>
-                                <th className="px-4 py-3 text-left font-medium">Latency</th>
+                                {!isEmbedding && <>
+                                    <th className="px-4 py-3 text-left font-medium">First token</th>
+                                    <th className="px-4 py-3 text-left font-medium">Output speed</th>
+                                </>}
+                                <th className="px-4 py-3 text-left font-medium">Total duration</th>
                                 <th className="px-4 py-3 text-left font-medium">Status</th>
                             </tr>
                         </thead>
@@ -868,11 +866,11 @@ function Usage({ scope }: { scope: string }) {
                                             : `${formatNumber(log.total_tokens, 0)} (${formatNumber(log.prompt_tokens, 0)}/${formatNumber(log.completion_tokens, 0)})`
                                         }
                                     </td>
-                                    <td className="px-4 py-3 font-mono text-xs">
-                                        {log.latency_ms !== null && log.latency_ms !== undefined
-                                            ? `${formatNumber(log.latency_ms)} ms`
-                                            : "-"}
-                                    </td>
+                                    {!isEmbedding && <>
+                                        <td className="whitespace-nowrap px-4 py-3 tabular-nums">{measure(log.ttft_ms, "ms")}</td>
+                                        <td className="whitespace-nowrap px-4 py-3 tabular-nums">{measure(outputSpeed(log), "tokens/s")}</td>
+                                    </>}
+                                    <td className="whitespace-nowrap px-4 py-3 tabular-nums">{measure(log.latency_ms, "ms")}</td>
                                     <td className="px-4 py-3">
                                         <span
                                             className={cn(
@@ -888,14 +886,14 @@ function Usage({ scope }: { scope: string }) {
                                 </tr>
                             ))}
                             {logsQuery.isError && (
-                                <tr><td colSpan={showIps ? 8 : 7} role="alert" className="p-4">
+                                <tr><td colSpan={historyColumns} role="alert" className="p-4">
                                     Request history unavailable.{" "}
                                     <button className="underline" onClick={() => void logsQuery.refetch()}>Retry history</button>
                                 </td></tr>
                             )}
                             {options.enabled && !logsQuery.isError && !logsQuery.isLoading && (logs?.items.length || 0) === 0 && (
                                 <tr>
-                                    <td colSpan={showIps ? 8 : 7} className="px-4 py-8 text-center text-muted-foreground">
+                                    <td colSpan={historyColumns} className="px-4 py-8 text-center text-muted-foreground">
                                         {debouncedRequestId
                                             ? "No log with this request ID in the selected time range."
                                             : "No logs found for the selected filters."}
@@ -924,6 +922,72 @@ function Usage({ scope }: { scope: string }) {
     );
 }
 
+type TrendProps = {
+    data: InsightsTimeseriesBucket[];
+    field: "avg_ttft_ms" | "avg_decode_tokens_per_second" | "avg_latency_ms";
+    unit: "ms" | "tokens/s";
+    granularity: InsightsGranularity;
+};
+
+function Trend({ data, field, unit, granularity }: TrendProps) {
+    // The API skips silent hours and days. Preserve those gaps without
+    // turning missing measurements into zeros or connecting unrelated points.
+    const interval = granularity === "hour" ? 3600000 : 86400000;
+    const byTime = new Map(data.map(bucket => [Date.parse(bucket.bucket_start), bucket[field]]));
+    const first = Date.parse(data[0].bucket_start);
+    const last = Date.parse(data[data.length - 1].bucket_start);
+    // Guard against an invalid gateway range before filling the gaps.
+    if (last - first > 90 * 86400000) return null;
+    const columns = [];
+    for (let time = first; time <= last; time += interval) {
+        columns.push({
+            label: formatBucketLabel(new Date(time).toISOString(), granularity),
+            value: byTime.get(time) ?? null,
+        });
+    }
+    return (
+        <ResponsiveContainer width="100%" height={134}>
+            <BarChart data={columns}>
+                <CartesianGrid strokeDasharray="3 3" vertical={false} opacity={0.3} />
+                <XAxis dataKey="label" tick={{ fontSize: 11 }} minTickGap={18} />
+                <YAxis tick={{ fontSize: 11 }} width={48} />
+                <Tooltip
+                    contentStyle={{ background: "hsl(var(--card))", border: "1px solid hsl(var(--border))" }}
+                    cursor={{ fill: "hsl(var(--muted))" }}
+                    formatter={(value) => measure(Number(value), unit)}
+                />
+                <Bar dataKey="value" name="Average" fill="hsl(var(--foreground))" maxBarSize={36} isAnimationActive={false} />
+            </BarChart>
+        </ResponsiveContainer>
+    );
+}
+
+function StreamMetric({ title, average, samples, help, ...trend }: TrendProps & {
+    title: string;
+    average: number | null | undefined;
+    samples: number;
+    help: string;
+}) {
+    const measured = samples > 0 && average != null;
+    return (
+        <section aria-label={title} className="min-w-0 border bg-card p-4">
+            <h2 className="flex items-center gap-1 text-sm font-medium">
+                {title}<InfoHint label={title}>{help}</InfoHint>
+            </h2>
+            <div className="mb-1 mt-2 text-2xl font-semibold tracking-tight tabular-nums">
+                {measured ? measure(average, trend.unit) : "—"}
+            </div>
+            <p className="text-xs text-muted-foreground">
+                {measured ? <>
+                    {trend.field === "avg_decode_tokens_per_second" ? "Estimated average" : "Average"}
+                    {" over "}{formatNumber(samples, 0)} {samples === 1 ? "stream" : "streams"}
+                </> : "No measured streams"}
+            </p>
+            {measured && trend.data.length > 1 && <div className="mt-4"><Trend {...trend} /></div>}
+        </section>
+    );
+}
+
 function MetricCard({
     icon: Icon,
     title,
@@ -936,10 +1000,10 @@ function MetricCard({
     subtitle: string;
 }) {
     return (
-        <div className="rounded-xl border bg-card p-4 shadow-sm">
+        <div className="min-w-0 border bg-card p-4">
             <div className="mb-3 flex items-center justify-between">
                 <span className="text-sm font-medium">{title}</span>
-                <Icon className="h-4 w-4 text-ember-500" />
+                <Icon className="h-4 w-4 text-muted-foreground" />
             </div>
             <div className="text-xl font-semibold tabular-nums break-words">{value}</div>
             <div className="mt-1 text-xs text-muted-foreground">{subtitle}</div>
@@ -957,7 +1021,7 @@ function ChartCard({
     children: ReactNode;
 }) {
     return (
-        <div className="rounded-xl border bg-card p-4 shadow-sm">
+        <div className="min-w-0 border bg-card p-4">
             <div className="mb-3 flex items-start justify-between">
                 <div>
                     <h3 className="font-semibold">{title}</h3>
