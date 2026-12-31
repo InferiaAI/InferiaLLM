@@ -17,6 +17,8 @@ The adapter and its local service are installed together. The service uses the N
 
 ## Upgrade or remove
 
+For paid jobs, use beta 2 or later. Beta 1 could overlook a rejected stop request. Check existing rentals in the provider console before upgrading. A pending stop is checked again until the provider confirms it. If the request failed, restore the same account credentials and check the job directly before assuming billing has ended.
+
 The old Compose setting `INFERIA_WITH_DEPIN=1` remains an alias. The new setting takes precedence. No credential or database rename is required. Keep `DEPIN_SIDECAR_PORT` if you changed the local port. Akash provisioning remains unavailable. Check old leases directly with the provider.
 
 Before removing the plugin, stop the jobs and confirm billing has ended with the provider. Remove `nosana` from the enabled list, set `INFERIA_WITH_NOSANA=0` and rebuild. Removing an adapter does not cancel a lease.

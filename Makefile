@@ -47,22 +47,15 @@ docker-down:
 docker-clean:
 	$(DOCKER_COMPOSE) down -v --remove-orphans
 
-.PHONY: smoke-local smoke-local-up smoke-local-down smoke-aws smoke-aws-dry
+.PHONY: smoke-local smoke-site
 
-smoke-local-up:    ## bring up unified stack and build worker image (no worker container yet)
-	docker compose -f docker-compose.yml up -d
-	docker build -t inferia-worker:smoke apps/worker
+smoke-local:  ## Run the disposable lab after following docs/operations/simulation.md
+	@test -x .venv/bin/inferiallm && test -s apps/dashboard/dist/index.html || \
+		{ echo 'Prepare the Python environment and dashboard in docs/operations/simulation.md first.' >&2; exit 1; }
+	.venv/bin/python -u -m scripts.smoke.lab --check-preview
 
-smoke-local-down:  ## tear down the smoke worker container + unified stack
-	-docker rm -f inferia-worker
-	-docker volume rm worker-state-local
-	docker compose -f docker-compose.yml down
-
-smoke-local: smoke-local-up   ## run the local Qwen3 smoke end-to-end
-	python -m scripts.smoke.local
-
-smoke-aws-dry:     ## AWS smoke pre-flight only (no spend)
-	python -m scripts.smoke.aws --dry-run
-
-smoke-aws:         ## real EC2 AWS smoke; hard 20-min wall clock
-	timeout 1200 python -m scripts.smoke.aws --instance-type=g4dn.xlarge
+smoke-site:  ## Check an existing deployment as described in docs/operations/site.md
+	@test -x .venv/bin/python || { echo 'Prepare the Python environment in CONTRIBUTING.md first.' >&2; exit 1; }
+	@test -n "$$SMOKE_ORIGIN" && test -n "$$SMOKE_MODEL" && test -n "$$INFERIA_API_KEY" || \
+		{ echo 'Set SMOKE_ORIGIN, SMOKE_MODEL and INFERIA_API_KEY. See docs/operations/site.md.' >&2; exit 1; }
+	@.venv/bin/python -m scripts.smoke.site --origin="$$SMOKE_ORIGIN" --model="$$SMOKE_MODEL"

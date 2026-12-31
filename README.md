@@ -11,7 +11,7 @@ InferiaLLM is a self-hosted platform that helps data centers, GPU cloud provider
 Use a Linux host with Git, Docker Compose v2, BuildKit, Python 3 and curl. This starts the dashboard, API, PostgreSQL and Redis. It leaves your GPUs free until you start a model.
 
 ```sh
-git clone --branch v0.2.0-beta.1 --depth 1 https://github.com/InferiaAI/InferiaLLM.git
+git clone --branch v0.2.0-beta.2 --depth 1 https://github.com/InferiaAI/InferiaLLM.git
 cd InferiaLLM
 ./setup.sh --yes --build --public-url http://localhost:8000
 curl --fail http://localhost:8000/readyz

@@ -1,27 +1,35 @@
-name: Publish Python Package to PyPI
+name: Publish InferiaLLM
 
 on:
   release:
     types: [published]
   workflow_dispatch:
     inputs:
-      dry-run:
-        description: "Dry run (build only, don't publish)"
-        required: false
-        default: "true"
+      destination:
+        description: "Choose a single manual operation"
         type: choice
-        options:
-          - "false"
-          - "true"
+        required: true
+        default: build-only
+        options: [build-only, pypi, ghcr, dockerhub]
+      tag:
+        description: "Image tag for a manual registry build"
+        type: string
+        default: manual
+      push_latest:
+        description: "Also update latest for a manual registry build"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
+  # All publications wait for the same checks on this exact revision.
   test:
     uses: ./.github/workflows/test.yml
 
   build:
+    if: github.event_name == 'release' || inputs.destination == 'build-only' || inputs.destination == 'pypi'
     needs: test
     name: Build Python distributions
     runs-on: ubuntu-latest
@@ -133,7 +141,7 @@ jobs:
 
   pypi-publish:
     needs: build
-    if: inputs.dry-run != 'true'
+    if: github.event_name == 'release' || inputs.destination == 'pypi'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -147,3 +155,62 @@ jobs:
         with:
           password: ${{ secrets.PYPI_API_TOKEN }}
           packages-dir: dist/
+
+  ghcr:
+    if: github.event_name == 'release' || inputs.destination == 'ghcr'
+    env:
+      REGISTRY_IMAGE: ghcr.io/inferiaai/inferiallm
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and scan the console and worker
+        id: images
+        uses: ./.github/actions/build-release
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish checked images and record digests
+        env:
+          TAGS: ${{ steps.images.outputs.tags }}
+        run: bash .github/actions/build-release/publish.sh
+
+  dockerhub:
+    if: github.event_name == 'release' || inputs.destination == 'dockerhub'
+    env:
+      REGISTRY_IMAGE: inferiaai/inferiallm
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and scan the console and worker
+        id: images
+        uses: ./.github/actions/build-release
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Publish checked images and record digests
+        env:
+          TAGS: ${{ steps.images.outputs.tags }}
+        run: bash .github/actions/build-release/publish.sh

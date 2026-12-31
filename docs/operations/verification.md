@@ -1,8 +1,10 @@
 # Release verification
 
-For a particular build, start with its [release](https://github.com/InferiaAI/InferiaLLM/releases) and [checks](https://github.com/InferiaAI/InferiaLLM/actions/workflows/test.yml). Match the release commit to the console and worker. The Python package uses `0.2.0b1` for `v0.2.0-beta.1`. The optional plugin wheels require the same core version.
+For a particular build, start with its [release](https://github.com/InferiaAI/InferiaLLM/releases) and [checks](https://github.com/InferiaAI/InferiaLLM/actions/workflows/test.yml). Match the release commit to the console and worker. The Python package uses `0.2.0b2` for `v0.2.0-beta.2`. The optional plugin wheels require the same core version.
 
 The current checks cover Python 3.12 and 3.15, the minimum core install on 3.11, PostgreSQL 15 and 19 startup and restart, and simulated inference. The Qwen4 checks validate the Compose configuration without downloading the model. Run the [example](../../README.md#deploy-qwen4-on-one-gpu) on the target GPU before quoting throughput or opening access.
+
+The [release workflow](../../.github/workflows/publish.yml) runs the suite once per release. Its Python, GHCR and Docker Hub jobs all depend on that result. Each registry job checks the console and worker images before signing in. A manual run defaults to building the Python packages without publishing. Choose a single destination for a retry. Prereleases leave the `latest` tag unchanged.
 
 ## Earlier local checks
 
