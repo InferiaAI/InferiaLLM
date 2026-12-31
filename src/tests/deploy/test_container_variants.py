@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
@@ -44,6 +45,17 @@ def render(tmp_path):
     return render_services
 
 
+def test_postgres_releases_share_the_original_named_volume(render):
+    opt_in = (REPO / "deploy/postgres19.env").read_text()
+    for major, settings in ((15, ""), (19, opt_in)):
+        db = render(settings)["postgres"]
+        assert re.fullmatch(rf"postgres:{major}@sha256:[a-f0-9]{{64}}", db["image"])
+        (mount,) = db["volumes"]
+        assert mount["type"] == "volume"
+        assert mount["source"] == "pgdata"
+        assert mount["target"] == db["environment"]["PGDATA"] == "/var/lib/postgresql/data"
+
+
 def test_core_mounts_only_read_only_recipes(render):
     services = render()
     assert set(services) == {"postgres", "redis", "app"}
@@ -51,6 +63,7 @@ def test_core_mounts_only_read_only_recipes(render):
         "POSTGRES_USER",
         "POSTGRES_PASSWORD",
         "POSTGRES_DB",
+        "PGDATA",
     }
     app = services["app"]
     assert {(p["host_ip"], p["target"]) for p in app["ports"]} == {

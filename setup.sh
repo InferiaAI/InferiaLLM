@@ -558,9 +558,9 @@ stale_volume_guard() {
   # A freshly generated PG password won't authenticate against an existing
   # pgdata volume created with a different one.
   if [[ $FORCE -eq 0 ]] && "${DOCKER[@]}" volume inspect deploy_pgdata >/dev/null 2>&1; then
-    warn "An existing 'deploy_pgdata' volume was found. If the DB password in"
-    warn "$ENV_FILE differs from that volume's, Postgres auth will fail —"
-    warn "run with --reset-db to recreate the volume (DESTROYS existing data)."
+    warn "An existing 'deploy_pgdata' volume was found. Keep its PostgreSQL"
+    warn "major version and password in $ENV_FILE. Restore the original"
+    warn "environment file from backup if needed."
   fi
 }
 
