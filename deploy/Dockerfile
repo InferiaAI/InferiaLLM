@@ -16,7 +16,7 @@ RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
 COPY src/orchestration/services/depin-sidecar/ ./
 RUN npm run build && npm prune --omit=dev --no-audit --no-fund && test -s dist/server.js
 
-FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2 AS python-build
+FROM python:3.15-slim-bookworm@sha256:d774b04182cb28e408cc2857045ca7de23fcd4e813e901ea7c7038c0f43c8017 AS python-build
 WORKDIR /build
 COPY --from=ghcr.io/astral-sh/uv:0.13.8@sha256:5cc1805e2426484abca4ad46ea783bab281fdb225fd82d8ce6d66a81254bac85 /uv /usr/local/bin/uv
 ENV UV_PROJECT_ENVIRONMENT=/opt/inferia UV_PYTHON=3.12 UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy
@@ -63,7 +63,7 @@ if set(extras) - {"k8s"}:
          "from pulumi.automation import PulumiCommand; PulumiCommand.install(root='/opt/inferia/pulumi')"])
 PY
 
-FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2 AS runtime-0
+FROM python:3.15-slim-bookworm@sha256:d774b04182cb28e408cc2857045ca7de23fcd4e813e901ea7c7038c0f43c8017 AS runtime-0
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 INFERIA_ENV=container \
     PATH="/opt/inferia/bin:/opt/inferia/pulumi/bin:${PATH}"
 WORKDIR /app
