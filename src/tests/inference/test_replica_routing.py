@@ -281,3 +281,37 @@ async def test_no_replay_on_midstream_failure_and_next_call_uses_other_replica(
         await call("key", _body(), BackgroundTasks())
         assert calls[0] != calls[1]
         assert all(s.active == 0 for s in router.workers.values())
+
+
+@pytest.mark.asyncio
+async def test_cache_scope_separates_accounts_on_one_deployment(router):
+    salts = []
+    for scope in (None, "1" * 64, "2" * 64, "1" * 64):
+        payload = _body()
+        await router.route(_deployment(), "org", payload, {}, None, cache_scope=scope)
+        salts.append(payload["cache_salt"])
+    assert len(set(salts)) == 3
+    assert salts[1] == salts[3] and salts[1] != "1" * 64
+
+
+@pytest.mark.asyncio
+async def test_cancelled_waiter_consumes_no_tokens_or_worker_slots(handlers, router, monkeypatch):
+    from inference.core import service
+    from inference.core.concurrency_limiter import UpstreamConcurrencyLimiter
+
+    limiter = UpstreamConcurrencyLimiter()
+    limiter._per_deployment_limit = 1
+    monkeypatch.setattr(service, "upstream_concurrency_limiter", limiter)
+    async with limiter.limit("parent"):
+        response = await completion.CompletionHandler.handle("key", _body(True), BackgroundTasks())
+        waiter = asyncio.create_task(anext(response.body_iterator))
+        async with asyncio.timeout(2):
+            while not limiter._queued:
+                await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        await completion.drain_stream_accounting()
+    log = completion.RequestLogger.log.await_args.kwargs
+    assert log["status_code"] == 499 and log["prompt_tokens"] == log["completion_tokens"] == 0
+    assert limiter._queued == 0 and all(state.active == 0 for state in router.workers.values())

@@ -9,8 +9,10 @@ from typing import Dict, Optional, Set
 from anyio import move_on_after
 from fastapi import BackgroundTasks, HTTPException
 from fastapi.responses import StreamingResponse
+from starlette.datastructures import Headers, MutableHeaders
 
 from common import extensions
+from common.admission import CHECK_ADMISSION, NOT_DISPATCHED
 from common.http_client import request_id_ctx
 from inference.client import api_gateway_client
 from inference.config import settings
@@ -40,6 +42,33 @@ async def drain_stream_accounting():
 
 
 class _CompletionStream(StreamingResponse):
+    def __init__(self, *args, failure, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.failure = failure
+
+    async def __call__(self, scope, receive, send):
+        if Headers(scope=scope).get(CHECK_ADMISSION) != "1":
+            return await super().__call__(scope, receive, send)
+
+        # Admission runs inside the generator. Wait for its first frame before
+        # committing the HTTP status. Never infer dispatch from SSE contents.
+        start = None
+
+        async def relay(message):
+            nonlocal start
+            if message["type"] == "http.response.start":
+                start = message
+                return
+            if start is not None:
+                if reason := self.failure.get("not_dispatched"):
+                    start["status"] = self.failure["status_code"]
+                    MutableHeaders(scope=start)[NOT_DISPATCHED] = reason
+                await send(start)
+                start = None
+            await send(message)
+
+        return await super().__call__(scope, receive, relay)
+
     async def stream_response(self, send):
         try:
             await super().stream_response(send)
@@ -58,6 +87,7 @@ class CompletionHandler:
         background_tasks: BackgroundTasks,
         ip_address: Optional[str] = None,
         sandbox: bool = False,
+        cache_scope: str | None = None,
     ):
         start_time = time.time()
         applied_policies = []
@@ -171,9 +201,14 @@ class CompletionHandler:
         if resolved_model:
             provider_payload["model"] = resolved_model
 
+        # vLLM accepts an account-specific salt even without worker affinity.
+        # Other engine types may not support it. Keep it out of logs and extensions.
+        if cache_scope and engine == "vllm":
+            provider_payload["cache_salt"] = cache_scope
         worker = None
         selection = await replica_router.route(
             deployment, org_id, provider_payload, provider_headers, _envoy_url,
+            cache_scope=cache_scope,
         )
         if selection:
             endpoint_url, worker = selection
@@ -243,14 +278,8 @@ class CompletionHandler:
         worker=None,
     ):
         tokenizer_model = provider_payload.get("model") or model
-        # Never pass base64 attachments to the fallback text tokenizer.
-        messages = original_body.get("messages", [])
-        prompt_tokens = StreamProcessor.estimate_prompt_tokens(
-            messages, tokenizer_model
-        )
-
         tracker = {
-            "prompt_tokens": prompt_tokens,
+            "prompt_tokens": None,
             "completion_tokens": 0,
             "ttft_ms": None,
             "_tokenizer_model": tokenizer_model,
@@ -311,6 +340,13 @@ class CompletionHandler:
                 if status_code == 200 and upstream_error:
                     status_code = upstream_error.get("status_code", 502)
                     error_message = upstream_error.get("message")
+                # Prefer the engine's usage. Only tokenize text if necessary.
+                # A client can leave the queue before the engine sees any work.
+                prompt_tokens = tracker["prompt_tokens"]
+                if prompt_tokens is None and (status_code == 200 or tracker["completion_tokens"]):
+                    prompt_tokens = StreamProcessor.estimate_prompt_tokens(
+                        original_body.get("messages", []), tokenizer_model,
+                    )
                 try:
                     task = asyncio.create_task(
                         RequestLogger.log(
@@ -322,11 +358,11 @@ class CompletionHandler:
                             start_time=start_time,
                             request_type="llm",
                             applied_policies=applied_policies,
-                            log_payloads=log_payloads,
+                            log_payloads=log_payloads and status_code == 200,
                             ip_address=ip_address,
                             status_code=status_code,
                             error_message=error_message,
-                            prompt_tokens=tracker["prompt_tokens"],
+                            prompt_tokens=prompt_tokens or 0,
                             completion_tokens=tracker["completion_tokens"],
                             ttft_ms=tracker["ttft_ms"],
                             is_streaming=True,
@@ -345,6 +381,7 @@ class CompletionHandler:
 
         return _CompletionStream(
             logging_generator_wrapper(),
+            failure=upstream_error,
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache, no-transform",

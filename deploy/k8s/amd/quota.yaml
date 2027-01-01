@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: inferia-gpu-budget
+spec:
+  hard:
+    requests.amd.com/gpu: "24"
+    requests.nvidia.com/gpu: "0"
+    requests.storage: 1200Gi
+    persistentvolumeclaims: "24"

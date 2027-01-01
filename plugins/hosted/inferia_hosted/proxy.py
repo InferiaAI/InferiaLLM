@@ -1,6 +1,7 @@
 """Authenticated catalog access and token-metered text chat."""
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import os
@@ -14,7 +15,16 @@ import httpx
 import yaml
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
+from prometheus_client import Counter
 from pydantic import Field, ValidationError
+
+from common.admission import (
+    CACHE_SCOPE,
+    CHECK_ADMISSION,
+    FAILOVER_STATUS,
+    NOT_DISPATCHED,
+    REJECTION_STATUS,
+)
 
 from . import ledger
 from .accounts import no_store
@@ -23,6 +33,18 @@ from .offer import Offer, ServiceOffer, Strict
 router = APIRouter(prefix="/hosted", dependencies=[Depends(no_store)])
 log = logging.getLogger(__name__)
 MAX_BODY_BYTES = 256 * 1024
+failovers = Counter(
+    "inferia_hosted_chat_failovers_total",
+    "Chat requests sent to an approved backup before generation began.",
+    ["model", "audience", "reason"],
+)
+
+
+def _serving_key(variable: str, model: str, role: str = "serving") -> str:
+    value = os.environ.get(variable, "")
+    if not value or not value.isascii() or not value.isprintable() or " " in value:
+        raise ValueError(f"Missing or invalid {role} credential for {model}")
+    return value
 
 
 def load_models() -> dict[str, Offer | ServiceOffer]:
@@ -37,12 +59,16 @@ def load_models() -> dict[str, Offer | ServiceOffer]:
         if offer.id in models or (isinstance(offer, Offer) and
                                   offer.max_output_tokens + int(offer.shared_context) > offer.max_input_tokens):
             raise ValueError("Duplicate model or output limit exceeds context length")
-        if not os.environ.get(offer.service_key_env, "").strip():
-            raise ValueError(f"Missing serving credential for {offer.id}")
-        if isinstance(offer, Offer) and offer.candidate:
-            key = os.environ.get(offer.candidate.service_key_env, "").strip()
-            if not key or key == os.environ[offer.service_key_env].strip():
-                raise ValueError(f"Missing or repeated candidate credential for {offer.id}")
+        primary = _serving_key(offer.service_key_env, offer.id)
+        if isinstance(offer, Offer):
+            keys = {primary}
+            for name, route in (("candidate", offer.candidate), ("fallback", offer.fallback)):
+                if route is None:
+                    continue
+                key = _serving_key(route.service_key_env, offer.id, name)
+                if key in keys:
+                    raise ValueError(f"Repeated {name} credential for {offer.id}")
+                keys.add(key)
         models[offer.id] = offer
     return models
 
@@ -171,10 +197,75 @@ async def _stream(response, operation, offer, limit):
             yield f"data: {json.dumps(event, separators=(',', ':'))}\n\n".encode()
     except Exception:
         log.warning("Hosted stream incomplete, check reservation %s", operation)
-    finally:
+    yield b'data: {"error":{"message":"Stream interrupted. Check the request ID before retrying."}}\n\n'
+
+
+class _HostedStream(StreamingResponse):
+    """Own the gateway connection even if sending the initial headers fails."""
+
+    def __init__(self, response, operation, offer, limit):
+        self.upstream = response
+        super().__init__(
+            _stream(response, operation, offer, limit),
+            media_type="text/event-stream",
+            headers={"X-Hosted-Request-ID": str(operation), "Cache-Control": "no-store"},
+        )
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self.upstream.aclose()
+
+
+async def _refund(operation: UUID):
+    with anyio.CancelScope(shield=True):
+        await ledger.settle(operation, 0, 0, 0)
+
+
+async def _dispatch(client, offer: Offer, kind: str, account: UUID, operation: UUID, payload: dict):
+    """One hold and at most one backup, only on a proven local refusal."""
+    url = f'http://127.0.0.1:{int(os.getenv("APP_PORT", "8000"))}/inf/v1/chat/completions'
+    routes = [offer.route(account, kind)]
+    backup = offer.fallback
+    if backup and backup.allows(kind):
+        routes.append((backup.deployment, backup.service_key_env))
+
+    limit = offer.charge(offer.max_input_tokens, payload["max_tokens"])
+    await ledger.reserve(account, operation, offer.id, limit)
+    for index, (deployment, key_env) in enumerate(routes):
+        key = os.environ[key_env]
+        upstream = client.build_request("POST", url, json={**payload, "model": deployment}, headers={
+            "Authorization": f"Bearer {key}",
+            "X-Request-ID": str(operation),
+            CHECK_ADMISSION: "1",
+            CACHE_SCOPE: hmac.digest(key.encode(), account.bytes, "sha256").hex(),
+        })
+        try:
+            response = await client.send(upstream, stream=payload["stream"])
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            # The local gateway itself is unavailable. Both routes depend on it.
+            await _refund(operation)
+            raise HTTPException(503, "Inference service unavailable") from None
+        except httpx.HTTPError:
+            raise HTTPException(502, f"Inference interrupted. Check reservation {operation}") from None
+
+        status = response.status_code
+        if status == 200:
+            return response
+        reason = response.headers.get(NOT_DISPATCHED)
         with anyio.CancelScope(shield=True):
             await response.aclose()
-    yield b'data: {"error":{"message":"Stream interrupted. Check the request ID before retrying."}}\n\n'
+        if index == 0 and len(routes) == 2 and FAILOVER_STATUS.get(reason) == status:
+            failovers.labels(model=offer.id, audience=kind, reason=reason).inc()
+            continue
+        rejected = REJECTION_STATUS.get(reason) == status
+        if rejected or 400 <= status < 500:
+            await _refund(operation)
+        code = status if status in (400, 413, 422, 429) else (503 if rejected else 502)
+        raise HTTPException(code, f"Inference unavailable. Request {operation}",
+                            headers={"X-Hosted-Request-ID": str(operation)})
 
 
 @router.post("/v1/chat/completions")
@@ -196,36 +287,15 @@ async def chat(request: Request, http_response: Response):
     if limit > offer.max_output_tokens:
         raise HTTPException(400, "Output limit exceeds model allowance")
     operation = operation_id(request, account)
-    url = f'http://127.0.0.1:{int(os.getenv("APP_PORT", "8000"))}/inf/v1/chat/completions'
-    client = request.app.state.hosted_client
     payload = body.model_dump(exclude_none=True, exclude={"stream_options"})
-    payload["model"], key_env = offer.route(account, offers.kind)
     payload["max_tokens"] = limit
     if body.stream:
         payload["stream_options"] = {"include_usage": True}
-    upstream = client.build_request("POST", url, json=payload, headers={
-        "Authorization": f"Bearer {os.environ[key_env]}",
-        "X-Request-ID": str(operation),
-    })
-    # Reserve the full configured context ceiling. The engine must enforce it.
-    await ledger.reserve(account, operation, offer.id, offer.charge(offer.max_input_tokens, limit))
-    try:
-        response = await client.send(upstream, stream=body.stream)
-    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
-        await ledger.settle(operation, 0, 0, 0)
-        raise HTTPException(503, "Inference service unavailable") from None
-    except httpx.HTTPError:
-        raise HTTPException(502, f"Inference interrupted. Check reservation {operation}") from None
-    if response.status_code != 200:
-        await response.aclose()
-        if 400 <= response.status_code < 500:
-            await ledger.settle(operation, 0, 0, 0)
-        code = response.status_code if response.status_code in (400, 413, 422, 429) else 502
-        raise HTTPException(code, f"Inference unavailable. Request {operation}")
+    response = await _dispatch(
+        request.app.state.hosted_client, offer, offers.kind, account, operation, payload,
+    )
     if body.stream:
-        return StreamingResponse(_stream(response, operation, offer, limit),
-                                 media_type="text/event-stream",
-                                 headers={"X-Hosted-Request-ID": str(operation), "Cache-Control": "no-store"})
+        return _HostedStream(response, operation, offer, limit)
     try:
         result = response.json()
         charge = await _settle(operation, offer, result.get("usage"), limit)

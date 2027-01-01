@@ -17,7 +17,7 @@ InferiaLLM helps data centers and GPU clouds run inference on their own hardware
 
 | Your infrastructure | Example |
 | --- | --- |
-| [32 GPUs across eight servers](docs/operations/fleet.md) | Run Qwen3 8B on Kubernetes. Keep four copies warm, scale to 24 and leave eight GPUs for maintenance. |
+| [32 NVIDIA GPUs](docs/operations/fleet.md) or [32 AMD Instinct GPUs](docs/operations/amd.md) | Run Qwen3 8B on Kubernetes. Keep four copies warm, scale to 24 and leave eight GPUs for maintenance. |
 | [Dedicated GPU servers](apps/worker/README.md) | Install a worker per host and deploy an [approved recipe](docs/operations/recipes.md) to the pool. |
 | [One NVIDIA H200](docs/operations/qwen4.md) | Start Qwen4, connect its private endpoint and test a streamed reply. |
 | [Existing model service](docs/operations/enterprise.md#3-connect-capacity-once) | Connect its endpoint and manage access without moving the model. |
@@ -51,7 +51,7 @@ In **Overview**, select the model to compare time to first token, output speed a
 
 ## Go live
 
-[Set up HTTPS](docs/operations/containers.md), [measure capacity](docs/operations/capacity.md) and [test recovery](docs/operations/acceptance.md). Keep the console private.
+[Set up HTTPS](docs/operations/containers.md), [check your workload](docs/operations/load-testing.md#check-a-private-chat-deployment), [estimate costs](docs/operations/capacity.md) and [test recovery](docs/operations/acceptance.md). Keep the console private.
 
 [Set a price](plugins/hosted/README.md) and [enable the customer portal](docs/operations/distribution.md). In **Distribution**, invite employees, open registration at `/api/hosted/` or issue a separate key to each distributor.
 

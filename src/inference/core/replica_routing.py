@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 from cachetools import LRUCache
 from fastapi import HTTPException
 
+from common.admission import NotDispatched
 from common.circuit_breaker import CircuitBreaker
 from common.replica_routing import MAX_REPLICAS, replica_cluster, routing
 from .metrics import replica_routes
@@ -59,7 +60,7 @@ class ReplicaRouter:
     def __init__(self):
         self.workers = LRUCache(maxsize=4096)
 
-    async def route(self, deployment, org_id, payload, headers, envoy_url):
+    async def route(self, deployment, org_id, payload, headers, envoy_url, *, cache_scope=None):
         """Set upstream-only fields on fresh request copies, never cached context."""
         if (
             routing.worker_routing != "prefix"
@@ -85,17 +86,20 @@ class ReplicaRouter:
             if await state.breaker._can_execute():
                 candidates.append((key, state, replica))
 
-        if not candidates or not org_id or not deployment.get("id"):
+        if not org_id or not deployment.get("id"):
+            raise HTTPException(503, "Incomplete worker routing context")
+        if not candidates:
             replica_routes.labels(reason="unavailable").inc()
-            raise HTTPException(
-                status_code=503, detail="No healthy worker replica available",
-                headers={"Retry-After": "2"},
-            )
+            raise NotDispatched("no-replica", "No healthy worker replica available", 2)
 
         # Derive a deployment-specific vLLM cache salt from trusted context.
         # A caller-provided value must not select another tenant's KV blocks.
         scope = json.dumps(["inferia-v1", str(org_id), str(deployment["id"])]).encode()
         secret = hmac.digest(deployment["inference_token"].encode(), scope, "sha256")
+        if cache_scope:
+            # A shared hosted serving key covers many customers. Subdivide
+            # the deployment's cache without sending account IDs to workers.
+            secret = hmac.digest(secret, cache_scope.encode(), "sha256")
         payload["cache_salt"] = secret.hex()
         least = min(state.active for _, state, _ in candidates)
         prefix = _prefix(payload["messages"])

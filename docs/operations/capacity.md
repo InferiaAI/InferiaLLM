@@ -48,3 +48,17 @@ Open **Capacity planner** at `/dashboard/capacity` with `deployment:list` permis
 Measure sustained successful requests per second for one replica at your latency target. Match the intended runtime, GPU layout, prompt and output lengths, cache behavior and streaming mix. The planner takes the lower of combined replica throughput and the optional measured limit of the entire gateway, then applies target utilization once. A blank gateway field gives a model-only estimate.
 
 **Load 800-GPU example** uses hypothetical inputs. Reserving five of 100 eight-GPU hosts leaves 760 GPUs for 190 four-GPU replicas. At 2.5 requests/s each they offer 475 requests/s. A gateway limit of 400 requests/s and 80% utilization give a planning rate of 320 requests/s. At three requests per active user per minute this corresponds to 6,400 active users in the peak minute. Measure simultaneous streams and registered account counts separately. Validate the workload, shared dependencies and failure scenario before allocating capacity.
+
+### Check whether chat prices cover your costs
+
+Expand **Daily costs and revenue** in the planner. The calculation runs in your browser. It does not read accounts or change the [published price](../../plugins/hosted/README.md).
+
+1. Enter your cost in USD for one GPU-hour. Divide total daily expenses by **all GPUs × 24**, including idle, reserved and stranded devices. Include rent or depreciation, electricity, networking and any other expenses you want to recover.
+2. Enter average billable requests per second across the whole day, including quiet hours. Sales are capped at the peak estimate above. Averages can conceal bursts that exceed available capacity.
+3. Enter typical billed input and output token counts per request and your two prices per million tokens. Use the same mix as the throughput test. Each request combines both prices and rounds up once to a millionth of a dollar, matching [hosted chat billing](../../plugins/hosted/inferia_hosted/offer.py).
+
+For the hypothetical 800-GPU example, 19,200 GPU-hours at $1.80 cost $34,560 a day. Each 1,000-token prompt at $1 per million and 250-token reply at $6 per million earns $0.0025. At 192 requests/s, that gives $41,472 in daily revenue and $6,912 above the costs entered.
+
+**Break-even share of peak** divides daily cost by revenue at the planned rate for 24 hours. Here it takes 160 requests/s, or 50% of the planned 320 requests/s. The threshold rounds up to the next 0.01 percentage point. If even continuous peak sales fall short, the planner reports **Out of reach**.
+
+**Cost per 1M total tokens** divides fleet cost by the millions of input and output tokens served. With no sales, the fleet still costs money and there is no unit cost to report. Actual margins depend on the traffic mix, credits, discounts, fees and expenses. Check the ledger and invoices before quoting a customer.

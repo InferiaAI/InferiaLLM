@@ -51,6 +51,10 @@ async def deploy(adapter, **overrides):
     {"version": 1, "model_cache_gib": 0}, {"version": 1, "model_cache_gib": "50Gi"},
     {"version": 1, "lmcache_cpu_gb": 4}, {"version": 1, "image": "image:latest"},
     {"version": 1, "gpu_resource": "memory"},
+    {"version": 1, "device_group_ids": [0]},
+    {"version": 1, "device_group_ids": [True]},
+    {"version": 1, "device_group_ids": [44, 44]},
+    {"version": 1, "device_group_ids": [1, 2, 3]},
     {"version": 1, "llm_d_kv_events": "true"},
     {"version": 1, "llm_d_kv_events": True, "image": IMAGE, "lmcache_cpu_gb": 1},
 ])
@@ -135,25 +139,42 @@ async def test_engine_demand_scope_matches_podmonitor_and_inference_pool(adapter
 
 
 @pytest.mark.asyncio
-async def test_fleet_example_fits_namespace_at_peak(adapter, monkeypatch):
+@pytest.mark.parametrize("hardware, selector", [
+    ("fleet", {"inferia.ai/fleet": "chat"}),
+    ("amd", {"inferia.ai/fleet": "instinct", "kubernetes.io/arch": "amd64", "kubernetes.io/os": "linux"}),
+])
+async def test_fleet_example_fits_namespace_at_peak(adapter, monkeypatch, hardware, selector):
+    from orchestration.models.model_deployment.direct_provision import _build_metadata
     from orchestration.recipes.approved import read_catalog
+    from orchestration.repositories.model_deployment_repo import _with_engine_key
 
-    fleet = DEPLOY / "fleet"
+    fleet = DEPLOY / hardware
     monkeypatch.setenv("INFERIA_K8S_PROFILE_FILE", str(fleet / "profile.yaml"))
     quota = yaml.safe_load((fleet / "quota.yaml").read_text())["spec"]["hard"]
-    recipe, = read_catalog(fleet / "recipe.json").recipes
-    await deploy(
-        adapter, model_id=recipe.model, revision=recipe.revision,
-        gpu_allocated=recipe.gpu_per_replica, model_cache_size="1Gi",
-        **recipe.settings.model_dump(exclude_none=True), **recipe.autoscaling.as_configuration(),
+    recipe, = read_catalog(DEPLOY / "fleet" / "recipe.json").recipes
+    metadata = _build_metadata({
+        "deployment_id": "dep-1", "engine": recipe.engine, "inference_model": recipe.model,
+        "gpu_per_replica": recipe.gpu_per_replica, "auto_replica_enabled": True,
+        "configuration": _with_engine_key({
+            "revision": recipe.revision, "model_cache_size": "1Gi",
+            **recipe.settings.model_dump(exclude_none=True), **recipe.autoscaling.as_configuration(),
+        }),
+    })
+    result = await adapter.provision_node(
+        provider_resource_id="node-1", pool_id=str(recipe.pool_id), metadata=metadata,
     )
+    assert _env_of(adapter)["VLLM_API_KEY"] == metadata["api_key"]
     workload = _workload_of(adapter).spec
     container = _container_of(adapter)
     spec = _scaled_object_of(adapter)["spec"]
+    assert result["vcpu_total"] == int(container.resources.requests["cpu"]) == 2
     assert workload.replicas == spec["minReplicaCount"] == 4
-    assert workload.template.spec.node_selector == {"inferia.ai/fleet": "chat"}
+    assert workload.template.spec.node_selector == selector
     assert container.args[0] == recipe.model
     assert container.args.count(recipe.revision) == 3
+    if hardware == "amd":
+        assert container.resources.limits["memory"] == "32Gi"
+        assert quota["requests.nvidia.com/gpu"] == "0"
     assert "--enable-prefix-caching" in container.args
     assert container.args[container.args.index("--max-model-len") + 1] == "8192"
     assert [t["metadata"]["threshold"] for t in spec["triggers"]] == ["8", "8"]
@@ -164,6 +185,111 @@ async def test_fleet_example_fits_namespace_at_peak(adapter, monkeypatch):
     storage = workload.volume_claim_templates[0].spec.resources.requests["storage"]
     assert storage == "50Gi"
     assert quota["requests.storage"] == f"{peak * 50}Gi"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resource", ["amd.com/gpu", "amd.com/cpx_nps1"])
+async def test_amd_uses_pinned_rocm_and_plugin_devices(adapter, tmp_path, monkeypatch, resource):
+    configure(tmp_path, monkeypatch, gpu_resource=resource, device_group_ids=[44, 109])
+    await deploy(adapter, gpu_allocated=2, env={"HF_TOKEN": "private"})
+    pod = _workload_of(adapter).spec.template.spec
+    engine = _container_of(adapter)
+    assert engine.image == (
+        "docker.io/vllm/vllm-openai-rocm:v0.22.1@sha256:"
+        "368b2992c776ad653e40e9e00d38aa51cf1e9a16558b05d07c42818abd9ec031"
+    )
+    assert engine.resources.requests[resource] == engine.resources.limits[resource] == "2"
+    assert "nvidia.com/gpu" not in engine.resources.requests | engine.resources.limits
+    assert _env_of(adapter) == {"VLLM_API_KEY": "dep_test_token", "HF_TOKEN": "private"}
+    assert engine.args[engine.args.index("--tensor-parallel-size") + 1] == "2"
+    assert engine.args[engine.args.index("--shutdown-timeout") + 1] == "90"
+    assert engine.lifecycle.pre_stop._exec.command == ["/bin/sleep", "5"]
+    assert pod.automount_service_account_token is False and not pod.host_ipc
+    assert pod.security_context.supplemental_groups == [44, 109]
+    assert not engine.security_context.allow_privilege_escalation
+    assert engine.security_context.capabilities.drop == ["ALL"]
+    assert all(volume.host_path is None for volume in pod.volumes)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overrides", [
+    {"engine": "ollama"}, {"image": IMAGE}, {"env": {"LD_LIBRARY_PATH": "/usr/local/cuda"}},
+    {"env": {"HIP_VISIBLE_DEVICES": "0,1"}}, {"env": {"ROCR_VISIBLE_DEVICES": "all"}},
+])
+async def test_amd_site_limits_runtime_to_approved_settings(adapter, monkeypatch, overrides):
+    monkeypatch.setenv("INFERIA_K8S_PROFILE_FILE", str(DEPLOY / "amd" / "profile.yaml"))
+    monkeypatch.setenv("K8S_ALLOWED_IMAGES", IMAGE)
+    with pytest.raises(ValueError):
+        await deploy(adapter, **overrides)
+    adapter.core.create_namespaced_service.assert_not_called()
+    adapter.core.create_namespaced_secret.assert_not_called()
+    adapter.apps.create_namespaced_stateful_set.assert_not_called()
+
+
+@pytest.mark.parametrize("resource, image", [
+    ("nvidia.com/gpu", "docker.io/vllm/vllm-openai-rocm:v0.22.1"),
+    ("amd.com/gpu", "vllm/vllm-openai"),
+])
+def test_incompatible_gpu_image_rejected_offline(resource, image):
+    with pytest.raises(ValueError, match="ROCm"):
+        VllmProfile(version=1, gpu_resource=resource, image=image + "@sha256:" + "b" * 64)
+
+
+@pytest.mark.asyncio
+async def test_amd_mirror_keeps_image_library_path_and_custom_port(adapter, monkeypatch, tmp_path):
+    configure(tmp_path, monkeypatch, gpu_resource="amd.com/gpu", image=IMAGE)
+    await deploy(adapter, port=9000)
+    engine = _container_of(adapter)
+    assert engine.image == IMAGE and engine.ports[0].container_port == 9000
+    assert "LD_LIBRARY_PATH" not in _env_of(adapter)
+    assert "--shutdown-timeout" not in engine.args
+
+
+@pytest.mark.asyncio
+async def test_amd_discovery_ignores_missing_devices_and_unhealthy_hosts(adapter, monkeypatch):
+    monkeypatch.setenv("INFERIA_K8S_PROFILE_FILE", str(DEPLOY / "amd" / "profile.yaml"))
+    labels = load_profile().node_selector
+
+    def node(name, ready="True", count="8"):
+        return client.V1Node(
+            metadata=client.V1ObjectMeta(name=name, labels=labels),
+            status=client.V1NodeStatus(
+                conditions=[client.V1NodeCondition(type="Ready", status=ready)] if ready else [],
+                allocatable={"nvidia.com/gpu": "4", "amd.com/gpu": count} if count else {},
+                capacity={"amd.com/gpu": "8"},
+            ),
+        )
+
+    adapter.core.list_node.return_value = client.V1NodeList(
+        items=[node("missing", count="0"), node("down", "False"), node("lost", "Unknown"),
+               node("booting", None), node("empty", count=None), node("up")],
+    )
+    resource, = await adapter.discover_resources()
+    assert resource["metadata"]["node"] == "up"
+    assert (resource["gpu_type"], resource["gpu_count"]) == ("amd", 8)
+    monkeypatch.delenv("INFERIA_K8S_PROFILE_FILE")
+    adapter.core.list_node.return_value = client.V1NodeList(items=[node("mixed")])
+    resource, = await adapter.discover_resources()
+    assert (resource["gpu_type"], resource["gpu_count"]) == ("nvidia", 4)
+
+
+def test_catalog_hides_unsupported_engines_only_on_amd(adapter, monkeypatch, tmp_path):
+    from orchestration.recipes import approved
+
+    entry, = approved.read_catalog(DEPLOY / "fleet" / "recipe.json").recipes
+    catalog = tmp_path / "approved.json"
+    catalog.write_text(json.dumps({"version": 1, "recipes": [
+        entry.model_dump(mode="json"),
+        {"id": "local", "name": "Local", "model": "qwen3:8b", "revision": "8b",
+         "engine": "ollama", "source": "release", "gpu_per_replica": 1,
+         "provider": "k8s", "pool_id": str(entry.pool_id)},
+    ]}))
+    monkeypatch.setenv(approved.CATALOG_ENV, str(catalog))
+    args = (entry.pool_id, {"provider": "k8s"}, type(adapter))
+    monkeypatch.setenv("INFERIA_K8S_PROFILE_FILE", str(DEPLOY / "amd" / "profile.yaml"))
+    assert approved.for_pool(*args) == [entry]
+    monkeypatch.delenv("INFERIA_K8S_PROFILE_FILE")
+    assert len(approved.for_pool(*args)) == 2
 
 
 @pytest.mark.asyncio
@@ -363,6 +489,7 @@ async def test_profile_discovery_uses_allocatable_devices_and_operator_selector(
             metadata=client.V1ObjectMeta(name=f"node-{team}", labels={"team": team}),
             spec=client.V1NodeSpec(unschedulable=cordoned),
             status=client.V1NodeStatus(
+                conditions=[client.V1NodeCondition(type="Ready", status="True")],
                 allocatable={"example.com/accelerator": "2", "cpu": "5500m", "memory": "16Gi"},
                 capacity={"example.com/accelerator": "4"},
             ),

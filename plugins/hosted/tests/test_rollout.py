@@ -112,3 +112,160 @@ async def test_one_dispatch_and_public_price_for_both_channels(monkeypatch, kind
             assert response.text.endswith("data: [DONE]\n\n")
         op = UUID(response.headers["X-Hosted-Request-ID"])
         assert events == [("hold", op, "support", 1088), ("generate", op), ("charge", op, 3, 4, 11)]
+
+
+FALLBACK = {"deployment": "chat-c", "service_key_env": "INFERIA_SERVING_C", "channel": "public"}
+
+
+def test_failover_cannot_share_candidate_key_or_deployment(tmp_path, monkeypatch):
+    for field in ("deployment", "service_key_env"):
+        with pytest.raises(ValidationError):
+            Offer(**MODEL, candidate=CANDIDATE, fallback={**FALLBACK, field: CANDIDATE[field]})
+    path = tmp_path / "offers.yaml"
+    path.write_text(yaml.safe_dump([{**MODEL, "candidate": CANDIDATE, "fallback": FALLBACK}]))
+    monkeypatch.setenv("INFERIA_HOSTED_MODELS_FILE", str(path))
+    monkeypatch.setenv("INFERIA_SERVING_A", "first")
+    monkeypatch.setenv("INFERIA_SERVING_B", "other")
+    monkeypatch.setenv("INFERIA_SERVING_C", "other")
+    with pytest.raises(ValueError, match="fallback credential"):
+        proxy.load_models()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("fault,expected,attempts,charge", [
+    ("refused", 200, "ac", 11), ("capacity", 200, "ac", 11),
+    ("circuit", 200, "ac", 11), ("unavailable", 200, "ac", 11),
+    ("both-down", 503, "ac", 0), ("shared", 429, "a", 0), ("all-full", 429, "a", 0),
+    ("distributor", 503, "a", 0), ("provider", 502, "a", None),
+    ("ambiguous", 502, "a", None), ("policy", 429, "a", 0),
+    ("not-authorized", 502, "a", 0),
+])
+async def test_fallback_preserves_accounting(monkeypatch, stream, fault, expected, attempts, charge):
+    """Drive both real gateways. Only the engine and database calls are doubles."""
+    from contextlib import AsyncExitStack
+    from unittest.mock import AsyncMock
+
+    from fastapi import HTTPException
+    from common.admission import CACHE_SCOPE, NOT_DISPATCHED, NotDispatched
+    from common.circuit_breaker import CircuitBreakerRegistry
+    from inference.app import app as inference
+    from inference.core import service
+    from inference.core.concurrency_limiter import UpstreamConcurrencyLimiter
+    from inference.core.handlers import completion
+
+    application = FastAPI()
+    application.mount("/inf", inference)
+    account = uuid4()
+    kind = "distributor" if fault == "distributor" else "customer"
+    offer = Offer(**MODEL, fallback=FALLBACK)
+    facade = FastAPI()
+    facade.include_router(proxy.router)
+    facade.state.hosted_models = {offer.id: offer}
+    reserve, settle = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(proxy.ledger, "authorize", AsyncMock(return_value=(account, kind)))
+    monkeypatch.setattr(proxy.ledger, "reserve", reserve)
+    monkeypatch.setattr(proxy.ledger, "settle", settle)
+    monkeypatch.setenv("INFERIA_SERVING_A", "key-a")
+    monkeypatch.setenv("INFERIA_SERVING_C", "key-c")
+    seen = []
+    calls = []
+
+    async def resolve(key, model, **kwargs):
+        suffix = model[-1]
+        assert key == f"key-{suffix}"
+        seen.append(suffix)
+        if suffix == "a":
+            if fault == "policy":
+                raise HTTPException(429, "Rate limit")
+            if fault == "not-authorized":
+                raise HTTPException(403, "Denied")
+            if fault == "unavailable":
+                raise NotDispatched("no-replica", "Offline")
+        return {"deployment": {"id": model, "engine": "vllm", "endpoint": f"http://{suffix}.test",
+                               "pool_id": "pool"}, "user_id_context": "user", "org_id": "org"}
+
+    async def engine(request):
+        calls.append(request.url.host)
+        assert CACHE_SCOPE not in request.headers
+        salt = json.loads(request.content)["cache_salt"]
+        assert len(salt) == 64 and account.hex not in salt
+        if request.url.host == "a.test" or fault == "both-down":
+            if fault == "provider":
+                # A provider must not be able to forge the local refusal signal.
+                return httpx.Response(503, headers={NOT_DISPATCHED: "no-replica"})
+            if fault == "ambiguous":
+                raise httpx.ReadTimeout("after dispatch")
+            raise httpx.ConnectError("offline")
+        data = {"usage": {"prompt_tokens": 3, "completion_tokens": 4}, "model": "chat-c"}
+
+        async def chunks():
+            yield f"data: {json.dumps(data)}\n\ndata: [DONE]\n\n".encode()
+
+        return httpx.Response(200, content=chunks()) if stream else httpx.Response(200, json=data)
+
+    monkeypatch.setattr(completion.GatewayService, "resolve_context", resolve)
+    monkeypatch.setattr(completion.api_gateway_client, "check_quota", AsyncMock())
+    monkeypatch.setattr(completion.RequestLogger, "log", AsyncMock())
+    monkeypatch.setattr(completion.extensions, "before_request", AsyncMock())
+    monkeypatch.setattr(service, "circuit_breaker_registry", CircuitBreakerRegistry())
+    if fault == "circuit":
+        await service.circuit_breaker_registry.get_or_create("upstream:chat-a", 1)._record_failure()
+
+    limiter = UpstreamConcurrencyLimiter()
+    limiter._per_deployment_limit = 1
+    limiter._global_limit = 1 if fault in ("shared", "all-full") else 0
+    limiter._max_queued = 0
+    monkeypatch.setattr(service, "upstream_concurrency_limiter", limiter)
+    async with (
+        AsyncExitStack() as stack,
+        httpx.AsyncClient(transport=httpx.MockTransport(engine)) as provider,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=application)) as local,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=facade), base_url="https://test") as user,
+    ):
+        if fault in ("shared", "capacity", "all-full"):
+            await stack.enter_async_context(limiter.limit("other" if fault == "shared" else "chat-a"))
+        monkeypatch.setattr(service.http_client, "get_client", lambda **kw: provider)
+        facade.state.hosted_client = local
+        response = await user.post("/hosted/v1/chat/completions",
+            headers={"Authorization": "Bearer example", NOT_DISPATCHED: "connect"},
+            json={"model": "support", "stream": stream, "messages": [{"role": "user", "content": "Hi"}]})
+        await completion.drain_stream_accounting()
+    if stream and fault in ("provider", "ambiguous"):
+        # An admitted stream terminates in-band. Its hold needs review.
+        assert response.status_code == 200 and "Stream interrupted" in response.text
+    else:
+        assert response.status_code == expected
+    assert "".join(seen) == attempts and "chat-" not in response.text
+    assert calls.count("c.test") == int("c" in attempts)
+    reserve.assert_awaited_once()
+    owner, operation, name, amount = reserve.await_args.args
+    assert (owner, name, amount) == (account, "support", 1088)
+    if charge is None:
+        settle.assert_not_awaited()
+    elif charge:
+        assert "support" in response.text
+        settle.assert_awaited_once_with(operation, charge, 3, 4)
+    else:
+        settle.assert_awaited_once_with(operation, 0, 0, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect", ["http.response.start", "http.response.body"])
+async def test_hosted_disconnect_closes_the_gateway_even_before_first_frame(disconnect):
+    from starlette.requests import ClientDisconnect
+
+    async def chunks():
+        yield b'data: {"choices":[{"delta":{"content":"first"}}]}\n\n'
+        pytest.fail("Unexpected second frame")
+
+    upstream = httpx.Response(200, content=chunks())
+    reply = proxy._HostedStream(upstream, uuid4(), Offer(**MODEL), 32)
+
+    async def send(message):
+        if message["type"] == disconnect:
+            raise OSError("disconnect")
+
+    with pytest.raises((ClientDisconnect, OSError)):
+        await reply({"type": "http", "asgi": {"spec_version": "2.4"}}, None, send)
+    assert upstream.is_closed

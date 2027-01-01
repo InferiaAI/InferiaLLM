@@ -46,6 +46,7 @@ _PAIRS = [
     ("ollama", "cpu"),
     ("ollama", "gpu"),
     ("vllm", "gpu"),
+    ("vllm", "rocm"),
     ("vllm-omni", "gpu"),
 ]
 

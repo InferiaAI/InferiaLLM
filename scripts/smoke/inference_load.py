@@ -57,11 +57,11 @@ class StreamError(Exception):
     """A fixed error category. Never include response text or credentials."""
 
 
-async def lines(response):
+async def lines(response, *, max_bytes=MAX_STREAM_BYTES):
     # aiter_lines alone can buffer an arbitrarily long unterminated line.
     if response.headers.get("content-encoding", "identity").lower() != "identity":
         raise StreamError("unexpected_encoding")
-    remaining = MAX_STREAM_BYTES
+    remaining = max_bytes
     tail = b""
     async for chunk in response.aiter_bytes():
         remaining -= len(chunk)
@@ -75,21 +75,30 @@ async def lines(response):
         yield tail
 
 
-async def request(client, model, message):
+async def request(client, model, message, *, max_tokens=32, measure=None):
     first = None
     done = False
+    finished = False
+    usage = None
     content = []
     payload = {
         "model": model,
         "stream": True,
-        "max_tokens": 32,
+        "max_tokens": max_tokens,
         "messages": [{"role": "user", "content": message}],
     }
+    if measure is not None:
+        payload["stream_options"] = {"include_usage": True}
     async with client.stream("POST", "/v1/chat/completions", json=payload) as response:
         if response.status_code != 200:
             code = response.status_code
             raise StreamError(f"http_{code}" if 100 <= code <= 599 else "http_other")
-        async for line in lines(response):
+        # Allow frame overhead for longer site workloads. The echo probe keeps
+        # its original limit, and even a 2,048-token trial has a 2 MiB ceiling.
+        budget = (
+            max(MAX_STREAM_BYTES, max_tokens * 1024) if measure else MAX_STREAM_BYTES
+        )
+        async for line in lines(response, max_bytes=budget):
             if not line.startswith(b"data:"):
                 continue
             data = line[5:].strip()
@@ -101,23 +110,46 @@ async def request(client, model, message):
             event = json.loads(data)
             if "error" in event:
                 raise StreamError("stream_error")
+            if measure is not None and event.get("usage") is not None:
+                if usage is not None:
+                    raise StreamError("duplicate_usage")
+                usage = event["usage"]
             for choice in event.get("choices", []):
+                if measure is not None:
+                    if (
+                        finished
+                        or choice.get("index", 0) != 0
+                        or choice.get("finish_reason") not in (None, "stop")
+                    ):
+                        raise StreamError("unexpected_finish")
+                    if choice["delta"].get("reasoning_content") or choice["delta"].get(
+                        "reasoning"
+                    ):
+                        raise StreamError("reasoning_unsupported")
+                    finished = choice.get("finish_reason") == "stop"
                 token = choice["delta"].get("content")
                 if token:
+                    if not isinstance(token, str):
+                        raise StreamError("invalid_event")
                     if first is None:
                         first = time.monotonic()
                     content.append(token)
-    if not done or first is None:
+    text = "".join(content).strip()
+    if not done or first is None or not text:
         raise StreamError("incomplete")
-    if "".join(content).strip() != message:
+    if measure is not None:
+        if not finished:
+            raise StreamError("incomplete")
+        measure(first, usage)
+    elif text != message:
         raise StreamError("echo_mismatch")
     return first
 
 
-async def attempt(client, model, message):
+async def attempt(client, model, message, *, timeout=15, **options):
     try:
-        async with asyncio.timeout(15):
-            return await request(client, model, message), None
+        async with asyncio.timeout(timeout):
+            return await request(client, model, message, **options), None
     except StreamError as exc:
         return None, str(exc)
     except (httpx.TimeoutException, TimeoutError):
@@ -150,7 +182,15 @@ def summarize(row, histograms):
 
 
 async def phase(
-    client, args, rate, duration, *, now=time.monotonic, sleep=asyncio.sleep
+    client,
+    args,
+    rate,
+    duration,
+    *,
+    now=time.monotonic,
+    sleep=asyncio.sleep,
+    run_stream=None,
+    latency_ms=None,
 ):
     errors = Counter()
     histograms = {key: Histogram() for key in METRICS}
@@ -168,15 +208,16 @@ async def phase(
                 errors["scheduler_lag"] += 1
                 return
             histograms["client_lag_ms"].record(lag)
-            message = (
-                f"Please echo this unique request from Inferia {nonce} number {index}"
-            )
-            first, error = await attempt(client, args.model, message)
+            if run_stream is None:
+                message = f"Please echo this unique request from Inferia {nonce} number {index}"
+                first, error = await attempt(client, args.model, message)
+            else:
+                first, error = await run_stream(index)
             if error:
                 errors[error] += 1
                 return
             histograms["ttft_ms"].record(first - due, args.p99_ms)
-            histograms["end_to_end_ms"].record(now() - due)
+            histograms["end_to_end_ms"].record(now() - due, latency_ms)
         finally:
             outstanding -= 1
 

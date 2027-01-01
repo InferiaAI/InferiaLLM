@@ -3,6 +3,7 @@ import base64
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
+import socket
 import threading
 import time
 
@@ -112,6 +113,15 @@ def prepare(stack, client, env, *, check=False):
     origin = f"http://127.0.0.1:{server.server_port}"
     if check:
         deploy(client, "lab-attachments", "lab-attachments", origin, engine="openai")
+        # Reserve an unused loopback port without listening. The distributor
+        # must get a connection refusal before its approved spare takes over.
+        down = stack.enter_context(socket.socket())
+        down.bind(("127.0.0.1", 0))
+        offline = deploy(client, "lab-offline", "lab-model", f"http://127.0.0.1:{down.getsockname()[1]}")
+        env["INFERIA_SERVING_LAB_OFFLINE"] = api(
+            client, "POST", "/management/api-keys",
+            json={"name": "preview-offline", "deployment_id": offline},
+        )["secret_key"]
         candidate = deploy(client, "lab-candidate", "lab-candidate", origin, engine="openai")
         env["INFERIA_SERVING_LAB_CANDIDATE"] = api(
             client, "POST", "/management/api-keys",

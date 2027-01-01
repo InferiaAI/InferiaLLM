@@ -208,7 +208,7 @@ def for_pool(pool_id: UUID, pool, adapter) -> list[ApprovedRecipe]:
     if not path:
         return []
     catalog = read_catalog(Path(path))
-    features = adapter.CAPABILITIES.features
+    features = adapter.get_capabilities().features
     return [
         r
         for r in catalog.recipes

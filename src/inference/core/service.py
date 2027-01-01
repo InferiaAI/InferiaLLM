@@ -3,6 +3,7 @@ import asyncio
 from fastapi import HTTPException
 from inference.client import api_gateway_client
 from inference.config import settings
+from common.admission import NotDispatched
 from common.circuit_breaker import CircuitBreaker, circuit_breaker_registry
 from typing import Dict, Any, AsyncGenerator, Optional
 import json
@@ -36,6 +37,26 @@ def _upstream_error(
         sink["status_code"] = status_code
         sink["message"] = message
     return f"data: {json.dumps({'error': message})}\n\n".encode("utf-8")
+
+
+def _admission_error(sink, rejection: NotDispatched) -> bytes:
+    if sink is not None:
+        sink["not_dispatched"] = rejection.reason
+    return _upstream_error(sink, rejection.status_code, rejection.detail)
+
+
+_OPEN = "Upstream temporarily unavailable (circuit breaker open)"
+
+
+async def _send(request, breaker: CircuitBreaker) -> httpx.Response:
+    """Only connection establishment failures are safe to reroute."""
+    try:
+        return await request
+    except httpx.PoolTimeout:
+        raise NotDispatched("pool-timeout", "Gateway connection pool busy") from None
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        await breaker._record_failure()
+        raise NotDispatched("connect", "Upstream provider is unavailable") from None
 
 
 class GatewayService:
@@ -168,11 +189,7 @@ class GatewayService:
         )
 
         if not await breaker._can_execute():
-            yield _upstream_error(
-                error_sink,
-                503,
-                "Upstream temporarily unavailable (circuit breaker open)",
-            )
+            yield _admission_error(error_sink, NotDispatched("circuit-open", _OPEN))
             return
 
         max_bytes = settings.upstream_max_response_bytes
@@ -183,7 +200,7 @@ class GatewayService:
                 request = client.build_request(
                     "POST", full_url, json=transformed_payload, headers=headers
                 )
-                response = await client.send(request, stream=True)
+                response = await _send(client.send(request, stream=True), breaker)
                 response.raise_for_status()
                 try:
                     total_bytes = 0
@@ -198,6 +215,8 @@ class GatewayService:
                     await breaker._record_success()
                 finally:
                     await response.aclose()
+        except NotDispatched as exc:
+            yield _admission_error(error_sink, exc)
         except HTTPException as e:
             # Local admission failure, independent of the selected worker.
             yield _upstream_error(error_sink, e.status_code, "Upstream capacity unavailable")
@@ -352,19 +371,19 @@ class GatewayService:
         )
 
         if not await breaker._can_execute():
-            raise HTTPException(
-                status_code=503,
-                detail="Upstream temporarily unavailable (circuit breaker open)",
-            )
+            raise NotDispatched("circuit-open", _OPEN)
 
-        request_timeout = timeout or settings.upstream_http_timeout_seconds
+        # The shared client already has a shorter connection deadline.
+        request_timeout = httpx.USE_CLIENT_DEFAULT
+        if timeout is not None:
+            request_timeout = httpx.Timeout(
+                timeout, connect=min(settings.upstream_http_connect_timeout_seconds, timeout),
+            )
         try:
             async with upstream_concurrency_limiter.limit(concurrency_key):
-                resp = await client.post(
-                    full_url,
-                    json=transformed_payload,
-                    headers=headers,
-                    timeout=request_timeout,
+                resp = await _send(
+                    client.post(full_url, json=transformed_payload, headers=headers, timeout=request_timeout),
+                    breaker,
                 )
                 resp.raise_for_status()
 

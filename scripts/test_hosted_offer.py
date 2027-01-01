@@ -167,3 +167,20 @@ def test_async_video_offer_is_explicit(capsys):
     assert yaml.safe_load(capsys.readouterr().out)[0]["async_jobs"] is True
     with pytest.raises(SystemExit):
         main(args + ["--task", "image", "--async-jobs"])
+
+
+def test_backup_requires_a_separate_deployment_key_and_published_audience(capsys):
+    fallback = ["--fallback", "chat-b", "--fallback-key-env", "INFERIA_SERVING_BACKUP",
+                "--fallback-channel", "distributor"]
+    main(ARGS + fallback)
+    offer = Offer.model_validate(yaml.safe_load(capsys.readouterr().out)[0])
+    assert offer.fallback.deployment == "chat-b"
+    assert offer.fallback.allows("distributor") and not offer.fallback.allows("customer")
+    for args in (
+        ARGS + fallback[:-2], ARGS + fallback + ["--fallback", "qwen3-chat"],
+        ARGS + fallback + ["--fallback-key-env", "INFERIA_SERVING_QWEN_KEY"],
+        ARGS[:-1] + ["public"] + fallback,
+        ARGS[:6] + ARGS[-6:] + ["--task", "ocr", "--request-usd", "1", "--max-page-tokens", "16"] + fallback,
+    ):
+        with pytest.raises(SystemExit):
+            main(args)
