@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -63,7 +63,9 @@ describe("Sandbox audio", () => {
     fireEvent.change(screen.getByLabelText("Text"), { target: { value: "Hello" } });
     fireEvent.change(screen.getByLabelText("Voice"), { target: { value: "test" } });
     fireEvent.click(screen.getByRole("button", { name: "Generate speech" }));
-    expect(await screen.findByLabelText("Voice reply")).toHaveAttribute("src", "blob:recording");
+    await waitFor(() => {
+      expect(screen.getByLabelText("Voice reply")).toHaveAttribute("src", "blob:recording");
+    });
     expect(request.mock.calls[0][0]).toMatch(/\/v1\/audio\/speech$/);
     expect(JSON.parse(request.mock.calls[0][1].body)).toEqual({ input: "Hello", voice: "test", model: "studio" });
     fireEvent.click(screen.getByRole("button", { name: "Speech to text" }));

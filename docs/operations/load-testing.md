@@ -20,6 +20,20 @@ These example limits schedule 1,500 streams. Exit code 0 requires **every arriva
 - Use plain streaming chat with a final `stop`, exact usage and at least two output tokens. Increase `--min-output-tokens` for longer workloads. Truncation, reported reasoning tokens, malformed streams and missing usage fail the check. Raise `--timeout` for long replies and use `--ca-file` for private TLS.
 - The gateway's successful request, timing sample and token totals must match the client. Requests rejected before logging still reduce the client success rate. Allow for reporting lag with `--settle-seconds` (default 5). Separately verify output quality, customer charges and [recovery under failure](acceptance.md).
 
+### If the site misses a target
+
+Start with `scheduled`, `attempted` and `success`. If the client sends 57 of 104 requests and all 57 finish, the run still fails. Only 55% of the planned workload completed.
+
+| Report | What to check |
+| --- | --- |
+| `client_capacity` | All client slots were busy. Compare stream duration with the arrival rate. At two requests per second and three seconds per stream, six slots are busy on average. Allow room for slower replies. |
+| `scheduler_lag` | The generator missed a send time. Move it to a separate host and check CPU load before sizing the service. |
+| `first_text` or `completion` fails | Check the queue, prompt length and engine timings. Compare the same workload directly on the engine and through the gateway. |
+| `decode` fails | Check output speed as concurrency rises. Test another replica or recipe on the same workload. |
+| `integrity`, `coverage` or `accounting` fails | Keep the deployment private. Check stream termination, final usage, other callers and reporting delays before repeating the run. |
+
+Keep the original result. Change one setting per run, stay within the approved load and keep the time limits fixed. Repeat with the customer’s expected prompt and reply lengths before promising capacity.
+
 ## Measure an echo simulator
 
 Use the [GPU-free serving lab](simulation.md) to create an isolated echo deployment and a scoped test key. The [probe](../../scripts/smoke/inference_load.py) checks each unique reply, stream termination and timing. It cannot measure GPU capacity, generated tokens per second or model quality.
