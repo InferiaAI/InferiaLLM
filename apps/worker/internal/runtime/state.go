@@ -10,10 +10,13 @@ const (
 	StateRunning
 	StateStopping
 	StateFailed
+	StatePending
 )
 
 func (s State) String() string {
 	switch s {
+	case StatePending:
+		return "pending"
 	case StateAbsent:
 		return "absent"
 	case StatePulling:

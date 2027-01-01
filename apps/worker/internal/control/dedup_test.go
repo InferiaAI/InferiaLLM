@@ -63,3 +63,32 @@ func TestDedup_EmptyIDAlwaysExecutes(t *testing.T) {
 		t.Errorf("empty-id calls must not be deduped, got %d", calls)
 	}
 }
+
+func TestDedupReplaysWaitForInFlightResult(t *testing.T) {
+	d := newDedup(time.Minute)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	result := make(chan CommandResultBody)
+	go func() {
+		v, _ := d.Run("a", func() CommandResultBody {
+			close(started)
+			<-release
+			return CommandResultBody{Status: "ok"}
+		})
+		result <- v
+	}()
+	<-started
+	go func() {
+		v, _ := d.Run("a", func() CommandResultBody { return CommandResultBody{Status: "duplicate"} })
+		result <- v
+	}()
+	if _, hit := d.Run("b", func() CommandResultBody { return CommandResultBody{} }); hit {
+		t.Fatal("another ID was blocked")
+	}
+	close(release)
+	for range 2 {
+		if got := <-result; got.Status != "ok" {
+			t.Fatalf("concurrent replay ran twice: %v", got)
+		}
+	}
+}

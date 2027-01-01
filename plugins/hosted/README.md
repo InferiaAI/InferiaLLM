@@ -1,0 +1,38 @@
+# Offer a chat model to customers or distributors
+
+The hosted plugin adds a customer portal, separate partner keys and prepaid usage. Keep the administration dashboard private. Customers use `/api/hosted/` on your public HTTPS domain.
+
+## Prepare one offer
+
+Verify a chat request against the live deployment, including final usage in a streamed response. Copy the exact `model` value from that successful request. Create a serving key bound to the deployment UUID and store it in a server secret. The command takes only the variable name.
+
+From the repository root, use the Python environment where you installed InferiaLLM and the hosted plugin from this checkout. The following example prepares a new file for review.
+
+```sh
+python scripts/hosted_offer.py \
+  --deployment qwen3-chat --name "Qwen3 8B" \
+  --key-env INFERIA_SERVING_QWEN_KEY \
+  --context 8192 --max-output 1024 \
+  --input-usd 0.50 --output-usd 1.50 \
+  --country US --region us-east --channel both \
+  --output hosted.yaml
+```
+
+- Choose `public` for customer accounts, `distributor` for partners or `both` for both groups. Registration can stay invite-only for employees. The public catalog shows all offers marked `public` even when registration is closed.
+- Enter prices in US dollars per million tokens. The example charges $0.50 for input and $1.50 for output. The command preserves six decimal places and rejects finer rates.
+- Use the engine’s configured context. The prompt, its formatting and the reply share 8,192 tokens. A reply limit of 1,024 leaves 7,168 for the prompt. The maximum hold is $0.005632. Using all 7,168 input and 1,024 output tokens costs $0.005120 and releases $0.000512.
+- Set the actual serving country and region. Partners see these in the model feed.
+
+The command checks the plugin schema offline. It never connects to a deployment, reads a serving key or changes a live catalog. Omit `--output` to preview the YAML. An existing file is never overwritten. For multiple deployments, combine the list entries in a separate review file and keep each model ID unique.
+
+## Publish and verify
+
+Follow the [distribution guide](../../docs/operations/distribution.md#prepare-the-service) to install the plugin, configure the catalog and credentials, run migrations and restart the service. For a first installation with standard Linux Compose, copy the reviewed catalog so the container user can read it. From your deployment directory run
+
+```sh
+test ! -e deploy/recipes/hosted.yaml && sudo install -o 10001 -m 0400 hosted.yaml deploy/recipes/hosted.yaml
+```
+
+The image runs as user 10001. Allow that user to traverse the mounted directory. Adjust ownership for rootless Docker or user namespace mapping. Keep the original private file for review. Update every web replica together.
+
+Open **Distribution** to set registration and issue partner keys. Check `/api/hosted/catalog` for customer offers. With a funded key for each intended audience, verify `GET /api/hosted/v1/models` and `POST /api/hosted/v1/chat/completions`. Confirm the charge in **Traffic & charges** before sharing access. A [router listing](../../docs/operations/distribution.md#openrouter-handoff) requires separate approval.

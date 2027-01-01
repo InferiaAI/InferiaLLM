@@ -1460,7 +1460,7 @@ async def test_vllm_runs_its_image_when_the_deployment_names_none(monkeypatch):
 
     container = _container_of(a)
 
-    assert container.image == "docker.io/vllm/vllm-openai:v0.22.1"
+    assert container.image == "docker.io/vllm/vllm-openai:v0.22.1@sha256:953d3a06d5e64ab582985cd7401289d3abf2a2c14ef2158e9a84313daeec77d7"
     assert container.command is None, "the image entrypoint is `vllm serve`"
     assert container.args == [
         "Qwen/Qwen2.5-0.5B-Instruct",

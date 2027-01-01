@@ -173,9 +173,15 @@ def _engine_demand_query(name: str, namespace: str) -> str:
     missing series empty so KEDA can distinguish lost telemetry from idle GPUs.
     """
     labels = f'namespace={json.dumps(namespace)},inferia_instance={json.dumps(name)}'
-    return " + ".join(
-        f"sum(max by (pod, engine) (vllm:num_requests_{state}{{{labels}}}))"
+    running, waiting = (
+        f"max by (pod, engine) (vllm:num_requests_{state}{{{labels}}})"
         for state in ("running", "waiting")
+    )
+    # Summing first masks a missing gauge on one replica. An empty result
+    # signals a scaler error instead of letting partial demand cause scale-in.
+    return (
+        f"sum({running} + {waiting}) unless on () "
+        f"(({running} unless {waiting}) or ({waiting} unless {running}))"
     )
 
 
@@ -705,7 +711,9 @@ class KubernetesAdapter(ProviderAdapter):
             # Limit the flag to the verified upstream image and entrypoint.
             # Older engines, custom commands and private images may reject it.
             drain_vllm = (
-                _repository(image) == "vllm/vllm-openai" and image.endswith(":v0.22.1")
+                _repository(image) == "vllm/vllm-openai"
+                and image.partition("@")[0].endswith(":v0.22.1")
+                and ("@" not in image or image == recipe.image)
             )
             if drain_vllm:
                 args.extend(["--shutdown-timeout", "90"])
@@ -796,6 +804,8 @@ class KubernetesAdapter(ProviderAdapter):
         claim_templates = None
         if model_dir:
             size = str(md.get("model_cache_size") or _DEFAULT_CACHE_SIZE)
+            if profile and profile.model_cache_gib is not None:
+                size = f"{profile.model_cache_gib}Gi"
             claim_templates = [
                 client.V1PersistentVolumeClaim(
                     metadata=client.V1ObjectMeta(

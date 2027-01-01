@@ -25,6 +25,9 @@ class InsightsTotals(BaseModel):
     requests: int = 0
     successful_requests: int = 0
     failed_requests: int = 0
+    streaming_requests: int = 0
+    server_errors: int = 0
+    rate_limited_requests: int = 0
     success_rate: float = 0.0
     prompt_tokens: int = 0
     completion_tokens: int = 0
@@ -38,13 +41,20 @@ class InsightsLatency(BaseModel):
     samples: int = 0
 
 
+class InsightsFirstToken(InsightsLatency):
+    p95: float | None = None
+
+
 class InsightsThroughput(BaseModel):
+    # Aggregate rates use wall time across the entire selected window.
     requests_per_minute: float = 0.0
     tokens_per_second: float = 0.0
+    # Mean of individual request rates, including the initial wait.
     avg_tokens_per_second: float = 0.0
     # Per-stream estimate at the gateway, excluding the wait for the first token.
     avg_decode_tokens_per_second: float | None = None
     decode_samples: int = 0
+    p95_tpot_ms: float | None = None
 
 
 class ServiceTargets(BaseModel):
@@ -58,9 +68,14 @@ class InsightsPerformanceBucket(BaseModel):
     bucket_start: UTCDateTime
     requests: int
     failed_requests: int
+    streaming_requests: int
+    server_errors: int
+    rate_limited_requests: int
     ttft_samples: int
     on_time_streams: int
     p95_ttft_ms: float | None
+    decode_samples: int
+    p95_tpot_ms: float | None
     prompt_tokens: int
     completion_tokens: int
 
@@ -71,6 +86,9 @@ class InsightsPerformanceResponse(BaseModel):
     interval_seconds: int
     models: list[str] = Field(max_length=500)
     targets: ServiceTargets
+    p95_ttft_ms: float | None
+    p95_tpot_ms: float | None
+    p50_decode_tokens_per_second: float | None
     buckets: list[InsightsPerformanceBucket] = Field(max_length=60)
 
 
@@ -80,7 +98,7 @@ class InsightsSummaryResponse(BaseModel):
     latency_ms: InsightsLatency
     # Separate from latency: it is a fraction of a request's duration, not a
     # kind of it, and only streaming requests have one.
-    ttft_ms: InsightsLatency = InsightsLatency()
+    ttft_ms: InsightsFirstToken = InsightsFirstToken()
     throughput: InsightsThroughput
     # Optional chart sample, in request order. No customer or prompt data.
     recent_latency_ms: list[int] = Field(default_factory=list, max_length=48)

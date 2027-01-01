@@ -1,7 +1,7 @@
 {
     "name": "inferia-nosana-service",
     "private": true,
-    "version": "0.2.0-beta.2",
+    "version": "0.2.0",
     "license": "Apache-2.0",
     "description": "Optional Nosana compute sidecar",
     "main": "dist/server.js",

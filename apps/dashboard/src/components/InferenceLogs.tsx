@@ -155,8 +155,8 @@ export default function InferenceLogs({ deploymentId }: InferenceLogsProps) {
                                     <span className="font-mono">{formatMs(log.ttft_ms)}</span>
                                 </div>
 
-                                {/* Speed */}
-                                <div className="hidden lg:flex items-center gap-1.5 text-muted-foreground" title="Tokens/sec">
+                                {/* Full request rate */}
+                                <div className="hidden lg:flex items-center gap-1.5 text-muted-foreground" title="Full request rate, including the initial wait">
                                     <Zap className="w-3.5 h-3.5" />
                                     <span className="font-mono">
                                         {formatTokensPerSecond(log.tokens_per_second)}
@@ -199,11 +199,11 @@ export default function InferenceLogs({ deploymentId }: InferenceLogsProps) {
                                     <div className="font-medium">{formatMs(log.latency_ms)}</div>
                                 </div>
                                 <div>
-                                    <div className="text-xs text-muted-foreground mb-1">TTFT</div>
+                                    <div className="text-xs text-muted-foreground mb-1">Time to first token</div>
                                     <div className="font-medium">{formatMs(log.ttft_ms)}</div>
                                 </div>
                                 <div>
-                                    <div className="text-xs text-muted-foreground mb-1">Speed</div>
+                                    <div className="text-xs text-muted-foreground mb-1">Full request rate</div>
                                     <div className="font-medium">
                                         {formatTokensPerSecond(log.tokens_per_second)}
                                     </div>

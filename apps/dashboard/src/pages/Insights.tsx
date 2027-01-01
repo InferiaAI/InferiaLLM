@@ -1,3 +1,4 @@
+import { failureBreakdown, share } from "@/components/insights/measurements";
 import { ServiceTargets } from "@/components/insights/ServiceTargets";
 import { useAuth } from "@/context/AuthContext";
 import { Select } from "@/components/ui/select";
@@ -12,17 +13,10 @@ import {
     RotateCcw,
     TrendingUp,
     TriangleAlert,
-    MessageSquare,
-    VectorSquare,
 } from "lucide-react";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
-import { Suspense, lazy } from "react";
+import { IntervalChart, TrafficRanking } from "@/components/insights/InsightsCharts";
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip } from "recharts";
-
-const RequestVolumeChart = lazy(() => import("@/components/insights/InsightsCharts").then(m => ({ default: m.RequestVolumeChart })));
-const TokenUsageChart = lazy(() => import("@/components/insights/InsightsCharts").then(m => ({ default: m.TokenUsageChart })));
-const ModelDistributionChart = lazy(() => import("@/components/insights/InsightsCharts").then(m => ({ default: m.ModelDistributionChart })));
-const TrafficByIpChart = lazy(() => import("@/components/insights/InsightsCharts").then(m => ({ default: m.TrafficByIpChart })));
 
 import { Pagination } from "@/components/ui/Pagination";
 import { Skeleton } from "@/components/ui/Skeleton";
@@ -39,7 +33,13 @@ import {
 } from "@/services/insightsService";
 import { useSearchParams } from "react-router-dom";
 
-type TimePreset = "30m" | "1h" | "5h" | "24h" | "7d" | "30d" | "custom";
+const deploymentTabs = [
+    { value: "all", name: "All" },
+    { value: "inference", name: "Inference" },
+    { value: "embedding", name: "Embeddings" },
+] as const;
+const presetMinutes = { "15m": 15, "30m": 30, "1h": 60, "5h": 300, "24h": 1440, "7d": 10080, "30d": 43200 };
+type TimePreset = keyof typeof presetMinutes | "custom";
 
 const QUERY_STALE_TIME = 30 * 1000;
 const IP_DEBOUNCE_DELAY = 300;
@@ -61,14 +61,14 @@ function formatNumber(value: number, maxFractionDigits = 2): string {
 }
 
 function measure(value: number | null | undefined, unit: string): string {
-    return value == null ? "—" : `${formatNumber(value)} ${unit}`;
+    return value == null ? "—" : `${value > 0 && value < 0.01 ? "<0.01" : formatNumber(value)} ${unit}`;
 }
 
 // Mirror the gateway's per-stream calculation. The stored tokens_per_second
 // includes the initial wait and measures the whole request.
 function outputSpeed(log: InferenceLogItem): number | null {
     const { ttft_ms, latency_ms, completion_tokens } = log;
-    if (!log.is_streaming || log.status_code >= 400 || ttft_ms == null || ttft_ms < 0 ||
+    if (!log.is_streaming || log.status_code < 200 || log.status_code >= 400 || ttft_ms == null || ttft_ms < 0 ||
         latency_ms == null || latency_ms <= ttft_ms || completion_tokens <= 1) return null;
     return (completion_tokens - 1) * 1000 / (latency_ms - ttft_ms);
 }
@@ -94,6 +94,7 @@ type State = {
     customStart: string;
     customEnd: string;
     deploymentId: string;
+    model: string;
     ipAddress: string;
     requestId: string;
     status: InsightsStatus;
@@ -111,7 +112,7 @@ const createInitialState = (defaultStart: Date, now: Date): State => ({
     timePreset: "7d",
     customStart: toLocalDateTimeInputValue(defaultStart),
     customEnd: toLocalDateTimeInputValue(now),
-    deploymentId: "",
+    deploymentId: "", model: "",
     ipAddress: "",
     requestId: "",
     status: "all",
@@ -137,14 +138,15 @@ function createInitialStateFromParams(searchParams: URLSearchParams, defaultStar
         ...baseState,
         deploymentType: deploymentType === "embedding" || deploymentType === "all" ? deploymentType : baseState.deploymentType,
         timePreset:
-            timePreset === "30m" || timePreset === "1h" || timePreset === "5h" || timePreset === "24h" || timePreset === "7d" || timePreset === "30d" || timePreset === "custom"
-                ? timePreset
+            timePreset && (Object.hasOwn(presetMinutes, timePreset) || timePreset === "custom")
+                ? timePreset as TimePreset
                 : baseState.timePreset,
         customStart: searchParams.get("customStart") || baseState.customStart,
         customEnd: searchParams.get("customEnd") || baseState.customEnd,
         deploymentId: searchParams.get("deploymentId") || "",
+        model: searchParams.get("model") || "",
         requestId: searchParams.get("requestId") || "",
-        status: status ? (status as InsightsStatus) : baseState.status,
+        status: status === "success" || status === "error" ? status : baseState.status,
         page,
         pageSize: PAGE_SIZE_OPTIONS.includes(parsedPageSize) ? parsedPageSize : DEFAULT_PAGE_SIZE,
     };
@@ -155,9 +157,10 @@ function reducer(state: State, action: Action): State {
         case 'SET_FIELD':
             return { ...state, [action.field]: action.value };
         case 'SET_DEPLOYMENT_TYPE':
-            return { ...state, deploymentType: action.payload, deploymentId: "", page: 1 };
+            return action.payload === state.deploymentType ? state :
+                { ...state, deploymentType: action.payload, deploymentId: "", model: "", page: 1 };
         case 'CLEAR_FILTERS':
-            return { ...state, deploymentId: "", ipAddress: "", requestId: "", status: "all", page: 1 };
+            return { ...state, deploymentId: "", model: "", ipAddress: "", requestId: "", status: "all", page: 1 };
         default:
             return state;
     }
@@ -182,7 +185,7 @@ function Usage({ scope }: { scope: string }) {
     );
     const {
         deploymentType, timePreset, customStart, customEnd,
-        deploymentId, ipAddress, requestId, status, page, pageSize
+        deploymentId, model, ipAddress, requestId, status, page, pageSize
     } = state;
 
     useEffect(() => {
@@ -201,6 +204,7 @@ function Usage({ scope }: { scope: string }) {
         setOrDelete("customStart", timePreset === "custom" ? customStart : null);
         setOrDelete("customEnd", timePreset === "custom" ? customEnd : null);
         setOrDelete("deploymentId", deploymentId || null);
+        setOrDelete("model", model || null);
         // IP searches stay local to this page. Strip old links without replaying them.
         next.delete("ipAddress");
         next.delete("ip_address");
@@ -212,46 +216,29 @@ function Usage({ scope }: { scope: string }) {
         if (next.toString() !== searchParams.toString()) {
             setSearchParams(next, { replace: true });
         }
-    }, [deploymentType, timePreset, customStart, customEnd, deploymentId, requestId, status, page, pageSize, searchParams, setSearchParams]);
+    }, [deploymentType, timePreset, customStart, customEnd, deploymentId, model, requestId, status, page, pageSize, searchParams, setSearchParams]);
 
     const debouncedIpAddress = useDebouncedValue(ipAddress.trim(), IP_DEBOUNCE_DELAY);
     const debouncedRequestId = useDebouncedValue(requestId.trim(), IP_DEBOUNCE_DELAY);
 
     const range = useMemo(() => {
         const end = new Date();
-        if (timePreset === "30m") {
-            return { start: new Date(end.getTime() - 30 * 60 * 1000), end };
+        if (timePreset !== "custom") {
+            return { start: new Date(end.getTime() - presetMinutes[timePreset] * 60_000), end };
         }
-        if (timePreset === "1h") {
-            return { start: new Date(end.getTime() - 60 * 60 * 1000), end };
-        }
-        if (timePreset === "5h") {
-            return { start: new Date(end.getTime() - 5 * 60 * 60 * 1000), end };
-        }
-        if (timePreset === "24h") {
-            return { start: new Date(end.getTime() - 24 * 60 * 60 * 1000), end };
-        }
-        if (timePreset === "7d") {
-            return { start: new Date(end.getTime() - 7 * 24 * 60 * 60 * 1000), end };
-        }
-        if (timePreset === "30d") {
-            return { start: new Date(end.getTime() - 30 * 24 * 60 * 60 * 1000), end };
-        }
-
         const parsedStart = parseLocalDateTimeInputValue(customStart);
         const parsedEnd = parseLocalDateTimeInputValue(customEnd);
-        if (!parsedStart || !parsedEnd || parsedStart >= parsedEnd) {
-            return { start: new Date(end.getTime() - 7 * 24 * 60 * 60 * 1000), end };
-        }
+        if (!parsedStart || !parsedEnd || parsedStart >= parsedEnd || parsedEnd.getTime() - parsedStart.getTime() > 90 * 86_400_000) return null;
         return { start: parsedStart, end: parsedEnd };
     }, [timePreset, customStart, customEnd]);
 
     const filterParams = {
-        start_time: range.start.toISOString(),
-        end_time: range.end.toISOString(),
+        start_time: range?.start.toISOString() ?? "",
+        end_time: range?.end.toISOString() ?? "",
         deployment_type: deploymentType,
     };
     const filtersQuery = useQuery({
+        enabled: !!range,
         queryKey: ["insights", "filters", scope, filterParams],
         queryFn: async ({ signal }) => {
             // Replace stale suggestions on failure instead of retaining the last
@@ -281,16 +268,17 @@ function Usage({ scope }: { scope: string }) {
     const baseParams: InsightsQueryParams = {
         ...filterParams,
         deployment_id: deploymentId || undefined,
+        model: model || undefined,
         ...(ip ? { ip_address: ip } : {}),
         status,
     };
     const granularity: InsightsGranularity =
-        range.end.getTime() - range.start.getTime() <= 48 * 3600000 ? "hour" : "day";
+        range && range.end.getTime() - range.start.getTime() <= 48 * 3600000 ? "hour" : "day";
 
     // Drop sensitive results on scope or policy changes. Only the filter query
     // revalidates on focus, so a previously selected IP cannot be resent first.
     const options = {
-        enabled: checked && (!showIps || !ipAddress.trim() || !!ip),
+        enabled: !!range && checked && (!showIps || !ipAddress.trim() || !!ip),
         staleTime: QUERY_STALE_TIME,
         gcTime: 0,
         refetchOnWindowFocus: false,
@@ -316,6 +304,7 @@ function Usage({ scope }: { scope: string }) {
     });
     const topModelsQuery = useQuery({
         ...options,
+        enabled: options.enabled && !model,
         queryKey: ["insights", "top-models", ...key],
         queryFn: ({ signal }) => insightsService.getTopModels(baseParams, signal),
     });
@@ -336,12 +325,16 @@ function Usage({ scope }: { scope: string }) {
     });
 
     const summary = summaryQuery.data;
+    const failures = summary && failureBreakdown(summary.totals.failed_requests,
+        summary.totals.rate_limited_requests, summary.totals.server_errors);
     const timeseries = timeseriesQuery.data;
     const logs = logsQuery.isError ? undefined : logsQuery.data;
-    const failedReports = [summaryQuery, timeseriesQuery, topModelsQuery, ...(showIps ? [topIpsQuery] : [])]
+    const failedReports = [summaryQuery, timeseriesQuery, ...(!model ? [topModelsQuery] : []), ...(showIps ? [topIpsQuery] : [])]
         .filter(query => query.isError);
 
     const isEmbedding = deploymentType === "embedding";
+    const models = new Set(filters?.models);
+    if (model) models.add(model);
     const filteredDeployments = useMemo(() => {
         const deployments = filters?.deployments || [];
         return deployments.filter((d) => {
@@ -359,25 +352,23 @@ function Usage({ scope }: { scope: string }) {
             })),
         [timeseries?.buckets, granularity]
     );
-    const requestQualityData = useMemo(() => chartData.slice(-12), [chartData]);
-    const chartTotals = useMemo(() => {
-        const totalBuckets = chartData.length || 1;
-        const totalRequests = chartData.reduce((sum, item) => sum + item.requests, 0);
-        const totalSuccess = chartData.reduce((sum, item) => sum + item.successful_requests, 0);
-        const totalFailed = chartData.reduce((sum, item) => sum + item.failed_requests, 0);
-        const avgReqPerBucket = totalRequests / totalBuckets;
-        const peakRequestsBucket = chartData.reduce(
-            (acc, item) => (item.requests > acc.requests ? item : acc),
-            chartData[0] || { label: "-", requests: 0 }
-        );
-        return {
-            totalRequests,
-            totalSuccess,
-            totalFailed,
-            avgReqPerBucket,
-            peakRequestsBucket,
-        };
-    }, [chartData]);
+
+    // Requests and token totals include idle intervals. Stream timings stay
+    // absent when the gateway reports no eligible observations.
+    const volume = useMemo(() => {
+        if (!range || !chartData.length) return [];
+        const step = granularity === "hour" ? 3_600_000 : 86_400_000;
+        const first = Math.floor(range.start.getTime() / step) * step;
+        const byTime = new Map(chartData.map(bucket => [Date.parse(bucket.bucket_start), bucket]));
+        const columns = [];
+        for (let time = first; time < range.end.getTime(); time += step) {
+            columns.push(byTime.get(time) ?? {
+                label: formatBucketLabel(new Date(time).toISOString(), granularity),
+                successful_requests: 0, failed_requests: 0, prompt_tokens: 0, completion_tokens: 0, total_tokens: 0,
+            });
+        }
+        return columns;
+    }, [chartData, granularity, range]);
 
     const totalItems = logs?.pagination.total ?? 0;
     const historyColumns = 7 + Number(showIps) + (isEmbedding ? 0 : 2);
@@ -391,7 +382,7 @@ function Usage({ scope }: { scope: string }) {
         topModelsQuery.isLoading;
     const hasNoData = (summary?.totals.requests ?? 0) === 0 && !isInitialLoading;
 
-    const hasActiveFilters = deploymentId !== "" || (showIps && ipAddress !== "") || requestId !== "" || status !== "all";
+    const hasActiveFilters = model !== "" || deploymentId !== "" || (showIps && ipAddress !== "") || requestId !== "" || status !== "all";
 
     const clearFilters = useCallback(() => {
         dispatch({ type: 'CLEAR_FILTERS' });
@@ -429,55 +420,32 @@ function Usage({ scope }: { scope: string }) {
 
     return (
         <div className="space-y-6">
-            <div className="flex flex-col gap-1">
-                <h1 className="text-2xl font-semibold tracking-tight">Usage</h1>
+            <div className="flex items-center gap-2">
+                <h1 className="text-[27px] font-semibold tracking-tight">Usage</h1>
+                <InfoHint label="Recorded traffic">Counts cover requests recorded for a deployment. Requests rejected earlier may be missing. The period averages include idle time.</InfoHint>
             </div>
 
-            <div className="flex border-b">
-                <button
-                    type="button"
-                    onClick={() => {
-                        dispatch({ type: 'SET_DEPLOYMENT_TYPE', payload: "inference" });
-                    }}
-                    className={cn(
-                        "flex items-center gap-2 px-4 py-2.5 text-sm font-medium border-b-2 -mb-px transition-colors",
-                        deploymentType === "inference"
-                            ? "border-primary text-primary"
-                            : "border-transparent text-muted-foreground hover:text-foreground"
-                    )}
-                >
-                    <MessageSquare className="h-4 w-4" />
-                    Inference
-                </button>
-                <button
-                    type="button"
-                    onClick={() => {
-                        dispatch({ type: 'SET_DEPLOYMENT_TYPE', payload: "embedding" });
-                    }}
-                    className={cn(
-                        "flex items-center gap-2 px-4 py-2.5 text-sm font-medium border-b-2 -mb-px transition-colors",
-                        deploymentType === "embedding"
-                            ? "border-primary text-primary"
-                            : "border-transparent text-muted-foreground hover:text-foreground"
-                    )}
-                >
-                    <VectorSquare className="h-4 w-4" />
-                    Embeddings
-                </button>
+            <div className="flex border-b" role="group" aria-label="Deployment type">
+                {deploymentTabs.map(({ value, name }) => (
+                    <button key={value} type="button" aria-pressed={deploymentType === value}
+                        onClick={() => dispatch({ type: "SET_DEPLOYMENT_TYPE", payload: value })}
+                        className={cn("border-b-2 -mb-px px-3 py-2.5 text-sm font-medium sm:px-4",
+                            deploymentType === value ? "border-primary text-primary" : "border-transparent text-muted-foreground hover:text-foreground")}>
+                        {name}
+                    </button>
+                ))}
             </div>
 
-            <div className="rounded-xl border bg-card p-4">
+            <div className="border bg-card p-4">
                 {checked && !filters && (
                     <p role="status" className="mb-3 text-sm text-muted-foreground">
                         Some filters are unavailable.{" "}
                         <button type="button" className="underline" onClick={() => void filtersQuery.refetch()}>Retry</button>
                     </p>
                 )}
-                <div className={cn("grid gap-3 md:grid-cols-2", timePreset === "custom"
-                    ? showIps ? "lg:grid-cols-6" : "lg:grid-cols-5"
-                    : showIps ? "lg:grid-cols-4" : "md:grid-cols-3")}>
+                <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
                     <div className="space-y-1">
-                        <label htmlFor="insight-time-preset" className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Time range</label>
+                        <label htmlFor="insight-time-preset" className="text-xs font-medium text-muted-foreground">Time range</label>
                         <Select
                             id="insight-time-preset"
                             name="timePreset"
@@ -487,8 +455,9 @@ function Usage({ scope }: { scope: string }) {
                                 dispatch({ type: 'SET_FIELD', field: 'page', value: 1 });
                             }}
                         >
-                            <option value="30m">Last 30 mins</option>
-                            <option value="1h">Last 1 hour</option>
+                            <option value="15m">Last 15 minutes</option>
+                            <option value="30m">Last 30 minutes</option>
+                            <option value="1h">Last hour</option>
                             <option value="5h">Last 5 hours</option>
                             <option value="24h">Last 24 hours</option>
                             <option value="7d">Last 7 days</option>
@@ -500,7 +469,7 @@ function Usage({ scope }: { scope: string }) {
                     {timePreset === "custom" && (
                         <>
                             <div className="space-y-1">
-                                <label htmlFor="insight-custom-start" className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Start</label>
+                                <label htmlFor="insight-custom-start" className="text-xs font-medium text-muted-foreground">Start</label>
                                 <input
                                     id="insight-custom-start"
                                     name="customStart"
@@ -510,11 +479,11 @@ function Usage({ scope }: { scope: string }) {
                                         dispatch({ type: 'SET_FIELD', field: 'customStart', value: e.target.value });
                                         dispatch({ type: 'SET_FIELD', field: 'page', value: 1 });
                                     }}
-                                    className="h-9 w-full rounded-md border bg-background px-3 text-sm"
+                                    className="h-9 w-full border bg-background px-3 text-sm"
                                 />
                             </div>
                             <div className="space-y-1">
-                                <label htmlFor="insight-custom-end" className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">End</label>
+                                <label htmlFor="insight-custom-end" className="text-xs font-medium text-muted-foreground">End</label>
                                 <input
                                     id="insight-custom-end"
                                     name="customEnd"
@@ -524,14 +493,14 @@ function Usage({ scope }: { scope: string }) {
                                         dispatch({ type: 'SET_FIELD', field: 'customEnd', value: e.target.value });
                                         dispatch({ type: 'SET_FIELD', field: 'page', value: 1 });
                                     }}
-                                    className="h-9 w-full rounded-md border bg-background px-3 text-sm"
+                                    className="h-9 w-full border bg-background px-3 text-sm"
                                 />
                             </div>
                         </>
                     )}
 
                     <div className="space-y-1">
-                        <label htmlFor="insight-deployment-id" className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Deployment</label>
+                        <label htmlFor="insight-deployment-id" className="text-xs font-medium text-muted-foreground">Deployment</label>
                         <Select
                             id="insight-deployment-id"
                             name="deploymentId"
@@ -541,7 +510,9 @@ function Usage({ scope }: { scope: string }) {
                                 dispatch({ type: 'SET_FIELD', field: 'page', value: 1 });
                             }}
                         >
-                            <option value="">All {isEmbedding ? "embedding" : "inference"} deployments</option>
+                            <option value="">All deployments</option>
+                            {deploymentId && !filteredDeployments.some(d => d.id === deploymentId) &&
+                                <option value={deploymentId}>{deploymentId}</option>}
                             {filteredDeployments.map((deployment) => (
                                 <option key={deployment.id} value={deployment.id}>
                                     {deployment.model_name} ({(deployment.id || "").slice(0, 8)})
@@ -551,7 +522,17 @@ function Usage({ scope }: { scope: string }) {
                     </div>
 
                     <div className="space-y-1">
-                        <label htmlFor="insight-status" className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Status</label>
+                        <label htmlFor="insight-model" className="text-xs font-medium text-muted-foreground">Model</label>
+                        <Select id="insight-model" name="model" value={model} onChange={event => {
+                            dispatch({ type: "SET_FIELD", field: "model", value: event.target.value });
+                            dispatch({ type: "SET_FIELD", field: "page", value: 1 });
+                        }}>
+                            <option value="">All models</option>
+                            {[...models].map(name => <option key={name} value={name}>{name}</option>)}
+                        </Select>
+                    </div>
+                    <div className="space-y-1">
+                        <label htmlFor="insight-status" className="text-xs font-medium text-muted-foreground">Status</label>
                         <Select
                             id="insight-status"
                             name="status"
@@ -561,7 +542,7 @@ function Usage({ scope }: { scope: string }) {
                                 dispatch({ type: 'SET_FIELD', field: 'page', value: 1 });
                             }}
                         >
-                            {(filters?.status_options || ["all", "success", "error"]).map((option) => (
+                            {(filters?.status_options?.length ? filters.status_options : ["all", "success", "error"]).map((option) => (
                                 <option key={option} value={option}>
                                     {option[0].toUpperCase() + option.slice(1)}
                                 </option>
@@ -571,7 +552,7 @@ function Usage({ scope }: { scope: string }) {
 
                     {showIps && (
                         <div className="space-y-1">
-                            <label htmlFor="insight-ip-address" className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">IP Address</label>
+                            <label htmlFor="insight-ip-address" className="text-xs font-medium text-muted-foreground">IP Address</label>
                             <input
                                 id="insight-ip-address"
                                 name="ipAddress"
@@ -585,7 +566,7 @@ function Usage({ scope }: { scope: string }) {
                                 placeholder="All IPs"
                                 autoComplete="off"
                                 spellCheck={false}
-                                className="h-9 w-full rounded-md border bg-background px-3 text-sm"
+                                className="h-9 w-full border bg-background px-3 text-sm"
                             />
                             <datalist id="insights-ip-options">
                                 {(filters?.ip_addresses || []).map((ipOption) => (
@@ -609,7 +590,9 @@ function Usage({ scope }: { scope: string }) {
                 )}
             </div>
 
-            {failedReports.length ? (
+            {!range ? <p role="alert" className="border p-4 text-sm">
+                Choose a start before the end and a range of up to 90 days.
+            </p> : failedReports.length ? (
                 <div className="border p-4 text-sm" role="alert">
                     Usage report unavailable.{" "}
                     <button className="underline" onClick={() => failedReports.forEach(query => void query.refetch())}>Retry report</button>
@@ -620,22 +603,27 @@ function Usage({ scope }: { scope: string }) {
                     <StreamMetric title="Time to first token" unit="ms"
                         samples={summary.ttft_ms?.samples ?? 0} average={summary.ttft_ms?.avg}
                         data={chartData} field="avg_ttft_ms" granularity={granularity}
-                        help="The average wait until the gateway receives the first token (TTFT). Only streams with a recorded first token count." />
+                        p95={summary.ttft_ms?.p95} streams={summary.totals.streaming_requests}
+                        help="The wait for the first token in successful streams. About 95% of measured streams started within the p95 time. Charts show interval averages." />
                     <StreamMetric title="Output speed" unit="tokens/s"
                         samples={summary.throughput.decode_samples ?? 0} average={summary.throughput.avg_decode_tokens_per_second}
                         data={chartData} field="avg_decode_tokens_per_second" granularity={granularity}
-                        help="Estimated tokens per second (TPS) after the first token. Each successful stream with at least two output tokens and measurable time after the first counts once. The gateway includes the time to finish the stream." />
+                        p95={summary.throughput.p95_tpot_ms} streams={summary.totals.streaming_requests}
+                        help="Estimated speed after the first token. Counts may be estimated if the provider omits them. Each successful stream needs at least two output tokens and measurable time. The p95 measures the average time per remaining token for each stream, including time to finish. About 95% of streams were this fast or faster." />
                 </div>
             )}
             {summary && (
                 <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
                     <MetricCard icon={Activity} title="Requests" value={formatNumber(summary.totals.requests, 0)}
-                        subtitle={`${formatNumber(summary.totals.successful_requests, 0)} successful`} />
+                        subtitle={summary.totals.streaming_requests == null
+                            ? `${formatNumber(summary.totals.successful_requests, 0)} successful`
+                            : `${measure(summary.throughput.requests_per_minute, "requests/min")} · period average`} />
                     <MetricCard icon={TrendingUp} title="Success rate"
-                        value={summary.totals.requests ? `${formatNumber(summary.totals.success_rate, 3)}%` : "—"}
-                        subtitle={`${formatNumber(summary.totals.failed_requests, 0)} failed`} />
+                        value={share(summary.totals.successful_requests, summary.totals.requests)}
+                        subtitle={`${formatNumber(summary.totals.failed_requests, 0)} failed` + (failures ? " · " + failures : "")} />
                     <MetricCard icon={Layers3} title="Tokens" value={formatNumber(summary.totals.total_tokens, 0)}
-                        subtitle={isEmbedding ? "Processed" : `${formatNumber(summary.totals.prompt_tokens, 0)} in · ${formatNumber(summary.totals.completion_tokens, 0)} out`} />
+                        subtitle={isEmbedding ? "Processed" : `${formatNumber(summary.totals.prompt_tokens, 0)} in · ${formatNumber(summary.totals.completion_tokens, 0)} out` +
+                            (summary.totals.streaming_requests == null ? "" : ` · ${measure(summary.throughput.tokens_per_second, "output tokens/s")} overall`)} />
                     <MetricCard icon={Gauge} title="Total duration"
                         value={summary.latency_ms.samples ? measure(summary.latency_ms.avg, "ms") : "—"}
                         subtitle={!isEmbedding && summary.throughput.avg_tokens_per_second > 0
@@ -655,96 +643,30 @@ function Usage({ scope }: { scope: string }) {
             {!isInitialLoading && hasNoData && (
                 <EmptyState
                     icon={TriangleAlert}
-                    title={`No ${isEmbedding ? "embedding" : "inference"} data in selected range`}
+                    title="No usage in the selected range"
                     description="Try expanding the date range or removing one or more filters."
                 />
             )}
 
-            {!isInitialLoading && !hasNoData && (
+            {!isInitialLoading && !hasNoData && summary && (
                 <>
-                    <div className="grid gap-4 lg:grid-cols-2">
-                        <ChartCard title="Request outcomes">
-                            <ChartLegend
-                                items={[
-                                    { label: "Successful", colorClass: "bg-green-600" },
-                                    { label: "Failed", colorClass: "bg-red-500" },
-                                ]}
-                            />
-                            <RequestQualityGraph data={requestQualityData} />
-                            <ChartSummary
-                                items={[
-                                    `Successful: ${formatNumber(chartTotals.totalSuccess, 0)}`,
-                                    `Failed: ${formatNumber(chartTotals.totalFailed, 0)}`,
-                                    `Failure rate: ${formatNumber(
-                                        chartTotals.totalRequests > 0
-                                            ? (chartTotals.totalFailed / chartTotals.totalRequests) * 100
-                                            : 0
-                                    )}%`,
-                                ]}
-                            />
+                    {volume.length > 0 && <div className="grid gap-4 lg:grid-cols-2">
+                        <ChartCard title="Request outcomes" subtitle={granularity === "hour" ? "Hourly requests" : "Daily requests · UTC"}>
+                            <IntervalChart data={volume} metric="requests" />
                         </ChartCard>
-
-                        <ChartCard title="Requests over time" subtitle={`${granularity === "hour" ? "Hourly" : "Daily"} requests`}>
-                            <ChartLegend items={[{ label: "Requests", colorClass: "bg-ember-600" }]} />
-                            <Suspense fallback={<Skeleton className="h-[260px] w-full" />}>
-                                <RequestVolumeChart data={chartData} />
-                            </Suspense>
-                            <ChartSummary
-                                items={[
-                                    `Total: ${formatNumber(chartTotals.totalRequests, 0)}`,
-                                    `Average per ${granularity}: ${formatNumber(chartTotals.avgReqPerBucket, 1)}`,
-                                    `Peak: ${peakBucketText(
-                                        chartTotals.peakRequestsBucket.label,
-                                        chartTotals.peakRequestsBucket.requests
-                                    )}`,
-                                ]}
-                            />
+                        <ChartCard title="Token usage" subtitle={granularity === "hour" ? "Hourly tokens" : "Daily tokens · UTC"}>
+                            <IntervalChart data={volume} metric={isEmbedding ? "embeddings" : "tokens"} />
                         </ChartCard>
+                    </div>}
 
-                        <ChartCard
-                            title={isEmbedding ? "Tokens Processed" : "Token Usage"}
-                            subtitle={isEmbedding ? "Total tokens processed over time" : "Prompt vs completion tokens"}
-                        >
-                            <Suspense fallback={<Skeleton className="h-[260px] w-full" />}>
-                                <TokenUsageChart data={chartData} isEmbedding={isEmbedding} />
-                            </Suspense>
-                        </ChartCard>
-                    </div>
-
-                    <div className={cn("grid gap-4", showIps && "lg:grid-cols-2")}>
-                        <ChartCard title="Requests by model">
-                            <Suspense fallback={<Skeleton className="h-[260px] w-full" />}>
-                                <ModelDistributionChart data={topModelsQuery.data?.items || []} />
-                            </Suspense>
-                            <ChartSummary
-                                items={[
-                                    `Models active: ${topModelsQuery.data?.items.length || 0}`,
-                                    `Top model: ${topModelsQuery.data?.items[0]?.model || "-"
-                                    }`,
-                                ]}
-                            />
-                        </ChartCard>
-
-                        {showIps && (
-                            <ChartCard title="Top IPs by Traffic" subtitle="Top active clients by request volume">
-                                <ChartLegend items={[{ label: "Requests", colorClass: "bg-purple-600" }]} />
-                                <Suspense fallback={<Skeleton className="h-[260px] w-full" />}>
-                                    <TrafficByIpChart data={topIpsQuery.data?.items || []} />
-                                </Suspense>
-                                <ChartSummary
-                                    items={[
-                                        `Unique IPs: ${topIpsQuery.data?.items.length || 0}`,
-                                        `Top IP: ${topIpsQuery.data?.items[0]
-                                            ? `${topIpsQuery.data.items[0].ip_address} (${formatNumber(
-                                                topIpsQuery.data.items[0].requests
-                                            )})`
-                                            : "-"
-                                        }`,
-                                    ]}
-                                />
-                            </ChartCard>
-                        )}
-                    </div>
+                    {(!model || showIps) && <div className={cn("grid gap-4", !model && showIps && "lg:grid-cols-2")}>
+                        {!model && <ChartCard title="Top models by requests">
+                            <TrafficRanking label="Model" items={topModelsQuery.data?.items ?? []} total={summary.totals.requests} />
+                        </ChartCard>}
+                        {showIps && <ChartCard title="Top IPs by Traffic">
+                            <TrafficRanking label="Address" items={topIpsQuery.data?.items ?? []} total={summary.totals.requests} />
+                        </ChartCard>}
+                    </div>}
 
                     {isEmbedding && chartData.length > 0 && (
                         <ChartCard title="Average total duration" subtitle="Time to complete each embedding request">
@@ -752,13 +674,13 @@ function Usage({ scope }: { scope: string }) {
                         </ChartCard>
                     )}
 
-                    <div className="rounded-xl border bg-card shadow-sm overflow-hidden">
+                    <div className="border bg-card overflow-hidden">
                         <div className="border-b px-4 py-3">
-                            <h3 className="font-semibold">{granularity === "hour" ? "Hourly" : "Daily"} totals</h3>
+                            <h3 className="font-semibold">{granularity === "hour" ? "Hourly totals" : "Daily totals · UTC"}</h3>
                         </div>
-                        <div className="overflow-x-auto">
+                        <div className="max-h-[32rem] overflow-auto">
                             <table className="w-full min-w-[760px] text-sm">
-                                <thead className="bg-muted/40 text-muted-foreground">
+                                <thead className="sticky top-0 bg-muted text-muted-foreground">
                                     <tr>
                                         <th className="px-4 py-3 text-left font-medium">Time</th>
                                         <th className="px-4 py-3 text-left font-medium">Requests</th>
@@ -772,13 +694,13 @@ function Usage({ scope }: { scope: string }) {
                                     </tr>
                                 </thead>
                                 <tbody className="divide-y">
-                                    {chartData.slice(-12).map((bucket) => (
+                                    {[...chartData].reverse().map((bucket) => (
                                         <tr key={bucket.bucket_start} className="hover:bg-muted/20">
                                             <td className="px-4 py-3 text-xs font-mono text-muted-foreground">
                                                 {bucket.label}
                                             </td>
                                             <td className="px-4 py-3">{formatNumber(bucket.requests, 0)}</td>
-                                            <td className="px-4 py-3">{formatNumber(bucket.success_rate)}%</td>
+                                            <td className="px-4 py-3">{share(bucket.successful_requests, bucket.requests)}</td>
                                             {!isEmbedding && <>
                                                 <td className="px-4 py-3 tabular-nums">{measure(bucket.avg_ttft_ms, "ms")}</td>
                                                 <td className="px-4 py-3 tabular-nums">{measure(bucket.avg_decode_tokens_per_second, "tokens/s")}</td>
@@ -795,7 +717,7 @@ function Usage({ scope }: { scope: string }) {
             )}
 
             </>}
-            <div className="border bg-card overflow-hidden">
+            {range && <div className="border bg-card overflow-hidden">
                 <div className="border-b px-4 py-3 flex flex-wrap gap-3 items-center justify-between">
                     <h3 className="font-semibold">Request history</h3>
                     <div className="flex flex-wrap items-center gap-2">
@@ -812,13 +734,13 @@ function Usage({ scope }: { scope: string }) {
                             maxLength={128}
                             autoComplete="off"
                             spellCheck={false}
-                            className="h-8 w-56 rounded-md border bg-background px-3 text-xs font-mono"
+                            className="h-8 w-56 border bg-background px-3 text-xs font-mono"
                         />
                         {logs?.items.length ? (
                             <button
                                 type="button"
                                 onClick={exportLogsToCSV}
-                                className="inline-flex items-center gap-1.5 rounded-md border bg-background px-3 py-1.5 text-xs font-medium hover:bg-muted transition-colors"
+                                className="inline-flex items-center gap-1.5 border bg-background px-3 py-1.5 text-xs font-medium hover:bg-muted transition-colors"
                             >
                                 <Download className="h-3.5 w-3.5" />
                                 Export CSV
@@ -874,10 +796,10 @@ function Usage({ scope }: { scope: string }) {
                                     <td className="px-4 py-3">
                                         <span
                                             className={cn(
-                                                "inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium border",
+                                                "inline-flex items-center px-2 py-0.5 text-xs font-medium border",
                                                 log.status_code < 400
-                                                    ? "bg-green-500/10 text-green-600 border-green-500/30"
-                                                    : "bg-red-500/10 text-red-500 border-red-500/30"
+                                                    ? "border-border"
+                                                    : "border-foreground bg-foreground text-background"
                                             )}
                                         >
                                             {log.status_code}
@@ -917,7 +839,7 @@ function Usage({ scope }: { scope: string }) {
                         totalItems={totalItems}
                     />
                 )}
-            </div>
+            </div>}
         </div>
     );
 }
@@ -962,10 +884,12 @@ function Trend({ data, field, unit, granularity }: TrendProps) {
     );
 }
 
-function StreamMetric({ title, average, samples, help, ...trend }: TrendProps & {
+function StreamMetric({ title, average, samples, help, p95, streams, ...trend }: TrendProps & {
     title: string;
     average: number | null | undefined;
     samples: number;
+    p95?: number | null;
+    streams?: number;
     help: string;
 }) {
     const measured = samples > 0 && average != null;
@@ -980,9 +904,12 @@ function StreamMetric({ title, average, samples, help, ...trend }: TrendProps & 
             <p className="text-xs text-muted-foreground">
                 {measured ? <>
                     {trend.field === "avg_decode_tokens_per_second" ? "Estimated average" : "Average"}
-                    {" over "}{formatNumber(samples, 0)} {samples === 1 ? "stream" : "streams"}
-                </> : "No measured streams"}
+                    {" over "}{formatNumber(samples, 0)}{streams == null ? "" : " of " + formatNumber(streams, 0)} {(streams ?? samples) === 1 ? "stream" : "streams"}
+                </> : streams ? `0 of ${formatNumber(streams, 0)} streams measured` : "No measured streams"}
             </p>
+            {measured && p95 != null && <p className="mt-2 text-sm font-medium tabular-nums">
+                {trend.field === "avg_ttft_ms" ? "First token" : "Time per output token"} · p95 {measure(p95, "ms")}
+            </p>}
             {measured && trend.data.length > 1 && <div className="mt-4"><Trend {...trend} /></div>}
         </section>
     );
@@ -1029,96 +956,6 @@ function ChartCard({
                 </div>
             </div>
             {children}
-        </div>
-    );
-}
-
-function ChartLegend({
-    items,
-}: {
-    items: Array<{ label: string; colorClass: string }>;
-}) {
-    return (
-        <div className="mb-2 flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
-            {items.map((item) => (
-                <span key={item.label} className="inline-flex items-center gap-1.5">
-                    <span className={cn("h-2.5 w-2.5 rounded-full", item.colorClass)} />
-                    {item.label}
-                </span>
-            ))}
-        </div>
-    );
-}
-
-function ChartSummary({ items }: { items: string[] }) {
-    return (
-        <div className="mt-2 grid gap-2 border-t pt-2 text-xs text-muted-foreground md:grid-cols-3">
-            {items.map((item) => (
-                <span key={item}>{item}</span>
-            ))}
-        </div>
-    );
-}
-
-function peakBucketText(label: string, value: number, unit = "req") {
-    return `${label} (${formatNumber(value)} ${unit})`;
-}
-
-function RequestQualityGraph({
-    data,
-}: {
-    data: Array<{
-        bucket_start: string;
-        label: string;
-        successful_requests: number;
-        failed_requests: number;
-    }>;
-}) {
-    const maxBucketValue = Math.max(
-        1,
-        ...data.map((item) => Math.max(item.successful_requests, item.failed_requests))
-    );
-
-    return (
-        <div className="h-[260px] rounded-md border bg-muted/10 p-3">
-            <div className="flex h-full items-end gap-2 overflow-x-auto pb-8">
-                {data.map((item) => (
-                    <div key={item.bucket_start} className="flex min-w-[72px] flex-col items-center gap-2">
-                        <div className="flex h-[170px] w-full items-end justify-center gap-1">
-                            <div className="flex h-full w-5 flex-col items-center justify-end">
-                                <div
-                                    className="w-full rounded-t bg-green-600"
-                                    style={{
-                                        height: `${Math.max(
-                                            (item.successful_requests / maxBucketValue) * 100,
-                                            item.successful_requests > 0 ? 3 : 0
-                                        )}%`,
-                                    }}
-                                    title={`Successful: ${item.successful_requests}`}
-                                />
-                            </div>
-                            <div className="flex h-full w-5 flex-col items-center justify-end">
-                                <div
-                                    className="w-full rounded-t bg-red-500"
-                                    style={{
-                                        height: `${Math.max(
-                                            (item.failed_requests / maxBucketValue) * 100,
-                                            item.failed_requests > 0 ? 3 : 0
-                                        )}%`,
-                                    }}
-                                    title={`Failed: ${item.failed_requests}`}
-                                />
-                            </div>
-                        </div>
-                        <div className="text-[11px] text-muted-foreground">
-                            {item.successful_requests}/{item.failed_requests}
-                        </div>
-                        <div className="w-full truncate text-center text-[11px] text-muted-foreground">
-                            {item.label}
-                        </div>
-                    </div>
-                ))}
-            </div>
         </div>
     );
 }

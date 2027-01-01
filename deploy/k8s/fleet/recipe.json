@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "recipes": [{
+    "id": "qwen3-chat",
+    "name": "Qwen3 8B chat",
+    "pool_id": "00000000-0000-0000-0000-000000000000",
+    "provider": "k8s",
+    "source": "weights",
+    "engine": "vllm",
+    "model": "Qwen/Qwen3-8B",
+    "revision": "b968826d9c46dd6066d109eabc6255188de91218",
+    "gpu_per_replica": 1,
+    "settings": {
+      "max_model_len": 8192,
+      "max_num_seqs": 32,
+      "max_num_batched_tokens": 8192,
+      "gpu_memory_utilization": 0.9,
+      "enable_prefix_caching": true
+    },
+    "autoscaling": {
+      "max_replicas": 24,
+      "in_flight_per_replica": 8,
+      "p95_seconds": 10,
+      "min_samples": 20
+    }
+  }]
+}

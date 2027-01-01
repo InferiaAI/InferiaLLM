@@ -48,6 +48,7 @@ async def deploy(adapter, **overrides):
     {"version": 2}, {"version": True}, {"version": 1, "auto_scale": 2},
     {"version": 1, "min_replicas": 5, "max_replicas": 3},
     {"version": 1, "min_replicas": 0}, {"version": 1, "max_replicas": "5"},
+    {"version": 1, "model_cache_gib": 0}, {"version": 1, "model_cache_gib": "50Gi"},
     {"version": 1, "lmcache_cpu_gb": 4}, {"version": 1, "image": "image:latest"},
     {"version": 1, "gpu_resource": "memory"},
     {"version": 1, "llm_d_kv_events": "true"},
@@ -99,6 +100,38 @@ async def test_engine_demand_scope_matches_podmonitor_and_inference_pool(adapter
         assert f'vllm:num_requests_{state}{{namespace="models",inferia_instance="{name}"}}' in config["query"]
     subscription = await adapter.get_log_streaming_info(provider_instance_id=name)
     assert subscription["subscription"]["namespace"] == "models"
+
+
+@pytest.mark.asyncio
+async def test_fleet_example_fits_namespace_at_peak(adapter, monkeypatch):
+    from orchestration.recipes.approved import read_catalog
+
+    fleet = DEPLOY / "fleet"
+    monkeypatch.setenv("INFERIA_K8S_PROFILE_FILE", str(fleet / "profile.yaml"))
+    quota = yaml.safe_load((fleet / "quota.yaml").read_text())["spec"]["hard"]
+    recipe, = read_catalog(fleet / "recipe.json").recipes
+    await deploy(
+        adapter, model_id=recipe.model, revision=recipe.revision,
+        gpu_allocated=recipe.gpu_per_replica, model_cache_size="1Gi",
+        **recipe.settings.model_dump(exclude_none=True), **recipe.autoscaling.as_configuration(),
+    )
+    workload = _workload_of(adapter).spec
+    container = _container_of(adapter)
+    spec = _scaled_object_of(adapter)["spec"]
+    assert workload.replicas == spec["minReplicaCount"] == 4
+    assert workload.template.spec.node_selector == {"inferia.ai/fleet": "chat"}
+    assert container.args[0] == recipe.model
+    assert container.args.count(recipe.revision) == 3
+    assert "--enable-prefix-caching" in container.args
+    assert container.args[container.args.index("--max-model-len") + 1] == "8192"
+    assert [t["metadata"]["threshold"] for t in spec["triggers"]] == ["8", "8"]
+    peak = spec["maxReplicaCount"]
+    assert peak == 24 == int(quota["persistentvolumeclaims"])
+    gpu = load_profile().gpu_resource
+    assert peak * int(container.resources.requests[gpu]) == int(quota[f"requests.{gpu}"])
+    storage = workload.volume_claim_templates[0].spec.resources.requests["storage"]
+    assert storage == "50Gi"
+    assert quota["requests.storage"] == f"{peak * 50}Gi"
 
 
 @pytest.mark.asyncio

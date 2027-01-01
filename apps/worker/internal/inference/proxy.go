@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/InferiaAI/InferiaLLM/apps/worker/internal/metrics"
@@ -51,16 +52,17 @@ func (p PathResolver) Resolve(c *fiber.Ctx) string {
 // stream the response body verbatim. Long timeout because LLM generations can
 // take minutes.
 var httpClient = &http.Client{
-	Timeout: 30 * time.Minute,
+	Timeout:       30 * time.Minute,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	Transport: &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
 			Timeout:   10 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
 		// Don't buffer streaming bodies; flush as bytes arrive.
 		DisableCompression:    true,
-		MaxIdleConns:          20,
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   64,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 0, // unlimited; some LLMs are slow to first token
@@ -85,12 +87,6 @@ func NewProxy(cfg Config) fiber.Handler {
 			return c.Status(fiber.StatusServiceUnavailable).SendString("deployment not loaded")
 		}
 
-		// Metrics: Mark request as active
-		if cfg.Metrics != nil && deploymentID != "" {
-			cfg.Metrics.IncActive(deploymentID)
-			defer cfg.Metrics.DecActive(deploymentID)
-		}
-
 		// Build upstream URL.
 		path := c.Path()
 		query := string(c.Request().URI().QueryString())
@@ -107,29 +103,29 @@ func NewProxy(cfg Config) fiber.Handler {
 		}
 		c.Request().Header.VisitAll(func(k, v []byte) {
 			key := string(k)
-			// Hop-by-hop headers should not be forwarded.
-			if isHopByHop(key) {
+			// The pool credential authenticates the worker only.
+			if isHopByHop(key) || strings.EqualFold(key, "Authorization") ||
+				strings.EqualFold(key, "Cookie") || strings.EqualFold(key, "X-API-Key") {
 				return
 			}
 			upstreamReq.Header.Add(key, string(v))
 		})
 
-		start := time.Now()
-		resp, err := httpClient.Do(upstreamReq)
-		latency := time.Since(start)
-
-		if err != nil {
-			return c.Status(fiber.StatusBadGateway).SendString("upstream: " + err.Error())
+		// Fiber returns from the handler before it streams the body.
+		// Count the request until the upstream body closes, including SSE.
+		var finish func()
+		if cfg.Metrics != nil {
+			recipe, model, _, _, _, _ := cfg.Runtime.DeploymentInfo(deploymentID)
+			complete := cfg.Metrics.BeginRequest(deploymentID, recipe, model)
+			start := time.Now()
+			finish = sync.OnceFunc(func() { complete(time.Since(start).Milliseconds()) })
 		}
-
-		// Record metrics — must happen BEFORE SetBodyStream / return nil,
-		// because the handler exits immediately after that for streaming
-		// responses and the code below it is dead.
-		if cfg.Metrics != nil && deploymentID != "" {
-			recipe, model, _, _, _, ok := cfg.Runtime.DeploymentInfo(deploymentID)
-			if ok {
-				cfg.Metrics.RecordRequest(deploymentID, recipe, model, latency.Milliseconds())
+		resp, err := httpClient.Do(upstreamReq)
+		if err != nil {
+			if finish != nil {
+				finish()
 			}
+			return c.Status(fiber.StatusBadGateway).SendString("model unavailable")
 		}
 
 		// Copy status + headers (excluding hop-by-hop).
@@ -145,17 +141,25 @@ func NewProxy(cfg Config) fiber.Handler {
 
 		// Streaming write: Fiber/fasthttp uses SetBodyStream to forward chunks
 		// without buffering the whole response.
-		c.Context().SetBodyStream(&streamReader{r: resp.Body}, -1)
+		c.Context().SetBodyStream(&streamReader{r: resp.Body, finish: finish}, -1)
 		return nil
 	}
 }
 
 // streamReader forwards reads from the upstream body. fasthttp will call
 // Close() once it finishes streaming, so we don't close on intermediate errors.
-type streamReader struct{ r io.ReadCloser }
+type streamReader struct {
+	r      io.ReadCloser
+	finish func()
+}
 
 func (s *streamReader) Read(p []byte) (int, error) { return s.r.Read(p) }
-func (s *streamReader) Close() error               { return s.r.Close() }
+func (s *streamReader) Close() error {
+	if s.finish != nil {
+		defer s.finish()
+	}
+	return s.r.Close()
+}
 
 var hopByHop = map[string]struct{}{
 	"connection":          {},

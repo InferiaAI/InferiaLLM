@@ -533,7 +533,7 @@ class ModelDeploymentRepository(BaseRepository):
             SELECT deployment_id::text, COALESCE(NULLIF(model_name, ''), model_id::text, '') AS model_name,
                    COALESCE(inference_model, '') AS inference_model,
                    {external} AS is_external,
-                   'latest' AS model_version, state, replicas,
+                   'latest' AS model_version, state, replicas, auto_replica_enabled,
                    COALESCE(pool_id::text, '') AS pool_id, created_at,
                    COALESCE(engine, '') AS engine, COALESCE(endpoint, '') AS endpoint,
                    org_id, COALESCE(NULLIF(model_type, ''), 'inference') AS model_type,

@@ -1,0 +1,42 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: inferia-orchestration
+  namespace: inferia-system
+automountServiceAccountToken: false
+---
+# Replace the documentation address and port with the Kubernetes API destination
+# as seen by your network plugin. Do not allow all egress to port 443.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: inferia-kubernetes-api
+  namespace: inferia-system
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: inferia-orchestration}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock: {cidr: 192.0.2.20/32}
+      ports:
+        - {port: 443, protocol: TCP}
+---
+# Match the trusted scraper labels to the site's monitoring installation.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: inferia-gateway-metrics
+  namespace: inferia-system
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: inferia-web}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: monitoring}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: prometheus}
+      ports:
+        - {port: web, protocol: TCP}

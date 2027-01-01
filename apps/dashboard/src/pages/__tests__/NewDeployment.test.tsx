@@ -167,6 +167,14 @@ describe("Approved pool recipes", () => {
 });
 
 describe("Existing endpoints", () => {
+  it("opens the setup guide link without attempting to provision compute", () => {
+    renderPage("?source=endpoint");
+    expect(button("Connect endpoint")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByLabelText("Model type")).toHaveValue("inference");
+    expect(api.get).not.toHaveBeenCalled();
+    expect(api.post).not.toHaveBeenCalled();
+  });
+
   it("opens audio directly, rejects unsafe and operation URLs and registers only the base URL", async () => {
     renderPage("?type=audio");
     expect(screen.getByLabelText("Model type")).toHaveValue("audio");

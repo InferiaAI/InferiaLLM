@@ -43,7 +43,8 @@ This uses the real control channel, registration, heartbeat and removal. A local
 1. Open the private `sign-in.txt` file in the printed temporary directory. It contains disposable accounts and keys. Keep it out of screenshots and logs. Use the operator credentials at [the dashboard](http://127.0.0.1:8000/dashboard). Run the command in that file to get the current six-digit verification code.
 2. Open **Deployments → New deployment → Deploy a recipe** and select the lab pool. Review the `echo` recipe for `lab-model`. The lab already deployed it. Return to **Overview → Try model**. Send a short message to `lab-model`. The reply should repeat it. Refresh **Overview** and verify the request count increased.
 3. Open [the customer portal](http://127.0.0.1:8000/api/hosted/) and sign in with the temporary customer account to see its balance and first request. New signups start with zero credit. The two funded lab accounts use simulated funds.
-4. Stop the lab with Ctrl+C. This removes the temporary installation, including its database, credentials and local authenticator. Stop the simulator separately. Never expose this installation or reuse its test keys.
+4. Optionally run `node scripts/smoke/portal.mjs /path/to/sign-in.txt` while the preview is active. This requires Chrome and the Playwright Node package available locally or via `NODE_PATH`. It signs up a new customer, replaces the key, checks mobile and desktop layouts and reconciles a simulated paid request against the funded account.
+5. Stop the lab with Ctrl+C. This removes the temporary installation, including its database, credentials and local authenticator. Stop the simulator separately. Never expose this installation or reuse its test keys.
 
 ### Disposable lab
 
@@ -103,6 +104,19 @@ The standalone `simulator.py --attach` command is for legacy labs without a reci
 Use the disposable lab for larger tests. Each phase is requests per second × seconds. The probe schedules arrivals independently of response speed. It measures from scheduled arrival to the first nonempty text token and the last frame. It checks the complete echoed text and `[DONE]`. A missing response, client capacity limit, stream error or missed p99 threshold returns a nonzero exit code. Use `--model` if the deployment name differs. Revoke the key, remove the test deployment and pool, then remove the lab recipe, endpoint entry and test-only loopback permission.
 
 ## Current gateway result
+
+Two local 0.2.0 development runs used the [llm-d v1.1.0 source](https://github.com/llm-d/llm-d-inference-sim/tree/c94a55a24e1508040f6821ac0d3cd315f1a99b93) with its listener bound to loopback. The simulator, PostgreSQL 17, Redis, gateway and client shared one Mac. Each run used the disposable lab schedule above. The sequence was 20 requests/s for five seconds, 50 for one minute, 100 for two minutes and 50 for 30 seconds.
+
+| Run | Scheduled | Completed | First text p99 at 100/s | End-to-end p99 at 100/s |
+| --- | ---: | ---: | ---: | ---: |
+| Initial | 16,600 | 16,275 | 4,440.06 ms | 4,521.98 ms |
+| Separate process group | 16,600 | 16,600 | 58.50 ms | 107.26 ms |
+
+The initial run missed 35 sends and reported 290 transport failures. The cause was not isolated. Counts for successful requests matched across logs, daily usage and Redis in both runs. The repeat counted 415,000 tokens. A separate 150-request check passed the native worker handshake against a Docker stub, customer and distributor accounting, controller outage and restore checks.
+
+Use a separate client host and real models for a capacity decision. These short echo responses cannot predict GPU throughput or an uptime guarantee.
+
+### Earlier package checks
 
 Using the installed wheels, run `python -u -m scripts.smoke.lab --preview --phases 20x5,100x60,20x5 --p99-ms 1000` to repeat the distribution build check. The load phase exercises the private gateway. The lab tests customer and distributor calls separately.
 

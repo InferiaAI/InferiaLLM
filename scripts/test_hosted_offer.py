@@ -1,0 +1,104 @@
+"""Offline operator command and hosted plugin catalog compatibility."""
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+from inferia_hosted.offer import Offer
+from scripts.hosted_offer import main
+
+ARGS = [
+    "--deployment", "qwen3-chat", "--name", "Qwen3 8B",
+    "--key-env", "INFERIA_SERVING_QWEN_KEY",
+    "--context", "8192", "--max-output", "1024",
+    "--input-usd", "0.50", "--output-usd", "1.50",
+    "--country", "US", "--region", "us-east", "--channel", "both",
+]
+
+
+def test_offline_command_needs_no_gateway_configuration(tmp_path, monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.delenv("INFERIA_SERVING_QWEN_KEY", raising=False)
+    result = subprocess.run(
+        [sys.executable, str(Path(__file__).with_name("hosted_offer.py")), *ARGS],
+        cwd=tmp_path, capture_output=True, check=True, text=True,
+    )
+    assert not result.stderr
+    [entry] = yaml.safe_load(result.stdout)
+    offer = Offer.model_validate(entry)
+    assert offer.id == "qwen3-chat" and offer.name == "Qwen3 8B"
+    assert offer.shared_context
+    assert (offer.max_input_tokens, offer.max_output_tokens) == (8192, 1024)
+    assert (offer.input_micros_per_million, offer.output_micros_per_million) == (500000, 1500000)
+    assert offer.charge(7168, 1024) == 5120
+    assert offer.charge(offer.max_input_tokens, 1024) == 5632
+    assert offer.price("prompt")["cost_usd"] == "0.000000500000"
+
+
+@pytest.mark.parametrize("channel, public, distributor", [
+    ("public", True, False), ("distributor", False, True), ("both", True, True),
+])
+def test_generated_catalog_loads_in_plugin(tmp_path, monkeypatch, channel, public, distributor):
+    from inferia_hosted import proxy
+
+    path = tmp_path / "offer.yaml"
+    monkeypatch.setenv("INFERIA_HOSTED_MODELS_FILE", str(path))
+    monkeypatch.setenv("INFERIA_SERVING_QWEN_KEY", "test-only-value")
+    args = ARGS.copy()
+    args[-1] = channel
+    args[args.index("--input-usd") + 1] = "0.000001"
+    main([*args, "--output", str(path)])
+
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert "test-only-value" not in path.read_text()
+    assert proxy.Offer is Offer
+    model = proxy.load_models()["qwen3-chat"]
+    assert (model.public, model.distributor) == (public, distributor)
+    assert model.input_micros_per_million == 1
+
+
+@pytest.mark.parametrize("option, invalid", [
+    ("--key-env", "test-only-value"),
+    ("--key-env", "INFERIA_SERVING_MODEL_KEY=test-only-value"),
+    ("--key-env", "DATABASE_URL"),
+    ("--input-usd", "-1"),
+    ("--input-usd", "NaN"),
+    ("--input-usd", "0.0000001"),
+    ("--output-usd", "10000.000001"),
+    ("--channel", "unspecified"),
+    ("--country", "USA"),
+    ("--region", "  "),
+    ("--max-output", "0"),
+    ("--context", "1024"),
+    ("--deployment", "invalid id"),
+])
+def test_rejects_invalid_settings_before_writing(option, invalid, tmp_path, capsys):
+    args = ARGS.copy()
+    args[args.index(option) + 1] = invalid
+    path = tmp_path / "offer.yaml"
+    with pytest.raises(SystemExit) as failure:
+        main([*args, "--output", str(path)])
+    assert failure.value.code == 2
+    captured = capsys.readouterr()
+    assert not path.exists() and not captured.out
+    assert "test-only-value" not in captured.err
+
+
+def test_audience_has_no_default(capsys):
+    with pytest.raises(SystemExit):
+        main(ARGS[:-2])
+    assert "--channel" in capsys.readouterr().err
+
+
+def test_existing_catalog_and_symlinks_are_never_replaced(tmp_path):
+    live = tmp_path / "live.yaml"
+    live.write_text("untouched")
+    link = tmp_path / "link"
+    link.symlink_to(live)
+    for path in (live, link):
+        with pytest.raises(SystemExit):
+            main([*ARGS, "--output", str(path)])
+    assert live.read_text() == "untouched"

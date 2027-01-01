@@ -20,6 +20,7 @@ import (
 // Plan is the concrete Docker invocation produced from a (Recipe, BuildInput) pair.
 // dockerclient consumes this verbatim.
 type Plan struct {
+	Recipe        string // registry key used to select engine telemetry
 	Image         string
 	ContainerName string
 	PinnedModel   string            // HF artifact and commit for idempotent deploy checks
@@ -100,7 +101,7 @@ var allowedURISchemes = map[string]struct{}{
 var uriPattern = regexp.MustCompile(`^[a-z][a-z0-9+\-.]*://[^\x00-\x1f` + "`" + `$;|&><(\)\n\r]+$`)
 
 var registry = map[string]Recipe{
-	"vllm":              vllmRecipe{image: "docker.io/vllm/vllm-openai:v0.22.1", port: 8000, readyPath: "/health", drainSeconds: 90},
+	"vllm":              vllmRecipe{image: "docker.io/vllm/vllm-openai:v0.22.1@sha256:953d3a06d5e64ab582985cd7401289d3abf2a2c14ef2158e9a84313daeec77d7", port: 8000, readyPath: "/health", drainSeconds: 90},
 	"vllm-omni":         vllmRecipe{image: "docker.io/vllm/vllm-omni:v0.11.0rc1", port: 8000, readyPath: "/health"},
 	"ollama":            ollamaRecipe{image: "docker.io/ollama/ollama:0.40.26@sha256:668c3d617fb5909328accbb74eb435e2fde5573a6b8227636c6d90fa0abf52b5", port: 11434, readyPath: "/"},
 	"infinity":          infinityRecipe{image: "docker.io/michaelf34/infinity:0.0.80@sha256:65bb78e332654e02b35997d1a044dd11a164965228801e4ec6809693e23e9426", port: 7997, readyPath: "/health"},

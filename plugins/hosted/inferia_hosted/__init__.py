@@ -26,6 +26,7 @@ class HostedExtension:
         async def lifespan(application):
             async with original(application) as state:
                 application.state.hosted_public_origin = reporting.public_origin()
+                application.state.hosted_support_email = config.support_email()
                 try:
                     application.state.hosted_models = proxy.load_models()
                 except Exception:
@@ -58,6 +59,10 @@ class HostedExtension:
                 ),
             })
 
+        @app.get("/hosted/logo.svg", include_in_schema=False)
+        async def logo():
+            return FileResponse(assets / "logo.svg", media_type="image/svg+xml")
+
         @app.get("/hosted/app.js", include_in_schema=False)
         async def javascript():
             return FileResponse(assets / "app.js", media_type="text/javascript")
@@ -69,7 +74,8 @@ class HostedExtension:
         # Only these exact paths use customer credentials or public assets.
         # The admin subrouter stays behind operator JWT auth and superadmin checks.
         app.state.extension_public_routes = getattr(app.state, "extension_public_routes", set()) | {
-            ("GET", "/hosted/"), ("GET", "/hosted/app.js"), ("GET", "/hosted/style.css"),
+            ("GET", "/hosted/"), ("GET", "/hosted/logo.svg"),
+            ("GET", "/hosted/app.js"), ("GET", "/hosted/style.css"),
             ("GET", "/hosted/catalog"), ("GET", "/hosted/v1/models"),
             ("POST", "/hosted/v1/chat/completions"), ("POST", "/hosted/signup"),
             ("POST", "/hosted/login"), ("POST", "/hosted/logout"),

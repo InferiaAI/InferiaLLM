@@ -211,14 +211,26 @@ async def logout(request: Request):
 
 @router.get("/account")
 async def account(request: Request):
-    async with ledger.pool().acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
+    session = _session(request)
+    async with (
+        ledger.pool().acquire(timeout=3) as conn,
+        conn.transaction(isolation="repeatable_read", readonly=True),
+    ):
         row = await conn.fetchrow(
-            f"SELECT {_DETAILS} FROM inferia_hosted.accounts WHERE {_SESSION}", _session(request),
+            f"SELECT {_DETAILS} FROM inferia_hosted.accounts WHERE {_SESSION}", session,
         )
         result = _require_session(row)
         result["recent_requests"] = [dict(item) for item in await conn.fetch(
-            """SELECT request_id, model, charge_micros, input_tokens, output_tokens, created_at
-               FROM inferia_hosted.requests WHERE account_id=$1 ORDER BY created_at DESC LIMIT 10""",
+            """SELECT request_id, model, reserved_micros, charge_micros, input_tokens,
+                      output_tokens, created_at, settled_at
+               FROM inferia_hosted.requests WHERE account_id=$1
+               ORDER BY created_at DESC, request_id DESC LIMIT 10""",
+            result["account_id"],
+        )]
+        result["credit_grants"] = [dict(item) for item in await conn.fetch(
+            """SELECT created_at, amount_micros
+               FROM inferia_hosted.grants WHERE account_id=$1
+               ORDER BY created_at DESC, amount_micros DESC LIMIT 10""",
             result["account_id"],
         )]
     return result

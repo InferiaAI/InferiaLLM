@@ -65,8 +65,9 @@ class Envelope(BaseModel):
 
 
 class HelloBody(BaseModel):
-    server_time: datetime
+    server_time: datetime | None = None
     channel_id: str
+    deployment_states: dict[str, str] | None = None
 
 
 class HeartbeatEvent(BaseModel):

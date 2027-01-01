@@ -83,13 +83,27 @@ describe("deployment navigation", () => {
     expect(screen.queryByRole("link", { name: /model cache/i })).not.toBeInTheDocument();
   });
 
-  it("shows the model cache only under Administration for the superadmin", () => {
+  it("puts setup and distribution first and internal tools last for a superadmin", () => {
     isSuperadmin = true;
     renderRoute("/dashboard");
-    const admin = within(screen.getByRole("navigation", { name: "Settings navigation" }));
-    expect(admin.getByRole("link", { name: "Model cache" })).toHaveAttribute("href", "/dashboard/models");
+    const internal = screen.getByRole("navigation", { name: "Internal navigation" });
+    expect(screen.getAllByRole("navigation").at(-1)).toBe(internal);
+    expect(within(internal).getByRole("link", { name: "Model cache" })).toHaveAttribute("href", "/dashboard/models");
+    expect(within(internal).getByRole("link", { name: "Capacity planner" })).toHaveAttribute("href", "/dashboard/capacity");
     const workspace = within(screen.getByRole("navigation", { name: "Primary navigation" }));
+    expect(workspace.getAllByRole("link").map(link => link.textContent)).toEqual(["Compute pools", "Deployments", "Usage", "Distribution"]);
     expect(workspace.queryByRole("link", { name: /models|cache/i })).not.toBeInTheDocument();
+  });
+
+  it("keeps the menu accessible on small screens and closes it with Escape", () => {
+    renderRoute("/dashboard");
+    const button = screen.getByRole("button", { name: "Open navigation menu" });
+    expect(button).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(button);
+    expect(button).toHaveAttribute("aria-expanded", "true");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(button).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("link", { name: "Distribution" })).not.toBeInTheDocument();
   });
 
   it("retries a status failure without falling back to partial deployment rows", async () => {
@@ -159,6 +173,13 @@ describe("deployment navigation", () => {
     });
     renderRoute("/dashboard/deployments/second");
     expect(await screen.findByRole("button", { name: "Terminal Logs" })).toBeInTheDocument();
+  });
+
+  it("does not present the saved replica count as the live count for autoscaled deployments", async () => {
+    get.mockResolvedValueOnce({ data: { ...deployment, replicas: 1, auto_replica_enabled: true } });
+    renderRoute("/dashboard/deployments/second");
+    expect(await screen.findByText("Autoscaled")).toBeInTheDocument();
+    expect(screen.queryByText("1")).not.toBeInTheDocument();
   });
 
   it("renders the registered provider and replica count, then opens that deployment in Sandbox", async () => {

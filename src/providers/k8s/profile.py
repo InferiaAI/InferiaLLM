@@ -22,6 +22,7 @@ class VllmProfile(BaseModel):
     )
     node_selector: dict[str, str] = Field(default_factory=dict)
     storage_class: str | None = Field(default=None, min_length=1)
+    model_cache_gib: int | None = Field(default=None, ge=1, le=16384)
     min_replicas: int = Field(default=1, ge=1, le=50)
     max_replicas: int = Field(default=3, ge=1, le=50)
     scale_down_seconds: int = Field(default=300, ge=0, le=3600)

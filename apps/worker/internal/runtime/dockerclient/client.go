@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"strconv"
+	"strings"
 
 	"github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
@@ -19,6 +21,7 @@ import (
 type Client interface {
 	Ping(ctx context.Context) error
 	EnsureNetwork(ctx context.Context, name string) error
+	UsesModelNetwork() bool
 	// Pull fetches the image. onProgress, when non-nil, receives throttled
 	// human-readable progress lines (e.g. "Pulling image… 42% (14.7 GB / 35.0 GB)")
 	// so callers can surface pull progress as logs. Pass nil to ignore progress.
@@ -29,21 +32,23 @@ type Client interface {
 	Start(ctx context.Context, containerID string) error
 	Stop(ctx context.Context, containerID string, timeoutSeconds int) error
 	Remove(ctx context.Context, containerID string) error
-	// RemoveByName force-removes a container identified by NAME (not ID). A
-	// missing container is a no-op (returns nil). Used to clear a stale
-	// container occupying a deployment's fixed name before (re)creating it, so
-	// a load is idempotent across orphaned prior attempts.
-	RemoveByName(ctx context.Context, name string) error
+	// Clear a previous attempt only after verifying ownership.
+	RemoveByName(ctx context.Context, name, workerID, deploymentID string) error
+	ListManaged(ctx context.Context, workerID string) ([]*Inspect, error)
 	Inspect(ctx context.Context, containerID string) (*Inspect, error)
 	Logs(ctx context.Context, containerID string, lines int) ([]byte, error)
 }
 
 // Inspect is the subset of container state we read.
 type Inspect struct {
-	ID       string
-	Running  bool
-	ExitCode int
-	Status   string // running | exited | created | dead
+	Name, Image             string
+	Labels                  map[string]string
+	HostPort, ContainerPort int
+	StopTimeoutSeconds      int
+	ID                      string
+	Running                 bool
+	ExitCode                int
+	Status                  string // running | exited | created | dead
 }
 
 // NewEngine returns a Client backed by the real Docker SDK.
@@ -66,8 +71,16 @@ type RawAccessor interface {
 	Raw() *client.Client
 }
 
+func (i *Inspect) OwnedBy(workerID, deploymentID string) bool {
+	return workerID != "" && deploymentID != "" &&
+		i.Labels["inferia.managed_by"] == "inferia-worker" &&
+		i.Labels["inferia.worker"] == workerID &&
+		i.Labels["inferia.deployment_id"] == deploymentID
+}
+
 type dockerEngine struct {
-	cli *client.Client
+	usesModelNetwork bool
+	cli              *client.Client
 }
 
 func (e *dockerEngine) Ping(ctx context.Context) error {
@@ -107,16 +120,20 @@ func (e *dockerEngine) EnsureNetwork(ctx context.Context, name string) error {
 	if ierr != nil || info.Container.NetworkSettings == nil {
 		return nil // not running as a container, or short-id mismatch
 	}
-	if _, attached := info.Container.NetworkSettings.Networks[name]; attached {
+	if info.Container.HostConfig != nil && info.Container.HostConfig.NetworkMode == "host" {
 		return nil
 	}
-	if _, cerr := e.cli.NetworkConnect(ctx, name, client.NetworkConnectOptions{Container: info.Container.ID}); cerr != nil {
-		// Don't fail boot — operator can always attach manually if this
-		// fails on their host.
-		return nil
+	if _, attached := info.Container.NetworkSettings.Networks[name]; !attached {
+		if _, err := e.cli.NetworkConnect(ctx, name, client.NetworkConnectOptions{Container: info.Container.ID}); err != nil {
+			return fmt.Errorf("attach worker to model network: %w", err)
+		}
 	}
+	e.usesModelNetwork = true
 	return nil
 }
+
+// A worker in a Compose network cannot reach the host's loopback bindings.
+func (e *dockerEngine) UsesModelNetwork() bool { return e.usesModelNetwork }
 
 func (e *dockerEngine) ImageExists(ctx context.Context, img string) (bool, error) {
 	_, err := e.cli.ImageInspect(ctx, img)
@@ -227,23 +244,57 @@ func (e *dockerEngine) Start(ctx context.Context, id string) error {
 
 func (e *dockerEngine) Stop(ctx context.Context, id string, timeoutSeconds int) error {
 	_, err := e.cli.ContainerStop(ctx, id, client.ContainerStopOptions{Timeout: &timeoutSeconds})
+	if errdefs.IsNotFound(err) {
+		return nil
+	}
 	return err
 }
 
 func (e *dockerEngine) Remove(ctx context.Context, id string) error {
 	_, err := e.cli.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true})
+	if errdefs.IsNotFound(err) {
+		return nil
+	}
 	return err
 }
 
-func (e *dockerEngine) RemoveByName(ctx context.Context, name string) error {
-	// ContainerRemove accepts a name or an ID. Force-remove so a created (not
-	// yet started) or running stale container is cleared in one call. A
-	// not-found error means there is nothing to clear — treat it as success.
-	_, err := e.cli.ContainerRemove(ctx, name, client.ContainerRemoveOptions{Force: true})
-	if err != nil && !errdefs.IsNotFound(err) {
+func (e *dockerEngine) RemoveByName(ctx context.Context, name, workerID, deploymentID string) error {
+	info, err := e.Inspect(ctx, name)
+	if errdefs.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	return nil
+	if !info.OwnedBy(workerID, deploymentID) {
+		return fmt.Errorf("container %q belongs to a different worker or deployment", name)
+	}
+	// Remove by immutable ID. The name can be reused after inspection.
+	return e.Remove(ctx, info.ID)
+}
+
+func (e *dockerEngine) ListManaged(ctx context.Context, workerID string) ([]*Inspect, error) {
+	result, err := e.cli.ContainerList(ctx, client.ContainerListOptions{
+		All:     true,
+		Filters: client.Filters{}.Add("label", "inferia.managed_by=inferia-worker", "inferia.worker="+workerID),
+	})
+	if err != nil {
+		return nil, err
+	}
+	var items []*Inspect
+	for _, summary := range result.Items {
+		info, err := e.Inspect(ctx, summary.ID)
+		if errdefs.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if info.OwnedBy(workerID, info.Labels["inferia.deployment_id"]) {
+			items = append(items, info)
+		}
+	}
+	return items, nil
 }
 
 func (e *dockerEngine) Inspect(ctx context.Context, id string) (*Inspect, error) {
@@ -255,12 +306,31 @@ func (e *dockerEngine) Inspect(ctx context.Context, id string) (*Inspect, error)
 	if state == nil {
 		return nil, fmt.Errorf("missing state in container inspection")
 	}
-	return &Inspect{
+	result := &Inspect{
+		Name:     strings.TrimPrefix(info.Container.Name, "/"),
 		ID:       info.Container.ID,
 		Running:  state.Running,
 		ExitCode: state.ExitCode,
 		Status:   string(state.Status),
-	}, nil
+	}
+	if c := info.Container.Config; c != nil {
+		result.Image = c.Image
+		result.Labels = c.Labels
+		if c.StopTimeout != nil {
+			result.StopTimeoutSeconds = *c.StopTimeout
+		}
+	}
+	// Use the immutable host configuration, including for exited containers.
+	// NetworkSettings only contains active bindings once Docker starts them.
+	if host := info.Container.HostConfig; host != nil && len(host.PortBindings) == 1 {
+		for port, binds := range host.PortBindings {
+			if len(binds) == 1 && binds[0].HostIP.String() == "127.0.0.1" && port.Proto() == network.TCP {
+				result.HostPort, _ = strconv.Atoi(binds[0].HostPort)
+				result.ContainerPort = int(port.Num())
+			}
+		}
+	}
+	return result, nil
 }
 
 func (e *dockerEngine) Logs(ctx context.Context, id string, lines int) ([]byte, error) {

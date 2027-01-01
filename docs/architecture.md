@@ -1,5 +1,11 @@
 # Architecture
 
+**Connect.** Administrators register a worker on each dedicated server, delegate placement to a Kubernetes namespace, or connect an existing model endpoint. Each site keeps its own credentials. A pool groups capacity. It does not reserve a GPU.
+
+**Deploy.** The controller checks a recipe against the pool and runs the approved version. On dedicated hosts the worker owns the containers. On Kubernetes the controller creates the workload, private service and optional scaling rules. An existing endpoint stays under its owner's control.
+
+**Serve.** Applications use a deployment key. An optional customer API checks account credit and maps a published model to its private deployment. The gateway handles streams, access and usage. Closing the console leaves the services running.
+
 ```mermaid
 flowchart LR
     Admin[Operator dashboard] --> API[Access and deployments]

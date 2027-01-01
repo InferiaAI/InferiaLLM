@@ -7,6 +7,8 @@ export interface Deployment {
   engine?: string;
   created_at?: string | null;
   state?: string;
+  replicas?: number;
+  auto_replica_enabled?: boolean;
   error_message?: string | null;
   pool_id?: string;
   is_external?: boolean;
@@ -25,6 +27,15 @@ export function isExternal(d: Deployment) {
 
 export function deploymentName(d: Deployment) {
   return d.model_name || `Deployment ${d.deployment_id.slice(0, 8)}`;
+}
+
+// The deployment record stores the configured count, not the live count
+// maintained by the cluster autoscaler.
+export function deploymentCapacity(d: Deployment) {
+  if (isExternal(d)) return "External endpoint";
+  if (d.auto_replica_enabled) return "Autoscaled";
+  if (d.replicas == null) return "—";
+  return d.replicas + (d.replicas === 1 ? " replica" : " replicas");
 }
 
 export function deploymentStatus(d: Deployment) {

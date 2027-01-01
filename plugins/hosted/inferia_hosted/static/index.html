@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
+  <link rel="icon" type="image/svg+xml" href="./logo.svg#mark">
   <title>Inference API · InferiaLLM</title>
   <link rel="stylesheet" href="./style.css">
   <script src="./app.js" defer></script>
@@ -11,14 +12,10 @@
 <body>
   <header>
     <div class="wrap bar">
-      <div class="brand">
-        <svg width="27" height="27" viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="3.3" stroke-linecap="butt" aria-hidden="true">
-          <path d="M3 12v5M8.5 7v14M14 3v22M19.5 7v14M25 12v5"/>
-        </svg>
-        <span>Inferia<span>LLM</span></span>
-      </div>
+      <img class="brand" src="./logo.svg" alt="InferiaLLM" width="148" height="38">
       <nav aria-label="Account">
         <a href="#models">Models &amp; pricing</a>
+        <a id="activity-link" href="#activity" hidden>Activity</a>
         <span id="email-label" hidden></span>
         <button id="logout" hidden>Sign out</button>
       </nav>
@@ -28,16 +25,10 @@
   <main class="wrap">
     <noscript>Enable JavaScript to use the portal.</noscript>
     <p id="notice" role="alert" hidden></p>
-
     <div id="welcome" class="split">
-      <section id="intro">
-        <h1>Inference API</h1>
-        <p class="lede">Use one key for all listed models in an OpenAI-compatible chat client.</p>
-      </section>
-
-      <form id="access" class="panel" method="post">
-        <h2 id="form-title">Sign in</h2>
-        <p id="form-help">Manage your API key, credit and usage.</p>
+      <form id="access" method="post">
+        <h1 id="form-title">Sign in</h1>
+        <p id="form-help"></p>
         <label for="email">Email address</label>
         <input id="email" name="email" type="email" autocomplete="username" required>
         <div id="invitation" hidden>
@@ -45,8 +36,11 @@
           <input id="invitation-token" type="password" autocomplete="one-time-code" spellcheck="false" maxlength="128" disabled>
         </div>
         <label for="password">Password</label>
-        <input id="password" name="password" type="password" autocomplete="current-password" aria-describedby="password-help" required>
-        <small id="password-help" hidden>12–72 bytes. Each English letter uses one byte.</small>
+        <div class="password">
+          <input id="password" name="password" type="password" autocomplete="current-password" aria-describedby="password-help" required>
+          <button type="button" id="reveal" aria-controls="password">Show</button>
+        </div>
+        <small id="password-help" hidden>Use at least 12 characters.</small>
         <p class="error" id="access-error" role="alert" hidden></p>
         <button class="primary" id="submit" type="submit" disabled>Sign in</button>
         <div class="switch" id="switch-row" hidden>
@@ -54,96 +48,117 @@
           <button type="button" class="link" id="switch">Create account</button>
         </div>
       </form>
+      <aside id="preview" aria-label="Getting started">
+        <h2>Inference API</h2>
+        <p>One key works with every model listed here.</p>
+        <ol>
+          <li><strong>Save your API key</strong><p>We show it once when you create your account.</p></li>
+          <li><strong>Check your credit</strong><p id="fund-help">Accounts start at $0. Ask your provider for prepaid credit before using paid models.</p></li>
+          <li><strong>Send a request</strong><p>Use the example below or connect an OpenAI-compatible app.</p></li>
+        </ol>
+        <a href="#models">Check the cost of a request ↓</a>
+      </aside>
     </div>
 
     <section id="account" hidden>
-      <div class="bar">
-        <h1 tabindex="-1">Your account</h1>
-        <button id="refresh">Refresh</button>
+      <div class="bar heading">
+        <div><h1 tabindex="-1">API overview</h1><p id="account-status" role="status"></p></div>
+        <div class="actions">
+          <button id="refresh">Refresh</button>
+          <button id="fund" class="primary">Add credit</button>
+        </div>
       </div>
-      <section class="panel" id="issued" hidden>
+      <section id="issued" hidden>
         <h2 tabindex="-1">Save your API key</h2>
-        <p>Shown once. Save it in a secret manager.</p>
+        <p>Copy it to a password manager now. You can’t view it again.</p>
         <div class="key-row">
           <code id="secret"></code>
           <button class="primary" data-copy="secret">Copy key</button>
           <button id="dismiss">I saved it</button>
         </div>
       </section>
-      <div class="panel">
-        <dl class="metrics">
-          <div><dt>Available credit</dt><dd id="available"></dd></div>
-          <div><dt>On hold</dt><dd id="held"></dd></div>
-          <div><dt>Total spent</dt><dd id="spent">—</dd></div>
-          <div><dt>Completed requests</dt><dd id="requests">—</dd></div>
-        </dl>
-        <div class="bar account-row">
-          <div>
-            <strong>Prepaid credit</strong>
-            <p>Send this ID to your administrator to add credit.</p>
-            <code id="account-id"></code>
-          </div>
-          <button data-copy="account-id">Copy ID</button>
-        </div>
-        <div class="bar account-row">
-          <div>
-            <strong>API key</strong>
-            <p id="prefix"></p>
-          </div>
-          <button id="replace">Replace key</button>
-        </div>
+      <dl class="metrics">
+        <div><dt>Available credit</dt><dd id="available">—</dd><small>Ready to spend</small></div>
+        <div><dt>Reserved</dt><dd id="held">—</dd><small>Awaiting final charges</small></div>
+        <div><dt>Total spent</dt><dd id="spent">—</dd><small>All settled charges</small></div>
+        <div><dt>Requests</dt><dd id="requests">—</dd><small>Settled to date</small></div>
+      </dl>
+      <div class="credentials">
+        <div><div><strong>API key</strong><code id="prefix"></code></div><button id="replace">Replace key</button></div>
+        <div><div><strong>API base URL</strong><code id="base-url"></code></div><button data-copy="base-url">Copy URL</button></div>
       </div>
-      <section class="section">
-        <h2>Recent requests</h2>
-        <p id="empty">Loading usage…</p>
-        <div class="table-wrap" tabindex="0" role="region" aria-label="Latest ten requests" id="history" hidden>
-          <table>
-            <thead>
-              <tr><th>Local time</th><th>Model</th><th>Input tokens</th><th>Output tokens</th><th>Cost</th></tr>
-            </thead>
-            <tbody id="usage"></tbody>
-          </table>
-        </div>
-      </section>
     </section>
 
     <section class="section" id="models">
       <div class="bar">
         <h2>Models &amp; pricing</h2>
-        <button id="reload" hidden>Reload catalog</button>
+        <button id="reload" hidden>Reload models</button>
       </div>
       <p id="catalog-status" role="status">Loading models…</p>
-      <div class="table-wrap" tabindex="0" role="region" aria-label="Model prices and limits" id="prices" hidden>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Model prices" id="prices" hidden>
         <table>
-          <thead>
-            <tr><th>Model</th><th>Input price</th><th>Output price</th><th>Max input</th><th>Max output</th></tr>
-          </thead>
+          <thead><tr><th>Model</th><th>Region</th><th>Input price</th><th>Output price</th><th>Max input</th><th>Max output</th></tr></thead>
           <tbody id="model-list"></tbody>
         </table>
       </div>
+      <div class="split" id="example" hidden>
+        <section>
+          <h2>Estimate a request</h2>
+          <label for="model">Model</label>
+          <select id="model"></select>
+          <div class="pair">
+            <div><label for="estimate-input">Input tokens</label><input id="estimate-input" type="number" min="1" step="1" required></div>
+            <div><label for="estimate-output">Output limit</label><input id="estimate-output" type="number" min="1" step="1" required></div>
+          </div>
+          <p id="estimate-error" role="alert" hidden></p>
+          <dl id="quote" aria-live="polite">
+            <div><dt>Estimated cost</dt><dd id="estimated-cost"></dd></div>
+            <div><dt>Credit needed to start</dt><dd id="required-credit"></dd></div>
+          </dl>
+          <p id="afford" role="status" hidden></p>
+          <small>Input includes your prompt and message formatting. The estimate assumes a full reply. We reserve the full input budget plus your reply limit, then charge for tokens used and release the rest.</small>
+        </section>
+        <section>
+          <h2>Send a request</h2>
+          <p>Set <code>INFERIA_API_KEY</code> on your server. Keep the key out of browser code and public repositories.</p>
+          <div class="terminal">
+            <div class="bar">
+              <div class="actions" role="group" aria-label="Example language">
+                <button id="curl" aria-pressed="true">cURL</button>
+                <button id="python" aria-pressed="false">Python</button>
+              </div>
+              <button data-copy="command">Copy code</button>
+            </div>
+            <pre id="command" tabindex="0"></pre>
+          </div>
+          <button id="test" class="primary" hidden>Test a request</button>
+        </section>
+      </div>
     </section>
 
-    <section id="example" hidden>
-      <div class="bar">
-        <label for="model">Example request</label>
-        <span class="model-select">
-          <select id="model" aria-label="Model for example request"></select>
-          <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="16" height="16"
-               fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="m6 9 6 6 6-6"/>
-          </svg>
-        </span>
+    <section class="section" id="activity" hidden>
+      <h2>Recent requests</h2>
+      <p id="empty" role="status">Loading activity…</p>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Latest ten requests" id="history" hidden>
+        <table>
+          <thead><tr><th>Local time</th><th>Model</th><th>Input tokens</th><th>Output tokens</th><th>Amount</th><th>Request ID</th></tr></thead>
+          <tbody id="usage"></tbody>
+        </table>
       </div>
-      <div class="terminal">
-        <div class="bar">
-          <span>cURL</span>
-          <button data-copy="command">Copy command</button>
-        </div>
-        <pre id="command" tabindex="0"></pre>
+      <h2>Credit history</h2>
+      <p id="empty-grants">No credit added yet.</p>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Latest ten credits" id="credits" hidden>
+        <table><thead><tr><th>Local time</th><th>Credit added</th></tr></thead><tbody id="grants"></tbody></table>
       </div>
-      <small>Set <code>INFERIA_API_KEY</code> in your shell. Requests use prepaid credit.</small>
     </section>
 
+    <dialog id="funding" aria-labelledby="fund-title">
+      <h2 id="fund-title">Add credit</h2>
+      <p>Send your account ID and the amount in USD to <span id="provider">your provider</span>. Never share your password or API key.</p>
+      <code id="account-id"></code>
+      <p>After your provider confirms the credit, refresh your balance. New credits appear in Credit history.</p>
+      <div class="actions"><button id="done-funding">Close</button><button class="primary" data-copy="account-id">Copy account ID</button></div>
+    </dialog>
     <dialog id="confirm" aria-labelledby="dialog-title" aria-describedby="dialog-text">
       <h2 id="dialog-title">Replace API key?</h2>
       <p id="dialog-text">The old key stops working immediately. Update your apps with the new key.</p>
@@ -151,6 +166,17 @@
         <button id="cancel" autofocus>Cancel</button>
         <button id="rotate" class="primary">Replace key</button>
       </div>
+    </dialog>
+    <dialog id="trial" aria-labelledby="trial-title">
+      <form method="post" id="trial-form">
+        <h2 id="trial-title">Test a request</h2>
+        <p id="trial-cost"></p>
+        <label for="trial-key">API key</label>
+        <input type="password" id="trial-key" autocomplete="off" spellcheck="false" required>
+        <small>Used for this request only. The key won’t be saved.</small>
+        <p id="trial-result" role="status" hidden></p>
+        <div class="actions"><button id="close-trial" type="button">Close</button><button class="primary" id="send">Send “Hello!”</button></div>
+      </form>
     </dialog>
     <div id="feedback" role="status"></div>
   </main>

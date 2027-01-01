@@ -81,28 +81,30 @@ class TestTheUsageChunkIsDropped:
         ) == "data: [DONE]"
 
 
+@pytest.mark.asyncio
 class TestTheNumbersStillArrive:
     """Dropping the chunk must not drop the counts it carried."""
 
-    def test_usage_is_read_from_the_raw_chunk(self):
-        """`_parse_usage` runs on the bytes, before any line is dropped."""
-        tracker = {"prompt_tokens": 10, "completion_tokens": 0}
-        payload = (_line(_usage_chunk(35, 86)) + "\n\n").encode("utf-8")
+    @pytest.mark.parametrize("space", ["", " "])
+    async def test_hidden_usage_overrides_estimate(self, space):
+        tracker = {"prompt_tokens": 10, "completion_tokens": 7}
+        payload = f"data:{space}{json.dumps(_usage_chunk())}\n\n".encode()
 
-        StreamProcessor._parse_usage(payload, tracker, "")
+        async def upstream():
+            yield payload[:20]
+            yield payload[20:]
+            yield b"data: [DONE]\n\n"
 
+        stream = StreamProcessor.process_stream(
+            upstream(), 0.0, tracker, rewrite_model="dep-1", drop_usage_chunk=True
+        )
+        body = b"".join([chunk async for chunk in stream])
+
+        assert body.strip() == b"data: [DONE]"
+        assert tracker["_provider_usage_seen"] is True
         assert tracker["prompt_tokens"] == 35
         assert tracker["completion_tokens"] == 86
-
-    def test_upstream_overrides_the_estimate(self):
-        """The estimate is a placeholder; the engine's number replaces it."""
-        tracker = {"prompt_tokens": 10, "completion_tokens": 7}
-        payload = (_line(_usage_chunk(35, 86)) + "\n\n").encode("utf-8")
-
-        StreamProcessor._parse_usage(payload, tracker, "")
-
-        assert tracker["_provider_usage_seen"] is True
-        assert tracker["prompt_tokens"] != 10
+        assert tracker.get("ttft_ms") is None
 
 
 @pytest.mark.asyncio

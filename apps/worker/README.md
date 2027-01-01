@@ -29,13 +29,23 @@ The default Compose bundle uses this local image and disables pulling it. If you
 
 The worker exchanges the single-use token for a credential stored in the `worker-state` volume. Keep that volume across restarts. A new host or an empty volume requires a fresh bootstrap token. Never share a worker volume across hosts.
 
+## What survives a restart
+
+Closing your terminal or the dashboard leaves the worker running. Enable Docker at boot, keep the worker’s `restart: unless-stopped` setting, and preserve its volume, pool ID, node name and model containers. Keep the control plane and its database available. Use **Deployments** to retire a model before taking a host out of service.
+
+- **Control plane restarts.** The worker keeps serving loaded models. When it reconnects, the control plane confirms which deployments still belong to that host. The worker withdraws and removes its own containers for assignments that ended while disconnected.
+- **Worker or GPU host restarts.** The worker finds containers it created, waits for the control plane to confirm each assignment, starts stopped containers as needed and checks the model before routing requests. A model can take minutes to load even when the worker itself is ready. Requests to unavailable models return HTTP 503 with a retry interval.
+- **Missing model or failed check.** Inspect `docker compose logs --tail=100 worker` and the model logs in **Deployments**. Correct the failure, restart the worker to retry and send a test request through the gateway. A deleted container needs a fresh deployment.
+
+Upgrade the control plane first. Older model containers lack worker ownership labels and are left alone. Drain and retire those deployments through the old worker, then deploy them again after upgrading. Test this on one host before rolling out to the rest of the pool.
+
 ## Use preloaded engine images
 
 For a restricted site, preload each approved engine image on the worker host. Use a connected staging host or a trusted registry mirror and verify the exact reference with `docker image inspect`. In the worker bundle’s `.env`, set `INFERIA_ENGINE_PULL_POLICY=never` to fail immediately when an image is missing. The default `missing` permits a pull. This setting is independent of the worker image policy.
 
 Override a recipe with an immutable reference such as `registry.example.com/engines/vllm@sha256:<64 hex digits>`. Supported variables are `INFERIA_IMAGE_VLLM`, `INFERIA_IMAGE_VLLM_OMNI`, `INFERIA_IMAGE_OLLAMA`, `INFERIA_IMAGE_INFINITY`, `INFERIA_IMAGE_TRITON` and `INFERIA_IMAGE_INFERIA_DIFFUSION`. The legacy diffusion recipe requires a compatible site-supplied image. Recreate the worker after changing these settings. Stage model weights separately and test a cold start with external access blocked.
 
-The [worker registry](internal/runtime/recipes/recipes.go) pins Ollama 0.40.26 and Infinity 0.0.80 by multi-architecture digest. Use the full image references from the registry when staging either engine.
+The [worker registry](internal/runtime/recipes/recipes.go) pins vLLM 0.22.1, Ollama 0.40.26 and Infinity 0.0.80 by multi-architecture digest. Use the full image references from the registry when staging these engines.
 
 Triton is disabled until you set `INFERIA_IMAGE_TRITON` to a pinned image containing your model repository at `/models`. The worker starts `tritonserver --model-repository=/models` without mounting or downloading model files. An example site Dockerfile follows.
 

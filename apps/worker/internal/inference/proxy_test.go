@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/InferiaAI/InferiaLLM/apps/worker/internal/metrics"
 	"github.com/gofiber/fiber/v2"
 )
 
@@ -33,6 +34,9 @@ func TestProxy_HappyPath(t *testing.T) {
 		if r.URL.Path != "/v1/chat/completions" {
 			http.Error(w, "wrong path", 404)
 			return
+		}
+		if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" || r.Header.Get("X-API-Key") != "" {
+			t.Error("worker credential forwarded to model")
 		}
 		if r.Header.Get("X-User-Hdr") != "kept" {
 			http.Error(w, "header missing", 400)
@@ -58,6 +62,9 @@ func TestProxy_HappyPath(t *testing.T) {
 	req := httptest.NewRequest("POST", "/v1/chat/completions",
 		strings.NewReader(`{"model":"m"}`))
 	req.Header.Set("X-User-Hdr", "kept")
+	req.Header.Set("Authorization", "Bearer worker-secret")
+	req.Header.Set("Cookie", "session=secret")
+	req.Header.Set("X-API-Key", "secret")
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := app.Test(req, 5000)
 	if err != nil {
@@ -110,7 +117,9 @@ func TestProxy_PassesThroughSSEStream(t *testing.T) {
 
 	rt := &fakeRuntime{endpoints: map[string]string{"dep-1": up.URL}}
 	app := fiber.New()
+	collector := metrics.NewCollector()
 	app.Use(NewProxy(Config{
+		Metrics: collector,
 		Runtime: rt,
 		Resolver: PathResolver{
 			Resolver: func(c *fiber.Ctx) string { return "dep-1" },
@@ -127,6 +136,10 @@ func TestProxy_PassesThroughSSEStream(t *testing.T) {
 		t.Errorf("ct: %q", resp.Header.Get("Content-Type"))
 	}
 	body, _ := io.ReadAll(resp.Body)
+	samples := collector.Snapshot(nil)
+	if len(samples) != 1 || samples[0].RequestsTotal != 1 || samples[0].ActiveRequests != 0 || samples[0].RequestLatencyP50Ms < 10 {
+		t.Fatalf("stream metrics stopped at headers: %+v", samples)
+	}
 	for i := 0; i < 3; i++ {
 		want := fmt.Sprintf("chunk-%d", i)
 		if !strings.Contains(string(body), want) {

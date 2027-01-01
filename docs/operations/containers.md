@@ -116,7 +116,7 @@ To use Envoy for worker requests, set `COMPOSE_PROFILES=envoy` and `ENVOY_URL=ht
 
 ## Qwen4 on a single host
 
-The [Qwen4 quick start](../../README.md#deploy-qwen4-on-one-gpu) adds a separate [vLLM server](../../deploy/compose.qwen4.yaml) to a Compose installation. It uses the [H200 text example](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B?hardware=h200&variant=bf16&features=text_only&frontend=python) with short answers enabled. Only the app joins the model network. Leave `EXTERNAL_PROXY_URL` empty. This server uses the GPU directly. Do not also assign that GPU to a worker.
+The [Qwen4 quick start](qwen4.md) adds a separate [vLLM server](../../deploy/compose.qwen4.yaml) to a Compose installation. It uses the [H200 text example](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B?hardware=h200&variant=bf16&features=text_only&frontend=python) with short answers enabled. Only the app joins the model network. Leave `EXTERNAL_PROXY_URL` empty. This server uses the GPU directly. Do not also assign that GPU to a worker.
 
 The model server has no login. The example allows the host name `qwen4` for the whole installation. Use it only where the people who can register endpoints are trusted. For a shared service, [use an authenticated HTTPS endpoint](gateway-routing.md) and limit who can reach it.
 

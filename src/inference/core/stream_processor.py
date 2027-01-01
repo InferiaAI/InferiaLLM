@@ -70,11 +70,13 @@ class StreamProcessor:
 
         lines = []
         for ev in events:
-            # Count translated usage before hiding an unrequested usage frame.
-            if translating and observe:
+            # Account once, after translation and before hiding a usage frame.
+            if observe:
                 observe(ev)
             if drop_usage_only and ev.get("usage") and not ev.get("choices"):
                 continue
+            if model is None and adapter is None:
+                return line
             if model is not None and "model" in ev:
                 ev["model"] = model
             lines.append("data: " + json.dumps(ev, separators=(",", ":")))
@@ -129,8 +131,8 @@ class StreamProcessor:
                 produces is still recorded, but the chunk carrying it is not
                 forwarded, because the client did not ask for it.
         """
-        buffer = ""
         pending = ""
+        passthrough = rewrite_model is None and adapter is None
         # One per stream. Adapters are shared singletons, so a translator that
         # needs to remember anything between events keeps it here.
         translating = adapter is not None and not getattr(
@@ -141,7 +143,11 @@ class StreamProcessor:
         }
 
         def observe(event):
-            if "error" in event and error_sink is not None and not error_sink:
+            if (
+                error_sink is not None
+                and not error_sink
+                and (event.get("error") is not None or event.get("object") == "error")
+            ):
                 error_sink.update(status_code=502, message="Upstream generation failed")
             if (
                 StreamProcessor._record_usage(event, usage_tracker)
@@ -181,37 +187,18 @@ class StreamProcessor:
 
         try:
             async for chunk in stream_generator:
-                # Native provider streams are counted after translation.
-                if not translating:
-                    has_content, buffer = StreamProcessor._parse_usage(
-                        chunk, usage_tracker, buffer
-                    )
-                    if has_content and usage_tracker.get("ttft_ms") is None:
-                        usage_tracker["ttft_ms"] = int(
-                            (time.time() - start_time) * 1000
-                        )
-
-                if rewrite_model is None and adapter is None:
-                    yield chunk
-                    continue
-
+                # Forwarding and accounting share a single incremental decoder.
+                # A content token can span chunks, even inside one UTF-8 character.
                 text = decoder.decode(chunk) if isinstance(chunk, bytes) else str(chunk)
                 out = _framed(text)
-                if out:
+                if passthrough:
+                    yield chunk
+                elif out:
                     yield out.encode("utf-8")
 
-            # Parse any trailing partial line.
-            if buffer:
-                has_content, _ = StreamProcessor._parse_usage(
-                    b"", usage_tracker, buffer, flush=True
-                )
-                if has_content and usage_tracker.get("ttft_ms") is None:
-                    usage_tracker["ttft_ms"] = int((time.time() - start_time) * 1000)
-
-            if rewrite_model is not None or adapter is not None:
-                out = _framed(decoder.decode(b"", final=True), flush=True)
-                if out:
-                    yield out.encode("utf-8")
+            out = _framed(decoder.decode(b"", final=True), flush=True)
+            if out and not passthrough:
+                yield out.encode("utf-8")
 
             if translating:
                 for event in adapter.finalize_stream(stream_state):
@@ -221,57 +208,6 @@ class StreamProcessor:
         except Exception as e:
             logger.error(f"Stream processing error: {e}")
             raise e
-
-    @staticmethod
-    def _parse_usage(
-        chunk: bytes,
-        usage_tracker: Dict[str, Any],
-        buffer: str,
-        flush: bool = False,
-    ) -> tuple[bool, str]:
-        """
-        Attempts to parse OpenAI-style usage from chunks.
-        Updates usage_tracker in-place and returns:
-        (has_content_in_this_chunk, remaining_partial_buffer)
-        """
-        has_content = False
-        try:
-            chunk_str = (
-                chunk.decode("utf-8", errors="ignore")
-                if isinstance(chunk, bytes)
-                else str(chunk)
-            )
-            data = f"{buffer}{chunk_str}"
-
-            if flush:
-                lines = data.split("\n")
-                remaining = ""
-            else:
-                lines = data.split("\n")
-                remaining = lines.pop() if lines else data
-
-            for line in lines:
-                line = line.rstrip("\r")
-                if not line.startswith("data: "):
-                    continue
-
-                payload = line[6:].strip()
-                if not payload or payload == "[DONE]":
-                    continue
-
-                try:
-                    event = json.loads(payload)
-                except json.JSONDecodeError:
-                    continue
-
-                if isinstance(event, dict) and StreamProcessor._record_usage(
-                    event, usage_tracker
-                ):
-                    has_content = True
-
-            return has_content, remaining
-        except Exception:
-            return has_content, buffer
 
     @staticmethod
     def _record_usage(event: dict, usage_tracker: dict) -> bool:

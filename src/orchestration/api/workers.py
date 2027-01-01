@@ -26,6 +26,7 @@ from orchestration.workers.worker_controller.protocol import (
     CommandResultBody,
     Envelope,
     HeartbeatBody,
+    HelloBody,
     LogsEndBody,
     LogsLineBody,
     RegisterRequest,
@@ -249,29 +250,43 @@ async def worker_channel(
         await ws.close(code=1008, reason="node revoked")
         return
 
+    # Read the assignment before making this socket addressable. An explicit
+    # empty map means nothing is assigned. Never send one on a failed read.
+    deployment_states = None
+    db = getattr(ws.app.state, "pool", None)
+    if db is not None:
+        try:
+            async with db.acquire() as conn:
+                rows = await conn.fetch(
+                    """
+                    SELECT deployment_id, state FROM model_deployments
+                     WHERE target_node_id = $1 AND pool_id = $2
+                       AND state IN ('RUNNING', 'DEPLOYING')
+                    """,
+                    uuid.UUID(claims.sub), uuid.UUID(claims.pool_id),
+                )
+            deployment_states = {
+                str(row["deployment_id"]): row["state"] for row in rows
+            }
+        except Exception:
+            logger.exception("Cannot read assignments for worker %s", claims.sub)
+            await ws.close(code=1013, reason="assignments unavailable")
+            return
+
     await ws.accept()
-    await inventory.mark_ready_worker(node_id=claims.sub)
-
     conn = WorkerConn(ws=_FastAPIWSAdapter(ws), pool_id=claims.pool_id)
-    await registry.attach(claims.sub, conn)
-
-    # The worker's control channel is now live and reachable, so the
-    # DeploymentLinker can actually send LoadModel. Fire it HERE (not at HTTP
-    # /register, which races the channel — see register_worker). Run it as a
-    # background task: on_worker_ready awaits the LoadModel CommandResult,
-    # which is delivered by the read loop BELOW (deliver_command_result) — so
-    # it must run concurrently, not block the loop.
-    _fire_linker_on_channel_ready(ws, claims.sub)
-
-    # Send Hello.
     try:
+        hello = HelloBody(channel_id=str(uuid.uuid4()), deployment_states=deployment_states)
         await ws.send_json(
             Envelope(
-                type="Hello",
-                id=str(uuid.uuid4()),
-                body={"channel_id": str(uuid.uuid4())},
+                type="Hello", id=str(uuid.uuid4()), body=hello.model_dump(exclude_none=True),
             ).model_dump()
         )
+        await registry.attach(claims.sub, conn)
+        await inventory.mark_ready_worker(node_id=claims.sub)
+        # The linker sends LoadModel and needs the read loop to deliver its
+        # result, so schedule it only once Hello is sent and the worker attached.
+        _fire_linker_on_channel_ready(ws, claims.sub)
 
         # Read loop: route Heartbeat / CommandResult / shell+logs stream
         # frames into the registry + inventory. The control plane sends
@@ -294,7 +309,7 @@ async def worker_channel(
                     node_id=claims.sub,
                     used=hb.used,
                     loaded_models=hb.loaded_models,
-                    deploy_metrics=[m.model_dump() for m in hb.deploy_metrics],
+                    deploy_metrics=[m.model_dump(by_alias=True, exclude_none=True) for m in hb.deploy_metrics],
                     gpu_inventory=[card.model_dump() for card in cards],
                 )
                 # Buffer the structured telemetry sample for the dashboard

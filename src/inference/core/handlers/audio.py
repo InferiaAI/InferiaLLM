@@ -121,20 +121,17 @@ class AudioHandler:
         Pipeline.resolve_provider(ctx, default_engine=DEFAULT_ENGINE)
 
         status_code = 200
-        error_message = None
         try:
             return await send(ctx)
         except HTTPException as e:
             status_code = e.status_code
-            error_message = str(e.detail)
             raise
-        except Exception as e:
+        except Exception:
             status_code = 500
-            error_message = str(e)
             raise
         finally:
-            background_tasks.add_task(
-                RequestLogger.log,
+            await RequestLogger.log_response(
+                background_tasks,
                 deployment_id=ctx.deployment_id,
                 user_id=ctx.user_context_id,
                 org_id=ctx.org_id,
@@ -146,5 +143,4 @@ class AudioHandler:
                 log_payloads=ctx.log_payloads,
                 ip_address=ip_address,
                 status_code=status_code,
-                error_message=error_message,
             )

@@ -17,14 +17,6 @@ vi.mock("@/services/insightsService", () => ({
   },
 }));
 
-// The charts are lazy and need a real layout; they are not under test here.
-vi.mock("@/components/insights/InsightsCharts", () => ({
-  RequestVolumeChart: () => null,
-  TokenUsageChart: () => null,
-  ModelDistributionChart: () => null,
-  TrafficByIpChart: () => null,
-}));
-
 import { insightsService } from "@/services/insightsService";
 import Insights from "./Insights";
 
@@ -200,6 +192,61 @@ describe("Insights IP privacy", () => {
 });
 
 describe("Stream measurements", () => {
+  it("keeps model filters visible across reports and excludes them after switching tasks", async () => {
+    service.getFilters.mockResolvedValue({ models: ["qwen/test", "other"], deployments: [] });
+    renderPage("/dashboard/insights?model=qwen%2Ftest&timePreset=15m&deploymentType=all");
+    await screen.findByTitle(REQUEST_ID);
+    expect(screen.getByLabelText("Model")).toHaveValue("qwen/test");
+    const params = service.getSummary.mock.calls[0][0];
+    expect(params.model).toBe("qwen/test");
+    expect(params.deployment_type).toBe("all");
+    expect(service.getTopModels).not.toHaveBeenCalled();
+    expect(Date.parse(params.end_time) - Date.parse(params.start_time)).toBe(900_000);
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "other" } });
+    await waitFor(() => expect(service.getLogs).toHaveBeenLastCalledWith(expect.objectContaining({ model: "other", offset: 0 }), expect.any(AbortSignal)));
+    expect(screen.getByTestId("search")).toHaveTextContent("model=other");
+    fireEvent.click(screen.getByRole("button", { name: "Embeddings" }));
+    await waitFor(() => expect(service.getSummary).toHaveBeenLastCalledWith(expect.objectContaining({ model: undefined, deployment_type: "embedding" }), expect.any(AbortSignal)));
+    expect(screen.getByTestId("search")).not.toHaveTextContent("model=");
+  });
+
+  it("bases each model share on all recorded requests and keeps a rare failure visible", async () => {
+    const current = await insightsService.getSummary({ start_time: "", end_time: "" });
+    service.getSummary.mockResolvedValueOnce({
+      ...current, totals: { ...current.totals, requests: 1_000_000, successful_requests: 999_999, failed_requests: 1 },
+    });
+    service.getTopModels.mockResolvedValueOnce({
+      items: [{ model: "test-model", requests: 123_456, total_tokens: 999_999, success_rate: 99 }],
+    });
+    renderPage();
+    const row = (await screen.findByText("test-model")).closest("tr")!;
+    expect(within(row).getByText("12.346%")).toBeInTheDocument();
+    expect(screen.getByText(">99.999%")).toBeInTheDocument();
+  });
+
+  it("rejects invalid custom ranges without falling back to another time period", async () => {
+    renderPage("/dashboard/insights?timePreset=custom&customStart=2026-06-01&customEnd=2026-01-01");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Choose a start before the end");
+    expect(service.getFilters).not.toHaveBeenCalled();
+    expect(service.getLogs).not.toHaveBeenCalled();
+    expect(service.getSummary).not.toHaveBeenCalled();
+  });
+
+  it("shows coverage, p95 timings, output rate and recorded failures together", async () => {
+    const current = await insightsService.getSummary({ start_time: "", end_time: "" });
+    service.getSummary.mockResolvedValueOnce({
+      ...current, ttft_ms: { avg: 20, samples: 2, p95: 35 },
+      totals: { ...current.totals, requests: 5, failed_requests: 3, streaming_requests: 4, rate_limited_requests: 2, server_errors: 1 },
+      throughput: { ...current.throughput, avg_decode_tokens_per_second: 40, decode_samples: 1, p95_tpot_ms: 25, tokens_per_second: 0.002 },
+    });
+    renderPage();
+    await screen.findByTitle(REQUEST_ID);
+    expect(screen.getByText("First token · p95 35 ms")).toBeInTheDocument();
+    expect(screen.getByText("Time per output token · p95 25 ms")).toBeInTheDocument();
+    expect(screen.getByText("Average over 2 of 4 streams")).toBeInTheDocument();
+    expect(screen.getByText(/<0.01 output tokens\/s overall/)).toBeInTheDocument();
+    expect(screen.getByText("3 failed · 2 rate limited · 1 server error")).toBeInTheDocument();
+  });
   it("separates time to first token, estimated output speed and the full request rate", async () => {
     const current = await insightsService.getSummary({ start_time: "", end_time: "" });
     service.getSummary.mockResolvedValueOnce({

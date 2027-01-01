@@ -178,7 +178,6 @@ async def test_summary_handles_mixed_latency_and_zero_defaults():
         completion_tokens=40,
         total_tokens=60,
         avg_latency_ms=140.5,
-        active_duration_ms=2000.0,
         avg_tokens_per_second=20.0,
     )
     db.execute.return_value = result
@@ -282,6 +281,7 @@ async def test_logs_pagination_and_limit_clamping(monkeypatch):
     logs_stmt = db.execute.call_args_list[1].args[0]
     assert "inference_logs.ip_address" in str(count_stmt)
     assert "inference_logs.ip_address" in str(logs_stmt)
+    assert "ORDER BY inference_logs.created_at DESC, inference_logs.id DESC" in str(logs_stmt)
 
     assert response.pagination.limit == 200
     assert response.pagination.offset == 10
@@ -422,6 +422,10 @@ async def test_filters_endpoint_returns_deployments_and_models(monkeypatch, enab
     assert response.ip_addresses == (["203.0.113.10", "203.0.113.11"] if enabled else [])
     assert db.execute.await_count == (3 if enabled else 2)
     assert response.status_options == ["all", "success", "error"]
+    for call in db.execute.await_args_list[1:]:
+        sql = str(call.args[0])
+        assert "inference_logs.created_at >=" in sql
+        assert "inference_logs.created_at < " in sql
 
 
 @pytest.mark.asyncio

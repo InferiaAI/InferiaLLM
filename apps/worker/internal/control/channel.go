@@ -30,6 +30,7 @@ type Channel struct {
 	Token             func() string // freshly fetched every connect attempt
 	HeartbeatInterval time.Duration
 	Dispatcher        Dispatcher
+	Reconcile         func(context.Context, map[string]string) // snapshot before the first command
 	DedupTTL          time.Duration
 	// Runtime holds cloud-env facts populated by main.go (via cloudenv.Detect).
 	// sendHello threads them into the outbound Hello frame so the CP can
@@ -173,6 +174,7 @@ func (ch *Channel) readLoop(ctx context.Context, conn *websocket.Conn) error {
 	// Bound that wait so an incomplete handshake triggers reconnection.
 	readCtx, cancelHello := context.WithTimeout(ctx, 15*time.Second)
 	defer cancelHello()
+	receivedHello := false
 	for {
 		_, data, err := conn.Read(readCtx)
 		if err != nil {
@@ -183,11 +185,18 @@ func (ch *Channel) readLoop(ctx context.Context, conn *websocket.Conn) error {
 			continue // skip malformed frames
 		}
 		if env.Type == MsgHello {
+			if receivedHello {
+				continue
+			}
 			var hello HelloBody
 			if err := remarshal(env.Body, &hello); err != nil || hello.ChannelID == "" {
 				return errors.New("channel: missing channel ID in Hello")
 			}
 			cancelHello()
+			receivedHello = true
+			if ch.Reconcile != nil && hello.DeploymentStates != nil {
+				ch.Reconcile(ctx, hello.DeploymentStates)
+			}
 			readCtx = ctx
 			ch.connMu.Lock()
 			if state := ch.connState; state != nil && state.conn == conn {
