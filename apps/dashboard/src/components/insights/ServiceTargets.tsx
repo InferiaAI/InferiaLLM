@@ -1,8 +1,8 @@
-import { share } from "./measurements";
+import { meetsTarget, share } from "./measurements";
 import type { InsightsSummaryResponse } from "@/services/insightsService";
 
 function Objective({ name, goal, good, count }: { name: string; goal: number; good: number; count: number }) {
-    const met = good * 100 >= goal * count;
+    const met = meetsTarget(good, count, goal);
     return (
         <div className="flex flex-wrap justify-between gap-2 py-3">
             <dt>{name} <span className="text-muted-foreground">· Target {goal}%</span></dt>

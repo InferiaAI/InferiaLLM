@@ -13,7 +13,7 @@ Start with the [32-GPU walkthrough](operations/fleet.md) if Kubernetes manages y
 | Publish a recipe | [Approval and rollout](operations/recipes.md) · [Measure performance](operations/tuning.md) · [Multi-model](operations/multi-model.md) |
 | Serve models | [Model and file support](operations/model-support.md) · [OCR and search](operations/documents.md) · [Workers](../apps/worker/README.md) · [vLLM on Kubernetes](operations/kubernetes.md) · [Routing](operations/gateway-routing.md) |
 | Plan and test capacity | [Sizing](operations/capacity.md) · [Load testing](operations/load-testing.md) |
-| Sell inference | [Customer and distributor accounts](operations/distribution.md) |
+| Sell inference | [Customer and distributor accounts](operations/distribution.md) · [Move traffic gradually](operations/rollouts.md) · [Resumable video](operations/video-jobs.md) |
 | Manage risk and changes | [Controls and evidence](operations/security.md) · [Upgrade and rollback](operations/platform.md#upgrade-and-rollback) · [Security reports](../SECURITY.md) |
 
 For background on older installations, see the [archived design notes](https://github.com/InferiaAI/InferiaLLM/tree/2f04b5801a49dd88e1d2488cadadf46b1040a7ab/docs).

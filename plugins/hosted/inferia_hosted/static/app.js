@@ -110,6 +110,19 @@ function serviceExample() {
     if (speech) lines.push("  --output reply.wav");
   }
   byId("service-command").textContent = lines.join(" \\\n");
+  const jobs = offer.task === "video" && offer.async_jobs === true;
+  byId("video-jobs").hidden = !jobs;
+  byId("video-jobs").open = false;
+  if (jobs) {
+    const endpoint = new URL("./v1/videos/jobs", location.href);
+    const shared = ["curl --fail-with-body --dump-header /dev/stderr " + quote(endpoint.href), lines[1]];
+    byId("video-submit").textContent = [
+      ...shared, '  -H "Idempotency-Key: ${VIDEO_REQUEST_ID:?Set VIDEO_REQUEST_ID}"', ...lines.slice(2),
+    ].join(" \\\n");
+    byId("video-result").textContent = [
+      ...shared, '  --get --data-urlencode "id=${VIDEO_JOB_ID:?Set VIDEO_JOB_ID}"',
+    ].join(" \\\n");
+  }
   const enough = available != null && available >= offer.request_micros;
   const info = page ? "Upload one PNG or JPEG page up to 4,096 pixels per side and under 8 MiB. Check the text against the original."
     : rank ? "The best match comes first. Each index refers to your original list, starting at zero."

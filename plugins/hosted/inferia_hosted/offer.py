@@ -1,6 +1,8 @@
 """Hosted catalog schema shared by the gateway and offline operator tools."""
 
-from typing import Literal
+from hashlib import blake2b
+from typing import Annotated, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -9,10 +11,14 @@ class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
 
 
+ModelId = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$")]
+KeyVariable = Annotated[str, Field(pattern=r"^INFERIA_SERVING_[A-Z0-9_]+$")]
+
+
 class Deployment(Strict):
-    id: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$")
+    id: ModelId
     name: str = Field(min_length=1, max_length=150)
-    service_key_env: str = Field(pattern=r"^INFERIA_SERVING_[A-Z0-9_]+$")
+    service_key_env: KeyVariable
     country_code: str = Field(pattern=r"^[A-Z]{2}$")
     region: str = Field(min_length=1, max_length=64)
     distributor: bool
@@ -35,6 +41,7 @@ class ServiceOffer(Deployment):
 
     task: Literal["ocr", "rerank", "embedding", "image", "video", "speech", "transcription"]
     request_micros: int = Field(gt=0, le=10**10)
+    async_jobs: bool = False
     max_characters: int | None = Field(default=None, ge=1, le=4096)
     max_page_tokens: int | None = Field(default=None, ge=16, le=4096)
     max_documents: int | None = Field(default=None, ge=2, le=32)
@@ -44,6 +51,8 @@ class ServiceOffer(Deployment):
 
     @model_validator(mode="after")
     def validate_limits(self):
+        if self.async_jobs and self.task != "video":
+            raise ValueError("Only video offers can accept asynchronous jobs")
         required = {
             "ocr": {"max_page_tokens"},
             "rerank": {"max_documents", "max_characters"},
@@ -65,13 +74,25 @@ class ServiceOffer(Deployment):
         return self
 
     def listing(self):
+        private = {"service_key_env", "distributor", "public"}
+        if not self.async_jobs:
+            private.add("async_jobs")
         return {
-            **self.model_dump(exclude={"service_key_env", "distributor", "public"}, exclude_none=True),
+            **self.model_dump(exclude=private, exclude_none=True),
             "path": SERVICE_PATHS[self.task],
         }
 
 
+class Candidate(Strict):
+    deployment: ModelId
+    service_key_env: KeyVariable
+    percent: int = Field(ge=1, le=100)
+    channel: Literal["public", "distributor", "both"]
+
+
 class Offer(Deployment):
+    deployment: ModelId | None = None
+    candidate: Candidate | None = None
     max_input_tokens: int = Field(ge=1, le=10_000_000)
     max_output_tokens: int = Field(ge=1, le=1_000_000)
     # Older catalogs specify independent limits. Most chat engines enforce a
@@ -79,6 +100,28 @@ class Offer(Deployment):
     shared_context: bool = False
     input_micros_per_million: int = Field(ge=0, le=10**10)
     output_micros_per_million: int = Field(ge=0, le=10**10)
+
+    @model_validator(mode="after")
+    def validate_candidate(self):
+        other = self.candidate
+        if other:
+            if other.deployment == (self.deployment or self.id) or other.service_key_env == self.service_key_env:
+                raise ValueError("Use a separate deployment and scoped credential for the candidate")
+            if ((other.channel != "distributor" and not self.public)
+                    or (other.channel != "public" and not self.distributor)):
+                raise ValueError("Publish the model to the selected candidate channel first")
+        return self
+
+    def route(self, account: UUID, kind: str) -> tuple[str, str]:
+        """Assign accounts consistently across replicas, retries and key rotations."""
+        other = self.candidate
+        channel = "public" if kind == "customer" else "distributor"
+        if other and other.channel in (channel, "both"):
+            # Neither the caller's request ID nor the percentage changes the bucket.
+            digest = blake2b(account.bytes + self.id.encode(), digest_size=8).digest()
+            if int.from_bytes(digest, "big") % 100 < other.percent:
+                return other.deployment, other.service_key_env
+        return self.deployment or self.id, self.service_key_env
 
     def charge(self, prompt: int, completion: int) -> int:
         # Round once per request, to the next whole millionth of a dollar.

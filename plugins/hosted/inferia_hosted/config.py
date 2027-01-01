@@ -17,6 +17,21 @@ def service_concurrency() -> int:
     return int(value)
 
 
+def video_limits() -> tuple[int, int]:
+    """Outstanding asynchronous jobs in the shared ledger, including dispatch."""
+    def setting(name, default, maximum):
+        raw = os.getenv(name, str(default))
+        if not re.fullmatch(r"[0-9]{1,6}", raw) or not 1 <= int(raw) <= maximum:
+            raise ValueError(f"Set {name} to an integer between 1 and {maximum}")
+        return int(raw)
+
+    account = setting("INFERIA_HOSTED_VIDEO_ACCOUNT_LIMIT", 4, 1024)
+    total = setting("INFERIA_HOSTED_VIDEO_GLOBAL_LIMIT", 128, 100000)
+    if account > total:
+        raise ValueError("INFERIA_HOSTED_VIDEO_ACCOUNT_LIMIT exceeds the global limit")
+    return account, total
+
+
 def initial_signup_mode() -> str:
     mode = os.getenv("INFERIA_HOSTED_SIGNUP_MODE", "").strip().lower() or "closed"
     if mode not in {"closed", "invite", "public"}:

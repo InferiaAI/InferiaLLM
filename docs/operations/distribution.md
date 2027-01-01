@@ -34,6 +34,7 @@ Replace incoming forwarding headers at the edge. Set `FORWARDED_ALLOW_IPS` to th
 | GET | `/v1/models`, `/v1/services` | Hosted API key bearer |
 | POST | `/v1/chat/completions` | Hosted API key bearer |
 | POST | `/v1/ocr`, `/v1/rerank`, `/v1/embeddings`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/images/generations`, `/v1/videos/generations` | Hosted API key bearer. Allow only the services you publish. |
+| GET, POST | `/v1/videos/jobs` | Hosted API key bearer for [resumable videos](video-jobs.md). Allow only when enabled. |
 
 ## Customer access
 

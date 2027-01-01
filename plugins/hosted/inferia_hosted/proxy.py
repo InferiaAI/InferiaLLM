@@ -39,6 +39,10 @@ def load_models() -> dict[str, Offer | ServiceOffer]:
             raise ValueError("Duplicate model or output limit exceeds context length")
         if not os.environ.get(offer.service_key_env, "").strip():
             raise ValueError(f"Missing serving credential for {offer.id}")
+        if isinstance(offer, Offer) and offer.candidate:
+            key = os.environ.get(offer.candidate.service_key_env, "").strip()
+            if not key or key == os.environ[offer.service_key_env].strip():
+                raise ValueError(f"Missing or repeated candidate credential for {offer.id}")
         models[offer.id] = offer
     return models
 
@@ -195,11 +199,12 @@ async def chat(request: Request, http_response: Response):
     url = f'http://127.0.0.1:{int(os.getenv("APP_PORT", "8000"))}/inf/v1/chat/completions'
     client = request.app.state.hosted_client
     payload = body.model_dump(exclude_none=True, exclude={"stream_options"})
+    payload["model"], key_env = offer.route(account, offers.kind)
     payload["max_tokens"] = limit
     if body.stream:
         payload["stream_options"] = {"include_usage": True}
     upstream = client.build_request("POST", url, json=payload, headers={
-        "Authorization": f"Bearer {os.environ[offer.service_key_env]}",
+        "Authorization": f"Bearer {os.environ[key_env]}",
         "X-Request-ID": str(operation),
     })
     # Reserve the full configured context ceiling. The engine must enforce it.

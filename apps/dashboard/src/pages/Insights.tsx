@@ -1,12 +1,16 @@
-import { failureBreakdown, share } from "@/components/insights/measurements";
+import { failureBreakdown, formatNumber, measure, share } from "@/components/insights/measurements";
+import { DeploymentComparison } from "@/components/insights/DeploymentComparison";
+import { reportOptions, summaryOptions } from "@/components/insights/reportQueries";
 import { ServiceTargets } from "@/components/insights/ServiceTargets";
 import { useAuth } from "@/context/AuthContext";
 import { Select } from "@/components/ui/select";
 import { InfoHint } from "@/components/ui/info-hint";
-import { type ComponentType, type ReactNode, useCallback, useEffect, useMemo, useReducer } from "react";
+import { type ComponentType, type ReactNode, useCallback, useEffect, useMemo, useReducer, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
     Activity,
+    ArrowLeft,
+    Columns2,
     Download,
     Gauge,
     Layers3,
@@ -45,7 +49,6 @@ const deploymentTabs = [
 const presetMinutes = { "15m": 15, "30m": 30, "1h": 60, "5h": 300, "24h": 1440, "7d": 10080, "30d": 43200 };
 type TimePreset = keyof typeof presetMinutes | "custom";
 
-const QUERY_STALE_TIME = 30 * 1000;
 const IP_DEBOUNCE_DELAY = 300;
 const DEFAULT_PAGE_SIZE = 20;
 const PAGE_SIZE_OPTIONS = [20, 50, 100];
@@ -58,14 +61,6 @@ function toLocalDateTimeInputValue(date: Date): string {
 function parseLocalDateTimeInputValue(value: string): Date | null {
     const parsed = new Date(value);
     return Number.isNaN(parsed.getTime()) ? null : parsed;
-}
-
-function formatNumber(value: number, maxFractionDigits = 2): string {
-    return new Intl.NumberFormat(undefined, { maximumFractionDigits: maxFractionDigits }).format(value);
-}
-
-function measure(value: number | null | undefined, unit: string): string {
-    return value == null ? "—" : `${value > 0 && value < 0.01 ? "<0.01" : formatNumber(value)} ${unit}`;
 }
 
 // Mirror the gateway's per-stream calculation. The stored tokens_per_second
@@ -179,13 +174,14 @@ export default function Insights() {
 
 function Usage({ scope }: { scope: string }) {
     const [searchParams, setSearchParams] = useSearchParams();
-    const now = new Date();
-    const defaultStart = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+    const [comparing, setComparing] = useState(false);
+    const [end, setEnd] = useState(() => new Date());
+    const defaultStart = new Date(end.getTime() - 7 * 24 * 60 * 60 * 1000);
 
     const [state, dispatch] = useReducer(
         reducer,
         null,
-        () => createInitialStateFromParams(searchParams, defaultStart, now)
+        () => createInitialStateFromParams(searchParams, defaultStart, end)
     );
     const {
         deploymentType, timePreset, customStart, customEnd,
@@ -226,7 +222,6 @@ function Usage({ scope }: { scope: string }) {
     const debouncedRequestId = useDebouncedValue(requestId.trim(), IP_DEBOUNCE_DELAY);
 
     const range = useMemo(() => {
-        const end = new Date();
         if (timePreset !== "custom") {
             return { start: new Date(end.getTime() - presetMinutes[timePreset] * 60_000), end };
         }
@@ -234,7 +229,7 @@ function Usage({ scope }: { scope: string }) {
         const parsedEnd = parseLocalDateTimeInputValue(customEnd);
         if (!parsedStart || !parsedEnd || parsedStart >= parsedEnd || parsedEnd.getTime() - parsedStart.getTime() > 90 * 86_400_000) return null;
         return { start: parsedStart, end: parsedEnd };
-    }, [timePreset, customStart, customEnd]);
+    }, [timePreset, customStart, customEnd, end]);
 
     const filterParams = {
         start_time: range?.start.toISOString() ?? "",
@@ -279,21 +274,15 @@ function Usage({ scope }: { scope: string }) {
     const granularity: InsightsGranularity =
         range && range.end.getTime() - range.start.getTime() <= 48 * 3600000 ? "hour" : "day";
 
-    // Drop sensitive results on scope or policy changes. Only the filter query
-    // revalidates on focus, so a previously selected IP cannot be resent first.
     const options = {
-        enabled: !!range && checked && (!showIps || !ipAddress.trim() || !!ip),
-        staleTime: QUERY_STALE_TIME,
-        gcTime: 0,
-        refetchOnWindowFocus: false,
-        refetchOnReconnect: false,
-        retry: false,
+        ...reportOptions,
+        enabled: !comparing && !!range && checked && (!showIps || !ipAddress.trim() || !!ip),
     };
-    const key = [scope, baseParams, showIps ? filtersQuery.dataUpdatedAt : null];
+    const policyVersion = showIps ? filtersQuery.dataUpdatedAt : null;
+    const key = [scope, baseParams, policyVersion];
     const summaryQuery = useQuery({
-        ...options,
-        queryKey: ["insights", "summary", ...key],
-        queryFn: ({ signal }) => insightsService.getSummary(baseParams, signal),
+        ...summaryOptions(scope, baseParams, policyVersion),
+        enabled: options.enabled,
     });
     const timeseriesQuery = useQuery({
         ...options,
@@ -428,9 +417,12 @@ function Usage({ scope }: { scope: string }) {
 
     return (
         <div className="space-y-6">
-            <div className="flex items-center gap-2">
-                <h1 className="text-[27px] font-semibold tracking-tight">Usage</h1>
+            <div className="flex flex-wrap items-center gap-2">
+                <h1 className="text-[23px] font-semibold tracking-tight sm:text-[27px]">{comparing ? "Compare deployments" : "Usage"}</h1>
                 <InfoHint label="Recorded traffic">Counts cover requests recorded for a deployment. Requests rejected earlier may be missing. The period averages include idle time.</InfoHint>
+                <button type="button" className="console-button ml-auto" onClick={() => setComparing(!comparing)}>
+                    {comparing ? <><ArrowLeft size={15} />Back to usage</> : <><Columns2 size={15} />Compare deployments</>}
+                </button>
             </div>
 
             <div className="flex flex-wrap border-b" role="group" aria-label="Deployment type">
@@ -451,7 +443,7 @@ function Usage({ scope }: { scope: string }) {
                         <button type="button" className="underline" onClick={() => void filtersQuery.refetch()}>Retry</button>
                     </p>
                 )}
-                <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                <div className={cn("grid gap-3 sm:grid-cols-2", comparing ? "xl:grid-cols-3" : "xl:grid-cols-4")}>
                     <div className="space-y-1">
                         <label htmlFor="insight-time-preset" className="text-xs font-medium text-muted-foreground">Time range</label>
                         <Select
@@ -459,6 +451,7 @@ function Usage({ scope }: { scope: string }) {
                             name="timePreset"
                             value={timePreset}
                             onChange={(e) => {
+                                setEnd(new Date());
                                 dispatch({ type: 'SET_FIELD', field: 'timePreset', value: e.target.value as TimePreset });
                                 dispatch({ type: 'SET_FIELD', field: 'page', value: 1 });
                             }}
@@ -507,6 +500,17 @@ function Usage({ scope }: { scope: string }) {
                         </>
                     )}
 
+                    {comparing ? <DeploymentComparison
+                        key={deploymentType}
+                        scope={scope}
+                        policyVersion={policyVersion}
+                        initialDeployment={deploymentId}
+                        deployments={filteredDeployments}
+                        period={filterParams}
+                        loading={filtersQuery.isFetching}
+                        available={!!filters}
+                        refresh={timePreset === "custom" ? undefined : () => setEnd(new Date())}
+                    /> : <>
                     <div className="space-y-1">
                         <label htmlFor="insight-deployment-id" className="text-xs font-medium text-muted-foreground">Deployment</label>
                         <Select
@@ -583,8 +587,9 @@ function Usage({ scope }: { scope: string }) {
                             </datalist>
                         </div>
                     )}
+                    </>}
                 </div>
-                {hasActiveFilters && (
+                {!comparing && hasActiveFilters && (
                     <div className="mt-3 flex justify-end">
                         <button
                             type="button"
@@ -600,7 +605,7 @@ function Usage({ scope }: { scope: string }) {
 
             {!range ? <p role="alert" className="border p-4 text-sm">
                 Choose a start before the end and a range of up to 90 days.
-            </p> : failedReports.length ? (
+            </p> : comparing ? null : failedReports.length ? (
                 <div className="border p-4 text-sm" role="alert">
                     Usage report unavailable.{" "}
                     <button className="underline" onClick={() => failedReports.forEach(query => void query.refetch())}>Retry report</button>
@@ -727,7 +732,7 @@ function Usage({ scope }: { scope: string }) {
             )}
 
             </>}
-            {range && <div className="border bg-card overflow-hidden">
+            {!comparing && range && <div className="border bg-card overflow-hidden">
                 <div className="border-b px-4 py-3 flex flex-wrap gap-3 items-center justify-between">
                     <h3 className="font-semibold">Request history</h3>
                     <div className="flex flex-wrap items-center gap-2">

@@ -358,3 +358,147 @@ describe("Operational targets", () => {
     await screen.findByTitle(REQUEST_ID);
   });
 });
+
+describe("Deployment comparison", () => {
+  const deployments = [
+    { id: "old", model_name: "Baseline chat", model_type: "inference" },
+    { id: "new", model_name: "Candidate chat", model_type: "inference" },
+    { id: "image-a", model_name: "Image A", model_type: "image_generation" },
+    { id: "image-b", model_name: "Image B", model_type: "image_generation" },
+  ];
+  const baseline = {
+    totals: {
+      requests: 100, successful_requests: 100, failed_requests: 0, streaming_requests: 80,
+      prompt_tokens: 500, completion_tokens: 200, total_tokens: 700, success_rate: 100,
+    },
+    ttft_ms: { avg: 320, samples: 75, p95: 440 },
+    throughput: {
+      requests_per_minute: 2, tokens_per_second: 30, avg_tokens_per_second: 35,
+      avg_decode_tokens_per_second: 65, decode_samples: 70, p95_tpot_ms: 22,
+    },
+    latency_ms: { avg: 1500, samples: 100 },
+    targets: { success_pct: 99, first_token_ms: 500, first_token_pct: 95, on_time_streams: 73 },
+  };
+  const candidate = {
+    ...baseline, ttft_ms: { avg: 360, samples: 75, p95: 900 },
+    targets: { ...baseline.targets, on_time_streams: 65 },
+    throughput: { ...baseline.throughput, avg_decode_tokens_per_second: 75 },
+  };
+
+  async function openComparison(url = "/dashboard/insights?deploymentId=old") {
+    renderPage(url);
+    await screen.findByTitle(REQUEST_ID);
+    fireEvent.click(screen.getByRole("button", { name: "Compare deployments" }));
+    return screen.getByLabelText("Candidate");
+  }
+
+  beforeEach(() => {
+    service.getFilters.mockResolvedValue({ deployments, models: ["qwen"] });
+    service.getSummary.mockImplementation(async params => params.deployment_id === "new" ? candidate : baseline);
+  });
+
+  it("reuses the baseline, compares the same period and evaluates targets using measured counts", async () => {
+    const select = await openComparison();
+    expect(service.getSummary).toHaveBeenCalledTimes(1);
+    expect(screen.getByLabelText("Baseline")).toHaveValue("old");
+    expect(within(select).getAllByRole("option").map(option => option.getAttribute("value"))).toEqual(["", "new"]);
+    fireEvent.change(select, { target: { value: "new" } });
+    const table = await screen.findByRole("table", { name: "Recorded performance" });
+    expect(service.getSummary).toHaveBeenCalledTimes(2);
+    expect(service.getSummary.mock.calls[1][0]).toEqual({ ...service.getSummary.mock.calls[0][0], deployment_id: "new" });
+    expect(service.getLogs).toHaveBeenCalledTimes(1);
+    expect(service.getTimeseries).toHaveBeenCalledTimes(1);
+    expect(table).toHaveTextContent("440 ms75 of 80 streams");
+    expect(table).toHaveTextContent("900 ms75 of 80 streams");
+    expect(table).toHaveTextContent("65 tokens/s70 measured");
+    expect(table).toHaveTextContent("75 tokens/s70 measured");
+    expect(table).toHaveTextContent("65 of 75Below target · 95%");
+    expect(screen.getByText(/candidate missed its first token target/i)).toBeInTheDocument();
+    expect(screen.queryByText("Request history")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh window" }));
+    await waitFor(() => expect(service.getSummary).toHaveBeenCalledTimes(4));
+    const calls = service.getSummary.mock.calls.map(([params]) => params);
+    expect(calls[2].end_time).not.toBe(calls[0].end_time);
+    expect(calls[3]).toEqual({ ...calls[2], deployment_id: "new" });
+    expect(service.getLogs).toHaveBeenCalledTimes(1);
+  });
+
+  it("includes failures and other aliases even when opened from a filtered address or URL", async () => {
+    service.getFilters.mockResolvedValue({ ...withIps, deployments, models: ["qwen"] });
+    const url = "/dashboard/insights?deploymentType=all&timePreset=1h&model=qwen&status=success&requestId=req&deploymentId=old";
+    renderPage(url);
+    fireEvent.change(await screen.findByLabelText("IP Address"), { target: { value: "10.0.0.1" } });
+    await waitFor(() => expect(service.getSummary).toHaveBeenLastCalledWith(expect.objectContaining({ ip_address: "10.0.0.1" }), expect.anything()));
+    await screen.findByTitle(REQUEST_ID);
+    service.getSummary.mockClear();
+    service.getSummary.mockResolvedValueOnce(baseline).mockResolvedValueOnce({
+      ...candidate, totals: { ...candidate.totals, successful_requests: 94, failed_requests: 6, server_errors: 2, rate_limited_requests: 3 },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Compare deployments" }));
+    expect(screen.queryByLabelText("IP Address")).toBeNull();
+    expect(screen.queryByRole("option", { name: /Image A/ })).toBeInTheDocument();
+    expect(within(screen.getByLabelText("Candidate")).queryByRole("option", { name: /Image A/ })).toBeNull();
+    fireEvent.change(screen.getByLabelText("Candidate"), { target: { value: "new" } });
+    expect(await screen.findByText(/candidate missed its success target/i)).toBeInTheDocument();
+    expect(screen.getByText("3 rate limited · 2 server errors · 1 other")).toBeInTheDocument();
+    expect(service.getSummary).toHaveBeenCalledTimes(2);
+    for (const [params] of service.getSummary.mock.calls) {
+      expect(params.status).toBe("all");
+      expect(Date.parse(params.end_time) - Date.parse(params.start_time)).toBe(3_600_000);
+      for (const name of ["ip_address", "model", "request_id"]) expect(params).not.toHaveProperty(name);
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Back to usage" }));
+    expect(screen.getByLabelText("Model")).toHaveValue("qwen");
+    expect(screen.getByLabelText("Status")).toHaveValue("success");
+    expect(screen.getByLabelText("IP Address")).toHaveValue("10.0.0.1");
+    expect(screen.getByLabelText("Find a request by its ID")).toHaveValue("req");
+  });
+
+  it("distinguishes missing streams, no requests and failed reports, with no stale results on a range change", async () => {
+    const select = await openComparison();
+    const noStreams = {
+      ...baseline, totals: { ...baseline.totals, streaming_requests: 0 },
+      ttft_ms: { samples: 0, avg: 0, p95: null }, throughput: { ...baseline.throughput, decode_samples: 0 },
+    };
+    service.getSummary.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce(noStreams);
+    fireEvent.change(select, { target: { value: "new" } });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Comparison unavailable");
+    expect(screen.queryByRole("table")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Retry comparison" }));
+    expect(await screen.findByText(/Stream measurements are missing/)).toBeInTheDocument();
+    const firstTokenRow = screen.getByText("First token · p95").closest("tr")!;
+    expect(within(firstTokenRow).getAllByRole("cell")[1]).toHaveTextContent("—");
+    service.getSummary.mockResolvedValueOnce(baseline).mockResolvedValueOnce({
+      ...noStreams, totals: { ...noStreams.totals, requests: 0, successful_requests: 0 },
+    });
+    fireEvent.change(screen.getByLabelText("Time range"), { target: { value: "15m" } });
+    expect(screen.queryByText(/Stream measurements are missing/)).toBeNull();
+    expect(await screen.findByText(/Missing traffic/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Candidate")).toHaveValue("new");
+  });
+
+  it("clears the pair on task changes and never reports text metrics for images", async () => {
+    const select = await openComparison();
+    fireEvent.change(select, { target: { value: "new" } });
+    await screen.findByRole("table");
+    fireEvent.click(screen.getByRole("button", { name: "Images" }));
+    await waitFor(() => expect(screen.getByLabelText("Baseline")).toBeEnabled());
+    expect(screen.getByLabelText("Candidate")).toBeDisabled();
+    expect(screen.queryByRole("table")).toBeNull();
+    fireEvent.change(screen.getByLabelText("Baseline"), { target: { value: "image-a" } });
+    fireEvent.change(screen.getByLabelText("Candidate"), { target: { value: "image-b" } });
+    expect(await screen.findByRole("table")).toHaveTextContent("Average duration");
+    expect(screen.queryByText(/token/i)).toBeNull();
+    expect(service.getSummary.mock.calls.at(-1)?.[0].deployment_type).toBe("image_generation");
+  });
+
+  it("warns when a single failure would exceed the site's tolerance even at a perfect observed success rate", async () => {
+    const select = await openComparison();
+    service.getSummary.mockResolvedValueOnce({
+      ...baseline, totals: { ...baseline.totals, requests: 99, successful_requests: 99 },
+    });
+    fireEvent.change(select, { target: { value: "new" } });
+    expect(await screen.findByText(/Too little traffic to judge reliability/)).toBeInTheDocument();
+    expect(screen.getByRole("table")).toHaveTextContent("99 of 99Met · 99%");
+  });
+});

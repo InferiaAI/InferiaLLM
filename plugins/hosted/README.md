@@ -25,6 +25,8 @@ python scripts/hosted_offer.py \
 
 The command checks the plugin schema offline. It never connects to a deployment, reads a serving key or changes a live catalog. Omit `--output` to preview the YAML. An existing file is never overwritten. For multiple deployments, combine the list entries in a separate review file and keep each model ID unique.
 
+Keep the public chat name when changing engines. [Move a share of accounts to a new deployment](../../docs/operations/rollouts.md) and compare results before switching everyone.
+
 ## Price one result
 
 First test the exact [model and format](../../docs/operations/model-support.md) privately. This example offers one short spoken reply for $0.01. Use a voice your model supports.
@@ -48,6 +50,8 @@ Change the task and its limits together. Use a unique deployment ID per offer. T
 | `image` | `--size 512x512 --max-characters 512` | `prompt` | Base64 PNG or JPEG |
 | `video` | `--size 1280x720 --seconds 4 --max-characters 512` | `prompt` | Base64 MP4 |
 | `embedding` | `--max-characters 1024` | `input` text | One numeric vector |
+
+For backends with retrievable video jobs, add `--async-jobs` to enable [recovery after a disconnect](../../docs/operations/video-jobs.md). The ordinary video route stays available.
 
 Include `model` with every request. For [OCR and ranking](../../docs/operations/documents.md), allow up to 8 MiB including the page upload envelope (4,096 pixels per side) or 1 MiB of ranking JSON. Choose 16–4,096 output tokens per page. For ranking, choose a cap of 2–32 passages and at most 4,096 characters per query or passage. The combined configured maximum must fit 131,072 characters.
 

@@ -1,0 +1,45 @@
+# A private service for one independently operated, HTTPS-enabled Deployment.
+apiVersion: v1
+kind: Service
+metadata:
+  name: chat-engine
+  namespace: inferia-cold
+spec:
+  type: ClusterIP
+  selector: {app.kubernetes.io/name: chat-engine}
+  ports:
+    - {name: https, port: 8000, targetPort: 8000}
+---
+# DNS alias keeps the original Host and TLS server name in the gateway request.
+apiVersion: v1
+kind: Service
+metadata:
+  name: chat-proxy
+  namespace: inferia-cold
+spec:
+  type: ExternalName
+  externalName: keda-add-ons-http-interceptor-proxy.keda.svc.cluster.local
+  ports:
+    - {name: https, port: 8443}
+---
+apiVersion: http.keda.sh/v1beta1
+kind: InterceptorRoute
+metadata:
+  name: chat
+  namespace: inferia-cold
+spec:
+  target: {service: chat-engine, port: 8000}
+  rules:
+    - hosts: [chat-proxy.inferia-cold.svc.cluster.local]
+      paths:
+        - {value: /v1/chat/completions}
+        - {value: /v1/models}
+  scalingMetric:
+    concurrency: {targetValue: 3}
+  coldStart:
+    maxPendingRequests: 8
+    overflow: Reject
+  timeouts:
+    readiness: 35s
+    request: 55s
+    responseHeader: 15s

@@ -23,6 +23,8 @@ from .proxy import access, operation_id
 
 router = APIRouter(prefix="/hosted", dependencies=[Depends(no_store)])
 MAX_UPLOAD = 8 * 1024 * 1024
+PENDING = ("queued", "pending", "processing", "in_progress")
+JOB_HANDLE = re.compile(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,599}")
 MAX_RESULT = {"ocr": 256 << 10, "rerank": 64 << 10,
               "video": 16 << 20, "image": 8 << 20, "speech": 8 << 20,
               "embedding": 1 << 20, "transcription": 256 << 10}
@@ -130,11 +132,13 @@ async def _prepare(request, offers, task):
     return offer, {"json": data}
 
 
-async def _read(client, method, url, offer, headers, **options):
+async def _read(client, method, url, offer, headers, *, job_poll=False, **options):
     limit = MAX_RESULT[offer.task]
     async with client.stream(method, url, headers=headers, **options) as upstream:
         if upstream.status_code not in (200, 201, 202):
             status = upstream.status_code
+            if job_poll and status in (401, 403, 404, 410):
+                raise HTTPException(404, "Job unavailable")
             raise HTTPException(status if status in (400, 413, 422, 429) else 502, "Request declined by service")
         if upstream.headers.get("content-encoding", "identity").lower() != "identity":
             raise ValueError("Unexpected content encoding")
@@ -172,10 +176,7 @@ def _output(offer, result, options):
         if not isinstance(text, str):
             raise ValueError("Missing transcript")
         return JSONResponse({"text": text})
-    items = result.get("data")
-    if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
-        raise ValueError("Expected one result")
-    item = items[0]
+    item = _single_result(result)
     if offer.task == "embedding":
         vector = item.get("embedding")
         if (not isinstance(vector, list) or not 1 <= len(vector) <= 65536
@@ -184,6 +185,18 @@ def _output(offer, result, options):
         return JSONResponse({"model": offer.id, "object": "list", "data": [
             {"index": 0, "object": "embedding", "embedding": vector}
         ]})
+    data, _ = _validated_file(offer, item)
+    return JSONResponse({"model": offer.id, "data": [{"b64_json": data}]})
+
+
+def _single_result(result):
+    items = result.get("data")
+    if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+        raise ValueError("Expected one result")
+    return items[0]
+
+
+def _validated_file(offer, item):
     data = item.get("b64_json") or item.get("video_url") or item.get("url")
     if not isinstance(data, str):
         raise ValueError("Missing media")
@@ -202,21 +215,26 @@ def _output(offer, result, options):
         actual = "video/mp4"
     if declared and declared != actual:
         raise ValueError("Mismatched media type")
-    return JSONResponse({"model": offer.id, "data": [{"b64_json": data}]})
+    return data, raw
 
 
-async def _generate(client, offer, options, operation):
+def _gateway(offer, operation):
     base = f'http://127.0.0.1:{int(os.getenv("APP_PORT", "8000"))}/inf'
     headers = {"Authorization": f"Bearer {os.environ[offer.service_key_env]}",
                "X-Request-ID": str(operation), "Accept-Encoding": "identity"}
+    return base, headers
+
+
+async def _generate(client, offer, options, operation):
+    base, headers = _gateway(offer, operation)
     result = await _read(client, "POST", base + SERVICE_PATHS[offer.task], offer, headers, **options)
-    if offer.task == "video" and result.get("status") in ("queued", "pending", "processing", "in_progress"):
+    if offer.task == "video" and result.get("status") in PENDING:
         # Only poll a job obtained during this call. A customer cannot supply
         # another account's job ID, change the service key or select the origin.
         job = result.get("id")
-        if not isinstance(job, str) or not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,599}", job):
+        if not isinstance(job, str) or not JOB_HANDLE.fullmatch(job):
             raise ValueError("Invalid job ID")
-        while result.get("status") in ("queued", "pending", "processing", "in_progress"):
+        while result.get("status") in PENDING:
             await anyio.sleep(2)
             result = await _read(client, "GET", base + "/v1/videos/" + job, offer, headers,
                                  params={"model": offer.id})

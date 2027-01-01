@@ -1,0 +1,21 @@
+# Apply only after the InterceptorRoute is Ready and a warm request succeeds.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: chat
+  namespace: inferia-cold
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: chat-engine
+  minReplicaCount: 0
+  maxReplicaCount: 3
+  cooldownPeriod: 300
+  advanced:
+    restoreToOriginalReplicaCount: true
+  triggers:
+    - type: external-push
+      metadata:
+        scalerAddress: keda-add-ons-http-external-scaler.keda:9090
+        interceptorRoute: chat

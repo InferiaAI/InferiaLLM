@@ -20,6 +20,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     add = parser.add_argument
     add("--deployment", required=True, help="exact model ID used in a verified request")
+    add("--public-id", help="stable chat model ID used by clients, defaults to --deployment")
+    add("--candidate", help="second verified chat deployment")
+    add("--candidate-key-env", help="variable holding the candidate deployment's serving key")
+    add("--candidate-percent", type=int, help="percentage of accounts to route to the candidate")
+    add("--candidate-channel", choices=("public", "distributor", "both"))
+    add("--async-jobs", action="store_true", help="enable resumable jobs on a video service")
     add("--name", required=True, help="customer-facing name")
     add("--key-env", required=True, help="variable name beginning INFERIA_SERVING_ (never the key)")
     add("--task", choices=("chat", "ocr", "rerank", "image", "video", "embedding", "speech", "transcription"), default="chat")
@@ -48,13 +54,24 @@ def main(argv=None):
         parser.error("install the hosted plugin from this checkout with python -m pip install ./plugins/hosted")
 
     chat = (args.context, args.max_output, args.input_usd, args.output_usd)
+    rollout = (args.candidate, args.candidate_key_env, args.candidate_percent, args.candidate_channel)
+    candidate = None
+    if args.async_jobs and args.task != "video":
+        parser.error("use --async-jobs only with video")
     if args.task == "chat":
+        if any(value is not None for value in rollout):
+            if None in rollout:
+                parser.error("set --candidate, --candidate-key-env, --candidate-percent and --candidate-channel together")
+            candidate = dict(deployment=args.candidate, service_key_env=args.candidate_key_env,
+                             percent=args.candidate_percent, channel=args.candidate_channel)
         if None in chat or not 1 <= args.max_output < args.context:
             parser.error("set --context, --max-output below context, --input-usd and --output-usd")
         if any(value is not None for value in
                (args.request_usd, args.max_characters, args.voice, args.size, args.seconds,
                 args.max_page_tokens, args.max_documents)):
             parser.error("use only token limits and prices for chat")
+    elif args.public_id is not None or any(value is not None for value in rollout):
+        parser.error("use a public alias and candidate only for chat")
     elif args.request_usd is None or any(value is not None for value in chat):
         parser.error("use --request-usd without chat prices or token limits")
     if any(not text.strip() or not text.isprintable() for text in (args.name, args.region)):
@@ -62,7 +79,8 @@ def main(argv=None):
 
     try:
         common = dict(
-            id=args.deployment, name=args.name.strip(), service_key_env=args.key_env,
+            id=args.deployment if args.public_id is None else args.public_id,
+            name=args.name.strip(), service_key_env=args.key_env,
             country_code=args.country, region=args.region.strip(),
             public=args.channel in {"public", "both"},
             distributor=args.channel in {"distributor", "both"},
@@ -70,18 +88,21 @@ def main(argv=None):
         if args.task == "chat":
             offer = Offer(
                 **common, max_input_tokens=args.context, max_output_tokens=args.max_output,
+                deployment=args.deployment if args.public_id is not None else None,
+                candidate=candidate,
                 shared_context=True, input_micros_per_million=args.input_usd,
                 output_micros_per_million=args.output_usd,
             )
         else:
             offer = ServiceOffer(
                 **common, task=args.task, request_micros=args.request_usd, voice=args.voice,
+                async_jobs=args.async_jobs,
                 max_page_tokens=args.max_page_tokens, max_documents=args.max_documents,
                 seconds=args.seconds, size=args.size, max_characters=args.max_characters,
             )
     except ValidationError as exc:
         options = {
-            "id": "deployment", "service_key_env": "key-env",
+            "id": "public-id" if args.public_id is not None else "deployment", "service_key_env": "key-env",
             "max_input_tokens": "context", "max_output_tokens": "max-output",
             "input_micros_per_million": "input-usd", "output_micros_per_million": "output-usd",
             "country_code": "country",
@@ -91,7 +112,10 @@ def main(argv=None):
         field = issue["loc"][0] if issue["loc"] else "task"
         parser.error(f"--{options.get(field, field)} {issue['msg']}")
 
-    catalog = yaml.safe_dump([offer.model_dump(exclude_none=True)], allow_unicode=True, sort_keys=False)
+    entry = offer.model_dump(exclude_none=True)
+    if not args.async_jobs:
+        entry.pop("async_jobs", None)
+    catalog = yaml.safe_dump([entry], allow_unicode=True, sort_keys=False)
     if args.output is None:
         print(catalog, end="")
         return
