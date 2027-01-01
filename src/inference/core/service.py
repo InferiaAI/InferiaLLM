@@ -1,3 +1,5 @@
+import asyncio
+
 from fastapi import HTTPException
 from inference.client import api_gateway_client
 from inference.config import settings
@@ -202,20 +204,15 @@ class GatewayService:
             # A 4xx is about this request, not the upstream's health.
             if e.response.status_code >= 500:
                 await breaker._record_failure()
-            try:
-                await e.response.aread()
-                body = e.response.text[:500]
-            except httpx.HTTPError:
-                body = "<unreadable>"
-            finally:
-                await e.response.aclose()
-            logger.error(f"Upstream Error {e.response.status_code}: {body}")
+            # Some providers echo prompts and inline files in error responses.
+            await e.response.aclose()
+            logger.error("Streaming provider returned HTTP %s", e.response.status_code)
             yield _upstream_error(
                 error_sink, 502, "Upstream provider returned an error"
             )
         except Exception as e:
             await breaker._record_failure()
-            logger.error(f"Streaming Exception: {e}")
+            logger.error("Streaming provider failed (%s)", type(e).__name__)
             yield _upstream_error(error_sink, 502, "Streaming connection failed")
 
     @staticmethod
@@ -229,16 +226,16 @@ class GatewayService:
         data: Optional[Dict] = None,
         concurrency_key: str = "default",
         resolve_names: bool = True,
+        method: str = "POST",
+        timeout: float | None = None,
     ) -> httpx.Response:
-        """POST to the upstream and return the read response without parsing
-        it. For multipart uploads and binary bodies, which call_upstream's
-        JSON-in/JSON-out shape can't carry."""
+        """Read a bounded media response, including multipart and binary jobs."""
         full_url = GatewayService._build_full_url(endpoint_url, path)
         try:
             full_url, client = await GatewayService._checked_url(full_url, resolve_names)
             headers = sanitize_headers(headers)
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
+        except ValueError:
+            raise HTTPException(502, "Invalid upstream configuration") from None
         if files:
             # httpx sets the multipart boundary itself.
             headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
@@ -255,41 +252,62 @@ class GatewayService:
                 detail="Upstream temporarily unavailable (circuit breaker open)",
             )
 
+        # Media is already compressed. Avoid unbounded decompression before
+        # the body limit is checked, including on responses with no length.
+        headers["Accept-Encoding"] = "identity"
         max_bytes = settings.upstream_max_response_bytes
+        deadline = timeout or settings.upstream_http_timeout_seconds
         try:
-            async with upstream_concurrency_limiter.limit(concurrency_key):
-                resp = await client.post(
-                    full_url,
+            async with upstream_concurrency_limiter.limit(concurrency_key), asyncio.timeout(deadline):
+                async with client.stream(
+                    method, full_url,
                     json=json_body,
                     files=files,
                     data=data,
                     headers=headers,
-                    timeout=settings.upstream_http_timeout_seconds,
-                )
-                resp.raise_for_status()
-            if len(resp.content) > max_bytes:
-                raise HTTPException(
-                    status_code=502, detail="Upstream response exceeded size limit"
-                )
+                    follow_redirects=False,
+                    timeout=deadline,
+                ) as resp:
+                    resp.raise_for_status()
+                    if resp.headers.get("content-encoding", "identity").lower() != "identity":
+                        raise HTTPException(502, "Unsupported upstream content encoding")
+                    if int(resp.headers.get("content-length", 0)) > max_bytes:
+                        raise HTTPException(502, "Upstream response exceeded size limit")
+                    body = bytearray()
+                    async for chunk in resp.aiter_bytes():
+                        if len(body) + len(chunk) > max_bytes:
+                            raise HTTPException(502, "Upstream response exceeded size limit")
+                        body.extend(chunk)
             await breaker._record_success()
-            return resp
+            return httpx.Response(
+                resp.status_code, content=bytes(body),
+                headers={"Content-Type": resp.headers.get("content-type", "")},
+            )
         except HTTPException:
             raise
+        except (TimeoutError, httpx.TimeoutException):
+            await breaker._record_failure()
+            raise HTTPException(504, "Media provider timed out") from None
         except httpx.HTTPStatusError as e:
             # A 4xx is about this request, not the upstream's health.
-            if e.response.status_code >= 500:
+            status = e.response.status_code
+            if status >= 500:
                 await breaker._record_failure()
-            logger.error(f"Provider error {e.response.status_code}: {e.response.text}")
+            retry = e.response.headers.get("retry-after", "")
+            headers = {}
+            if status in (429, 503) and retry.isascii() and retry.isdigit() and len(retry) <= 5:
+                headers["Retry-After"] = retry
             raise HTTPException(
-                status_code=e.response.status_code,
+                status_code=status if e.response.is_client_error or status in (503, 504) else 502,
                 detail="Upstream provider returned an error",
-            )
+                headers=headers,
+            ) from None
         except Exception as e:
             await breaker._record_failure()
-            logger.error(f"Provider request failed: {e}")
+            logger.warning("Media request failed (%s)", type(e).__name__)
             raise HTTPException(
                 status_code=502, detail="Upstream provider is unavailable"
-            )
+            ) from None
 
     @staticmethod
     async def call_upstream(
@@ -367,14 +385,14 @@ class GatewayService:
         except httpx.HTTPStatusError as e:
             if e.response.status_code >= 500:
                 await breaker._record_failure()
-            logger.error(f"Provider error {e.response.status_code}: {e.response.text}")
+            logger.error("Provider returned HTTP %s", e.response.status_code)
             raise HTTPException(
                 status_code=e.response.status_code,
                 detail="Upstream provider returned an error",
             )
         except Exception as e:
             await breaker._record_failure()
-            logger.error(f"Provider request failed: {e}")
+            logger.error("Provider request failed (%s)", type(e).__name__)
             raise HTTPException(
                 status_code=502, detail="Upstream provider is unavailable"
             )

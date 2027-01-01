@@ -1884,6 +1884,17 @@ async def _vllm_args_for(monkeypatch, **settings):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("task", ["embedding", "audio_generation"])
+async def test_non_chat_task_reaches_the_pod(monkeypatch, task):
+    args = await _vllm_args_for(monkeypatch, config={"model_type": task})
+    assert "--no-enable-prefix-caching" in args
+    assert "--max-model-len" not in args
+    assert ("--runner" in args) is (task == "embedding")
+    if task == "embedding":
+        assert args[args.index("--runner") + 1] == "pooling"
+
+
+@pytest.mark.asyncio
 async def test_every_vllm_setting_reaches_the_pod(monkeypatch):
     args = await _vllm_args_for(
         monkeypatch, max_model_len=8192, gpu_memory_utilization=0.8, dtype="bfloat16",

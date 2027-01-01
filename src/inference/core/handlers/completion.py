@@ -26,6 +26,7 @@ from ..replica_routing import replica_router
 from ..request_logger import RequestLogger
 from ..service import GatewayService
 from ..stream_processor import StreamProcessor
+from .chat_media import checked_chat
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +65,12 @@ class CompletionHandler:
         # Validation
         model = body.get("model")
         messages = body.get("messages", [])
-        if not model or not messages:
+        if (
+            not isinstance(model, str)
+            or not model.strip()
+            or not isinstance(messages, list)
+            or not messages
+        ):
             raise HTTPException(
                 status_code=400, detail="Model and messages are required"
             )
@@ -100,6 +106,10 @@ class CompletionHandler:
         applied_policies.append("quota")
         await api_gateway_client.check_quota(user_context_id, model)
 
+        # Only the engine receives attachment bytes. Extensions and accounting
+        # see the content types and any text that accompanied them.
+        safe_body = await checked_chat(body, deployment.get("engine", "vllm"))
+
         # 3b. Installed extensions; one may refuse with an HTTPException.
         # /v1/messages comes through here too, already in this format.
         await extensions.before_request(
@@ -109,7 +119,7 @@ class CompletionHandler:
             deployment_id=str(deployment_id) if deployment_id else None,
             model=model,
             request_type="llm",
-            body=body,
+            body=safe_body,
         )
 
         # 4. Prepare Provider Request
@@ -179,7 +189,7 @@ class CompletionHandler:
                 deployment_id,
                 user_context_id,
                 model,
-                body,
+                safe_body,
                 start_time,
                 background_tasks,
                 applied_policies,
@@ -199,7 +209,7 @@ class CompletionHandler:
                 deployment_id,
                 user_context_id,
                 model,
-                body,
+                safe_body,
                 start_time,
                 background_tasks,
                 applied_policies,
@@ -233,7 +243,8 @@ class CompletionHandler:
         worker=None,
     ):
         tokenizer_model = provider_payload.get("model") or model
-        messages = provider_payload.get("messages", [])
+        # Never pass base64 attachments to the fallback text tokenizer.
+        messages = original_body.get("messages", [])
         prompt_tokens = StreamProcessor.estimate_prompt_tokens(
             messages, tokenizer_model
         )

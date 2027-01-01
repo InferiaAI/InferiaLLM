@@ -235,7 +235,7 @@ def check_controller_outage(origin, env, opts):
     print("Existing deployment served a request with the controller offline.")
 
 
-def launch(path, env, cli, opts, *, expected, keep_open):
+def launch(path, env, cli, opts, *, expected, keep_open, services=()):
     origin = f"http://{HOST}:{env['APP_PORT']}"
     assets = dashboard(path)
     offers = yaml.safe_load((ROOT / "plugins/hosted/models.example.yaml").read_text())
@@ -245,7 +245,7 @@ def launch(path, env, cli, opts, *, expected, keep_open):
             offer["max_input_tokens"], 1024 - offer["max_output_tokens"]
         )
     catalog = path / "offers.yaml"
-    catalog.write_text(yaml.safe_dump(offers))
+    catalog.write_text(yaml.safe_dump(offers + list(services)))
     env.update(
         INFERIA_DASHBOARD_DIR=str(assets),
         INFERIA_BOOTSTRAP_MODE="verify",
@@ -352,6 +352,9 @@ def launch(path, env, cli, opts, *, expected, keep_open):
                 )
             )
             check_voice(client, origin, primary)
+            from scripts.smoke.fixed_services import check_services
+
+            check_services(client, origin, customer, partner)
             return
         # Only this disposable test account keeps a local software authenticator.
         code = path / "code.py"

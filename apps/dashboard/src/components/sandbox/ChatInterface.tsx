@@ -2,9 +2,12 @@ import { memo, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   ArrowUp, Check, CodeXml, Copy, LetterText, Loader2, MessageSquare,
-  SlidersHorizontal, Square, Table2, Terminal, Trash2,
+  Paperclip, SlidersHorizontal, Square, Table2, Terminal, Trash2, X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { InfoHint } from "@/components/ui/info-hint";
+import { chatContent, chatFileError, chatFileTypes } from "@/lib/sandboxMedia";
+import { SandboxError } from "@/lib/sandboxGateway";
 import { TextSettings, type TextOptions } from "./TextSettings";
 import { readCompletion } from "./readCompletion";
 import { cn } from "@/lib/utils";
@@ -19,6 +22,8 @@ import type { ChatMessage } from "@/lib/sandboxChatStore";
 export interface ChatDeployment {
   threadId: string | null;
   modelName: string;
+  engine?: string;
+  model_type?: string;
 }
 
 const examples = [
@@ -31,6 +36,13 @@ export function ChatInterface({ deployment }: { deployment: ChatDeployment }) {
   const { messages, setMessages, clear } = useSandboxChat(deployment.threadId);
   const [input, setInput] = useState("");
   const [systemPrompt, setSystemPrompt] = useState("");
+  const acceptsFiles = deployment.model_type === "inference" &&
+    ["vllm", "vllm-omni", "vllm_omni", "sglang", "openai", "generic"].includes(deployment.engine ?? "");
+  const picker = useRef<HTMLInputElement>(null);
+  const [file, setFile] = useState<File>();
+  const [fileError, setFileError] = useState("");
+  // Keep the single file question and reply out of saved and replayed history.
+  const [fileTurn, setFileTurn] = useState<ChatMessage[]>([]);
   const [pending, setPending] = useState<ChatMessage | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
@@ -52,7 +64,7 @@ export function ChatInterface({ deployment }: { deployment: ChatDeployment }) {
   useEffect(() => {
     const log = conversation.current;
     if (log && followOutput.current) log.scrollTop = log.scrollHeight;
-  }, [messages, pending, draft, showSettings]);
+  }, [messages, fileTurn, pending, draft, showSettings]);
 
   function handleClear() {
     if (!confirmClear) {
@@ -60,25 +72,21 @@ export function ChatInterface({ deployment }: { deployment: ChatDeployment }) {
       return;
     }
     clear();
+    setFileTurn([]);
     setConfirmClear(false);
     composer.current?.focus();
   }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!input.trim() || request.current) return;
+    if (!input.trim() || request.current || (fileError && !file)) return;
 
     // Only completed turns belong in the next prompt. Never replay model reasoning.
-    const history = messages.map((m) => ({
+    const attachment = acceptsFiles ? file : undefined;
+    const history = attachment ? [] : messages.map((m) => ({
       role: m.role,
       content: m.role === "assistant" ? parseThinking(m.content, m.reasoning).answer : m.content,
     }));
-    const fullMessages = [
-      ...(systemPrompt.trim() ? [{ role: "system", content: systemPrompt.trim() }] : []),
-      ...history,
-      { role: "user", content: input.trim() },
-    ];
-
     const userMessage: ChatMessage = {
       id: crypto.randomUUID(),
       role: "user",
@@ -87,6 +95,8 @@ export function ChatInterface({ deployment }: { deployment: ChatDeployment }) {
     };
     followOutput.current = true;
     setPending(userMessage);
+    setFileTurn([]);
+    setFileError("");
     setInput("");
     setConfirmClear(false);
     const controller = new AbortController();
@@ -94,11 +104,20 @@ export function ChatInterface({ deployment }: { deployment: ChatDeployment }) {
     const started = performance.now();
 
     try {
+      const token = getToken();
+      if (!token) throw new SandboxError("Sign in again to test this deployment.");
+      const question = attachment ? await chatContent(userMessage.content, attachment, controller.signal) : userMessage.content;
+      controller.signal.throwIfAborted();
+      const fullMessages = [
+        ...(systemPrompt.trim() ? [{ role: "system", content: systemPrompt.trim() }] : []),
+        ...history,
+        { role: "user", content: question },
+      ];
       const response = await fetch(`${INFERENCE_URL.replace(/\/$/, "")}/v1/chat/completions`, {
-        method: "POST",
+        method: "POST", redirect: "error", cache: "no-store",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${getToken()}`,
+          Authorization: `Bearer ${token}`,
           "x-sandbox": "true",
         },
         signal: controller.signal,
@@ -111,6 +130,7 @@ export function ChatInterface({ deployment }: { deployment: ChatDeployment }) {
       });
 
       if (!response.ok) {
+        if (attachment) throw new SandboxError(`File request failed (HTTP ${response.status}). Check the format and the model’s supported inputs.`);
         const err = await response.json().catch(() => ({}));
         throw new Error(err.detail || `API Error: ${response.status}`);
       }
@@ -129,10 +149,17 @@ export function ChatInterface({ deployment }: { deployment: ChatDeployment }) {
         firstTextMs,
         timestamp: new Date(),
       };
-      setMessages(prev => [...prev, userMessage, assistantMessage]);
+      if (attachment) {
+        setFileTurn([userMessage, assistantMessage]);
+        setFile(undefined);
+      } else {
+        setMessages(prev => [...prev, userMessage, assistantMessage]);
+      }
     } catch (error) {
       setInput(input);
-      if (!controller.signal.aborted) toast.error(error instanceof Error ? error.message : "Failed to generate response");
+      if (controller.signal.aborted) setFile(undefined);
+      else if (attachment) setFileError(error instanceof SandboxError ? error.message : "Could not read the file response.");
+      else toast.error(error instanceof Error ? error.message : "Failed to generate response");
     } finally {
       request.current = null;
       setDraft("");
@@ -154,7 +181,7 @@ export function ChatInterface({ deployment }: { deployment: ChatDeployment }) {
           <span className="sr-only">System prompt and </span>Settings
         </Button>
         <Button type="button" variant="ghost" size="sm" onClick={handleClear}
-          disabled={!!pending || !messages.length} className={cn("px-2 text-[13px]", confirmClear && "bg-muted")}>
+          disabled={!!pending || !(messages.length || fileTurn.length)} className={cn("px-2 text-[13px]", confirmClear && "bg-muted")}>
           <Trash2 size={15} />{confirmClear ? "Confirm clear" : "Clear"}
         </Button>
       </div>
@@ -169,7 +196,7 @@ export function ChatInterface({ deployment }: { deployment: ChatDeployment }) {
           </div>
         </fieldset>
       )}
-      {!messages.length && !pending ? (
+      {!messages.length && !fileTurn.length && !pending ? (
         <div className="flex min-h-0 flex-1 overflow-y-auto">
           <div className="m-auto flex max-w-full flex-col items-center gap-4 p-4 sm:gap-5">
             <div className="hidden size-11 place-items-center bg-foreground text-background sm:grid">
@@ -199,6 +226,10 @@ export function ChatInterface({ deployment }: { deployment: ChatDeployment }) {
           }}>
           <div className="mx-auto max-w-4xl divide-y px-4 sm:px-6">
             {messages.map(message => <ChatMessageItem key={message.id} message={message} model={deployment.modelName} />)}
+            {!!fileTurn.length && <section>
+              <p className="pt-4 text-xs text-muted-foreground">File question · Cleared on your next message</p>
+              {fileTurn.map(message => <ChatMessageItem key={message.id} message={message} model={deployment.modelName} />)}
+            </section>}
             {pending && <>
               <ChatMessageItem message={pending} />
               <div className="space-y-2 py-5 text-sm">
@@ -213,7 +244,24 @@ export function ChatInterface({ deployment }: { deployment: ChatDeployment }) {
         </div>
       )}
       <div className="mx-auto w-full max-w-4xl shrink-0 p-3 pt-2 sm:p-6 sm:pt-3">
+        {fileError && <div role="alert" className="mb-2 flex items-center gap-2 text-sm">
+          {fileError}
+          <button type="button" aria-label="Dismiss file error" className="console-icon ml-auto" onClick={() => setFileError("")}>
+            <X size={15} />
+          </button>
+        </div>}
         <div className="border border-input bg-background focus-within:border-foreground">
+          {acceptsFiles && file && <div className="border-b bg-sidebar px-3 py-2 text-xs">
+            <div className="flex items-center gap-2">
+              <Paperclip size={14} className="shrink-0" />
+              <span className="min-w-0 truncate font-medium">{file.name}</span>
+              <button type="button" disabled={!!pending} aria-label="Remove file" className="console-icon ml-auto"
+                onClick={() => { setFile(undefined); setFileError(""); composer.current?.focus(); }}>
+                <X size={15} />
+              </button>
+            </div>
+            <p className="text-muted-foreground">This question and reply stay out of saved chat and later prompts.</p>
+          </div>}
           <textarea
             ref={composer}
             aria-label="Message"
@@ -225,12 +273,31 @@ export function ChatInterface({ deployment }: { deployment: ChatDeployment }) {
                 event.currentTarget.form?.requestSubmit();
               }
             }}
-            placeholder="Type your message…"
+            placeholder={file ? "Ask about this file…" : "Type your message…"}
             rows={2}
             className="block max-h-[min(10rem,20dvh)] min-h-16 w-full resize-none bg-transparent px-4 py-3 text-base leading-relaxed outline-none [field-sizing:content] sm:text-sm"
             readOnly={!!pending}
           />
           <div className="flex items-center gap-3 px-2 pb-2 pl-4">
+            {acceptsFiles && !file && <div className="flex items-center">
+              <input type="file" ref={picker} hidden aria-label="Chat attachment" accept={chatFileTypes.join(",")}
+                disabled={!!pending} onChange={event => {
+                  const selected = event.currentTarget.files?.[0];
+                  event.currentTarget.value = "";
+                  if (!selected) return;
+                  const error = chatFileError(selected);
+                  setFileError(error ?? "");
+                  if (!error) setFile(selected);
+                  composer.current?.focus();
+                }} />
+              <Button type="button" size="sm" variant="ghost" disabled={!!pending} className="-ml-2 px-2"
+                onClick={() => picker.current?.click()}><Paperclip size={15} />Attach</Button>
+              <InfoHint label="File support">
+                Use a model that supports the file. Attach one PNG, JPEG, WAV or MP4 up to 16 MiB.
+                Images and video can be up to 4096 × 4096. Audio and video can be up to 60 seconds.
+                Use 16-bit PCM WAV with one or two channels at 8–48 kHz.
+              </InfoHint>
+            </div>}
             <span className="hidden text-xs text-muted-foreground sm:block">Shift + Enter for a new line</span>
             {pending ? (
               <Button key="stop" type="button" size="sm" className="ml-auto" onClick={() => {
@@ -240,7 +307,7 @@ export function ChatInterface({ deployment }: { deployment: ChatDeployment }) {
                 <Square size={12} fill="currentColor" /> Stop
               </Button>
             ) : (
-              <Button key="send" type="submit" size="sm" disabled={!input.trim()} className="ml-auto">
+              <Button key="send" type="submit" size="sm" disabled={!input.trim() || (!!fileError && !file)} className="ml-auto">
                 Send <ArrowUp size={16} />
               </Button>
             )}

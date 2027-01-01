@@ -43,6 +43,7 @@ async def deployment_options(
         DBDeployment.id.label("id"),
         DBDeployment.model_name.label("name"),
         DBDeployment.model_type,
+        DBDeployment.engine,
         DBDeployment.state.label("status"),
     ).where(
         DBDeployment.org_id == user.org_id,

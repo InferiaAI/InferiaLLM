@@ -4,6 +4,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AudioLines, Columns2, FileCheck2, Play, Plus, RefreshCw, Square, Trash2 } from "lucide-react";
 import { isAxiosError } from "axios";
 import { toast } from "sonner";
+import { Recording } from "@/components/sandbox/Recording";
+import { audioTasks } from "@/lib/audioTasks";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
@@ -32,16 +34,6 @@ const slots: Record<Config["mode"], Slot[]> = {
   review: [{ stage: "primary", label: "Draft" }, { stage: "secondary", label: "Reviewer" }],
   compare: [{ stage: "primary", label: "Model A" }, { stage: "secondary", label: "Model B" }],
 };
-
-function Recording({ blob }: { blob: Blob }) {
-  const player = useRef<HTMLAudioElement>(null);
-  useEffect(() => {
-    const url = URL.createObjectURL(blob);
-    player.current!.src = url;
-    return () => URL.revokeObjectURL(url);
-  }, [blob]);
-  return <audio className="w-full" controls aria-label="Voice reply" ref={player} />;
-}
 
 function Results({ mode, results }: { mode: Config["mode"]; results: Partial<Record<Stage, StageResult>> }) {
   if (!Object.keys(results).length) return null;
@@ -108,7 +100,9 @@ function Editor({ org }: { org: string }) {
   const failed = chat.isError || (voice && audio.isError);
   const complete = slots[config.mode].every(({ stage }) =>
     all.some(item => item.id === config[`${stage}_id`] &&
-      item.model_type === (stage === "speech" || stage === "transcription" ? "audio_generation" : "inference")));
+      (stage === "speech" || stage === "transcription"
+        ? item.model_type === "audio_generation" && audioTasks(item.engine).includes(stage)
+        : item.model_type === "inference")));
   const canSave = hasPermission(saved ? "deployment:update" : "deployment:create");
   const busy = running || writing;
   const currentPage = directory.data?.items ?? [];
@@ -226,8 +220,11 @@ function Editor({ org }: { org: string }) {
           {slots[config.mode].map(({ label, stage }) => {
             const key = `${stage}_id` as const;
             const source = stage === "transcription" || stage === "speech" ? audio : chat;
-            const options = (source.data?.items ?? []).filter(item =>
-              stage === "primary" ? item.id !== config.secondary_id : stage !== "secondary" || item.id !== config.primary_id);
+            const options = (source.data?.items ?? []).filter(item => {
+              if (stage === "primary") return item.id !== config.secondary_id;
+              if (stage === "secondary") return item.id !== config.primary_id;
+              return audioTasks(item.engine).includes(stage);
+            });
             const value = config[key] || "";
             return <label className="min-w-0 space-y-2" key={stage}>
               <span className="block font-medium">{label}</span>

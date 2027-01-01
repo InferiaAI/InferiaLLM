@@ -23,6 +23,8 @@ const components: Components = {
       {children}
     </a>
   ),
+  // A generated URL must never trigger a browser request on its own.
+  img: ({ alt }) => <span>{alt || "Image omitted"}</span>,
   // Fenced code blocks arrive wrapped in <pre><code>; render them via CodeBlock.
   pre: ({ children }) => {
     const { code, language } = extractFencedCode(children);

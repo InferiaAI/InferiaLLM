@@ -863,5 +863,4 @@ async def get_insights_filters(
         models=models,
         ip_addresses=ip_addresses,
         status_options=["all", "success", "error"],
-        deployment_types=["all", "inference", "embedding"],
     )

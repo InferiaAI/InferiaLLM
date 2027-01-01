@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { toast } from "sonner";
-import { INFERENCE_URL } from "@/lib/api";
+import { sandboxPost, SandboxError } from "@/lib/sandboxGateway";
 import { getToken } from "@/lib/tokenStore";
 import { clearChat, loadChat, saveChat, type ChatMessage } from "@/lib/sandboxChatStore";
 
@@ -81,10 +81,10 @@ export function useSandboxChat(threadId: string | null, opts?: UseSandboxChatOpt
     ]);
 
     try {
-      const base = INFERENCE_URL.replace(/\/$/, "");
       const token = getToken();
+      if (!token) throw new SandboxError("Sign in again to test this deployment.");
       const isImage = opts.isImageModel ?? false;
-      const endpoint = isImage ? "/v1/images/generations" : "/v1/chat/completions";
+      const endpoint = isImage ? "images/generations" : "chat/completions";
       const body: Record<string, unknown> = isImage
         ? {
             model: opts.modelName,
@@ -99,21 +99,8 @@ export function useSandboxChat(threadId: string | null, opts?: UseSandboxChatOpt
             ...(extraBody && Object.keys(extraBody).length > 0 ? { extra_body: extraBody } : {}),
           };
 
-      const res = await fetch(`${base}${endpoint}`, {
-        method: "POST",
-        signal: controller.signal,
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-          "x-sandbox": "true",
-        },
-        body: JSON.stringify(body),
-      });
-
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({})) as { detail?: string };
-        throw new Error(err.detail || `API Error: ${res.status}`);
-      }
+      const post = sandboxPost(token, controller.signal);
+      const res = await post(endpoint, body);
 
       let content = "";
       let imageUrl: string | undefined;
@@ -168,7 +155,7 @@ export function useSandboxChat(threadId: string | null, opts?: UseSandboxChatOpt
         },
       ]);
     } catch (err) {
-      if (!controller.signal.aborted) toast.error(err instanceof Error ? err.message : "Failed to generate");
+      if (!controller.signal.aborted) toast.error(err instanceof SandboxError ? err.message : "Could not read a valid response from the gateway.");
     } finally {
       if (request.current === controller) {
         request.current = null;

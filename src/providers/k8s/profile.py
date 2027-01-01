@@ -4,9 +4,36 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+from typing import Annotated
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+UtcTime = Annotated[str, Field(pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")]
+
+
+class WarmWindow(BaseModel):
+    """A daily floor for predictable demand, in UTC to avoid clock changes."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    start: UtcTime
+    end: UtcTime
+    replicas: int = Field(ge=2, le=50)
+
+    def trigger(self) -> dict:
+        def cron(value):
+            hour, minute = map(int, value.split(":"))
+            return f"{minute} {hour} * * *"
+
+        return {
+            "type": "cron",
+            "metadata": {
+                "timezone": "UTC", "start": cron(self.start), "end": cron(self.end),
+                "desiredReplicas": str(self.replicas),
+            },
+        }
 
 
 class VllmProfile(BaseModel):
@@ -25,6 +52,7 @@ class VllmProfile(BaseModel):
     model_cache_gib: int | None = Field(default=None, ge=1, le=16384)
     min_replicas: int = Field(default=1, ge=1, le=50)
     max_replicas: int = Field(default=3, ge=1, le=50)
+    warm_window_utc: WarmWindow | None = None
     scale_down_seconds: int = Field(default=300, ge=0, le=3600)
     lmcache_cpu_gb: int = Field(default=0, ge=0, le=1024)
     llm_d_kv_events: bool = False
@@ -33,6 +61,12 @@ class VllmProfile(BaseModel):
     def validate_limits(self):
         if self.min_replicas > self.max_replicas:
             raise ValueError("min_replicas exceeds max_replicas")
+        window = self.warm_window_utc
+        if window:
+            if window.start == window.end:
+                raise ValueError("Warm window start and end must differ")
+            if not self.min_replicas < window.replicas <= self.max_replicas:
+                raise ValueError("Warm replicas must exceed min_replicas and fit max_replicas")
         if self.lmcache_cpu_gb and not self.image:
             raise ValueError("LMCache needs a digest-pinned image with LMCache installed")
         if self.llm_d_kv_events and self.lmcache_cpu_gb:

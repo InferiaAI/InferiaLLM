@@ -32,9 +32,9 @@ EXTERNAL_PROVIDERS = {
 }
 TEXT_INFERENCE_ENGINES = {"vllm", "sglang", "ollama", "generic"}
 EMBEDDING_ENGINES = {"infinity", "tei"}
-IMAGE_ENGINES = {"inferia-diffusion"}
-VIDEO_ENGINES = {"inferia-diffusion"}
-AUDIO_ENGINES = {"speaches"}
+IMAGE_ENGINES = {"inferia-diffusion", "vllm-omni", "openai"}
+VIDEO_ENGINES = {"inferia-diffusion", "vllm-omni", "openai"}
+AUDIO_ENGINES = {"speaches", "openai", "vllm", "vllm-omni"}
 
 # Backward-compat aliases
 EXTERNAL_ENGINES = EXTERNAL_PROVIDERS
@@ -72,6 +72,7 @@ def get_adapter(engine: str) -> ProviderAdapter:
         **{name: ComputeAdapter() for name in TEXT_INFERENCE_ENGINES},
         # Speech engines (OpenAI-compatible /v1/audio/*)
         "speaches": ComputeAdapter(),
+        "vllm-omni": ComputeAdapter(),
         # Embedding engines (OpenAI-compatible for embeddings)
         "infinity": EmbeddingAdapter(),
         "tei": EmbeddingAdapter(),

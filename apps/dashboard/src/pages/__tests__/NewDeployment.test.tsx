@@ -175,6 +175,25 @@ describe("Existing endpoints", () => {
     expect(api.post).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["image_generation", "/images/generations"],
+    ["video_generation", "/videos"],
+  ])("registers %s using the base URL and upstream model ID", async (task, path) => {
+    renderPage("?source=endpoint");
+    enter("Model type", task);
+    enter("Model ID", "org/source");
+    enter("Deployment name", "studio");
+    enter("Endpoint URL", "https://media.example/v1" + path);
+    expect(button("Register endpoint")).toBeDisabled();
+    enter("Endpoint URL", "https://media.example/v1");
+    fireEvent.click(button("Register endpoint"));
+    await screen.findByText("Deployment list");
+    expect(api.post).toHaveBeenCalledWith("/deployment/deploy", expect.objectContaining({
+      engine: "openai", model_type: task, workload_type: "external", endpoint: "https://media.example/v1",
+      model_name: "studio", configuration: { provider: "openai", model: "org/source" },
+    }), expect.any(Object));
+  });
+
   it("opens audio directly, rejects unsafe and operation URLs and registers only the base URL", async () => {
     renderPage("?type=audio");
     expect(screen.getByLabelText("Model type")).toHaveValue("audio");

@@ -291,6 +291,19 @@ describe("Stream measurements", () => {
     expect(rows.map(row => row.split(",")[8])).toEqual(["40", "", "", "", "", "", ""]);
   });
 
+  it.each([["Images", "image_generation"], ["Video", "video_generation"], ["Audio", "audio_generation"]])(
+    "measures %s requests without token fields in tables or CSV", async (label, type) => {
+      renderPage("/dashboard/insights?deploymentType=" + type);
+      await screen.findByTitle(REQUEST_ID);
+      expect(screen.getByRole("button", { name: label })).toHaveAttribute("aria-pressed", "true");
+      expect(service.getSummary).toHaveBeenCalledWith(expect.objectContaining({ deployment_type: type }), expect.any(AbortSignal));
+      expect(screen.queryByText(/token/i)).toBeNull();
+      expect(screen.getByRole("columnheader", { name: "Total duration" })).toBeInTheDocument();
+      if (type === "video_generation") expect(screen.getByText(/Queued jobs can finish later/)).toBeInTheDocument();
+      expect(await exportCSV()).not.toMatch(/token/i);
+    },
+  );
+
   it("keeps generation metrics out of embedding reports", async () => {
     renderPage("/dashboard/insights?deploymentType=embedding");
     await screen.findByTitle(REQUEST_ID);

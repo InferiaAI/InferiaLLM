@@ -2,7 +2,7 @@ import api from "@/lib/api";
 
 export type InsightsStatus = "all" | "success" | "error";
 export type InsightsGranularity = "hour" | "day";
-export type InsightsDeploymentType = "all" | "inference" | "embedding";
+export type InsightsDeploymentType = "all" | "inference" | "embedding" | "image_generation" | "video_generation" | "audio_generation";
 
 export interface InsightsQueryParams {
     start_time: string;

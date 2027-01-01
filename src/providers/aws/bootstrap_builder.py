@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import shlex
 
+from common.worker_compose import omni_image
+
 
 class InvalidBootstrapInput(ValueError):
     """Raised when an input field is unsafe for shell interpolation."""
@@ -128,7 +130,7 @@ docker run -d --name inferia-worker --restart=always --stop-timeout=120 $GPU_FLA
   -e ALLOCATABLE_GPU_OVERRIDE={gpu_count_literal} \
   -e ALLOCATABLE_GPU_MODELS_OVERRIDE={gpu_models_override} \
   -e READINESS_TIMEOUT_SECONDS={readiness_timeout_seconds} \
-  {image_full}
+  {omni_env}{image_full}
 
 # --- inferia diagnostic block (cloud-init console output) ---------------------
 # Reachability checks + worker container logs piped to the cloud-init console
@@ -308,6 +310,7 @@ def build_user_data(
     # filter. Leave it empty on CPU tiers so the worker won't try to
     # match GPU-only recipes.
     gpu_models_override = "NVIDIA" if is_gpu else ""
+    omni = omni_image() if is_gpu else None
 
     return _TEMPLATE.format(
         bootstrap_token=shlex.quote(bootstrap_token),
@@ -322,5 +325,6 @@ def build_user_data(
         nvidia_block=nvidia_block,
         gpu_flag_line=gpu_flag_line,
         gpu_models_override=gpu_models_override,
+        omni_env=f"-e INFERIA_IMAGE_VLLM_OMNI={shlex.quote(omni)} " if omni else "",
         readiness_timeout_seconds=int(readiness_timeout_seconds),
     )

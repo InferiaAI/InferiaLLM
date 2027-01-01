@@ -11,7 +11,7 @@ Start with the [32-GPU walkthrough](operations/fleet.md) if Kubernetes manages y
 | Bring a site online | [First visit](operations/acceptance.md) · [Site check](operations/site.md) · [Enterprise setup](operations/enterprise.md) · [Architecture](architecture.md) · [Scaling](operations/platform.md) · [Access](operations/auth.md) |
 | Install and configure | [Compose](operations/containers.md) · [Kubernetes](operations/control-plane.md) · [Compute adapters](../src/orchestration/ADAPTERS.md) · [Operator API](../src/orchestration/API.md) |
 | Publish a recipe | [Approval and rollout](operations/recipes.md) · [Measure performance](operations/tuning.md) · [Multi-model](operations/multi-model.md) |
-| Serve models | [Workers](../apps/worker/README.md) · [vLLM on Kubernetes](operations/kubernetes.md) · [Routing](operations/gateway-routing.md) |
+| Serve models | [Model and file support](operations/model-support.md) · [Workers](../apps/worker/README.md) · [vLLM on Kubernetes](operations/kubernetes.md) · [Routing](operations/gateway-routing.md) |
 | Plan and test capacity | [Sizing](operations/capacity.md) · [Load testing](operations/load-testing.md) |
 | Sell inference | [Customer and distributor accounts](operations/distribution.md) |
 | Manage risk and changes | [Controls and evidence](operations/security.md) · [Upgrade and rollback](operations/platform.md#upgrade-and-rollback) · [Security reports](../SECURITY.md) |

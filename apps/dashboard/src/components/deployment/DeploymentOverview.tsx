@@ -1,4 +1,5 @@
 import { CheckCircle2, Loader2, AlertCircle, StopCircle, RefreshCcw, Copy, Database, Cpu, Clock, Activity, Gauge } from "lucide-react"
+import { audioTasks } from "@/lib/audioTasks"
 import { toast } from "sonner"
 import { cn } from "@/lib/utils"
 import { useState } from "react"
@@ -67,7 +68,7 @@ export default function DeploymentOverview({ deployment }: DeploymentOverviewPro
     const state = (deployment?.state || deployment?.status || "Unknown").toUpperCase()
     const ready = state === "READY" || state === "RUNNING"
     const routes = isEmbedding ? ["embeddings"]
-        : isAudio ? ["audio/transcriptions", "audio/speech"]
+        : isAudio ? audioTasks(deployment.engine).map(task => task === "speech" ? "audio/speech" : "audio/transcriptions")
         : isVideoGen ? ["videos/generations"]
         : isImageGen ? ["images/generations"]
         : ["chat/completions"]
@@ -125,12 +126,12 @@ export default function DeploymentOverview({ deployment }: DeploymentOverviewPro
     if (!deployment) return null
 
     const tryModel = ready && deploymentId && deployment.workload_type !== "training" && (
-        <Link
-            className="self-center text-sm font-medium text-primary hover:underline"
-            to={isAudio ? "/dashboard/multi-model" : `/dashboard/sandbox?deployment=${encodeURIComponent(deploymentId)}`}
-        >
-            {isAudio ? "Open Multi-model" : "Open in Sandbox"}
-        </Link>
+        <div className="flex flex-wrap gap-4 self-center text-sm font-medium text-primary">
+            <Link className="hover:underline" to={`/dashboard/sandbox?deployment=${encodeURIComponent(deploymentId)}`}>
+                Open in Sandbox
+            </Link>
+            {isAudio && <Link className="hover:underline" to="/dashboard/multi-model">Open Multi-model</Link>}
+        </div>
     )
 
     return (
@@ -347,7 +348,7 @@ export default function DeploymentOverview({ deployment }: DeploymentOverviewPro
                         <>
                             <h3 className="text-base font-semibold">Application API</h3>
                             <p className="mt-1 mb-3 text-sm text-muted-foreground">
-                                {isAudio ? "Choose the audio route your model supports. " : ""}
+                                {isAudio && routes.length > 1 ? "Choose the audio route your model supports. " : ""}
                                 Use a workspace API key{deployment.model_name && (
                                     <> and set <code>model</code> to <code className="break-all text-foreground">{deployment.model_name}</code></>
                                 )}. InferiaLLM checks access and records usage.
@@ -356,6 +357,12 @@ export default function DeploymentOverview({ deployment }: DeploymentOverviewPro
                                 <EndpointAddress key={route} label={`${route} endpoint`}
                                     url={`${inferenceBaseUrl}/v1/${route}`} />
                             ))}
+                            {isVideoGen && (
+                                <p className="mt-3 break-words text-sm text-muted-foreground">
+                                    For a queued video, use the returned ID and the same key to check progress.{" "}
+                                    <code className="break-all">GET {inferenceBaseUrl}/v1/videos/{"{id}"}?model={encodeURIComponent(deployment.model_name || "")}</code>
+                                </p>
+                            )}
                             {deployment.endpoint_url && (
                                 <div className="mt-6 border-t pt-4">
                                     <button type="button" aria-expanded={showRawEndpoint}

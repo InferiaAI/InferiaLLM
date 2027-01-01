@@ -356,6 +356,10 @@ def run(path, args):
             )
             if filters.get("client_ip_logging") is not False or filters["ip_addresses"]:
                 raise SystemExit("Unexpected client IP collection")
+            if preview:
+                from scripts.smoke.fixed_services import prepare
+
+                services = prepare(stack, client, env, check=args.check_preview)
             print(
                 "Dashboard totals matched. No addresses or request bodies retained in inference logs."
             )
@@ -363,7 +367,7 @@ def run(path, args):
             from scripts.smoke.preview import launch
 
             bootstrap.close()
-            launch(path, env, cli, opts, expected=expected, keep_open=args.preview)
+            launch(path, env, cli, opts, expected=expected, keep_open=args.preview, services=services)
 
 
 def main():

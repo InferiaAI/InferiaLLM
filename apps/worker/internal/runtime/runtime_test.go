@@ -215,6 +215,7 @@ func (c *observingDocker) Stop(ctx context.Context, id string, seconds int) erro
 }
 
 func TestUnloadModel_DrainBudgetAndAdmission(t *testing.T) {
+	t.Setenv("INFERIA_IMAGE_VLLM_OMNI", "mirror.example/omni@sha256:"+strings.Repeat("a", 64))
 	for _, name := range []string{"vllm", "vllm-omni"} {
 		t.Run(name, func(t *testing.T) {
 			fc := fake.New()
@@ -234,7 +235,7 @@ func TestUnloadModel_DrainBudgetAndAdmission(t *testing.T) {
 					t.Fatal(args)
 				}
 			} else if strings.Contains(args, "--shutdown-timeout") {
-				t.Fatalf("unexpected flag on older runtime: %s", args)
+				t.Fatalf("unexpected flag on Omni: %s", args)
 			}
 			rt.cfg.Docker = &observingDocker{fc, func(seconds int) {
 				if seconds != want || rt.StatusOf("dep") != StateStopping || rt.EndpointURL("dep") != "" {

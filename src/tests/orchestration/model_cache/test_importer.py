@@ -137,6 +137,16 @@ class TestTheHuggingFaceFormat:
         assert (dest / "config.json").is_file()
         assert (dest / "model.safetensors").read_bytes() == b"W" * 4096
 
+    @pytest.mark.parametrize("revision", ["b" * 40, ""])
+    def test_mixed_commit_metadata_cannot_publish_a_snapshot(self, cache, revision):
+        stage = _hf_staging(cache)
+        dest = cache.hf_dir("meta/llama", "main")
+        record = stage / ".cache/huggingface/download/model.safetensors.metadata"
+        record.write_text(f"{revision}\netag-w\n1700000000.0\n")
+        with pytest.raises(ValueError, match="revisions"):
+            importer.hf_import(stage, dest, importer.hf_files(stage))
+        assert not (dest / "config.json").exists()
+
     def test_it_links_rather_than_copies(self, cache):
         stage = _hf_staging(cache)
         dest = cache.hf_dir("meta/llama", "main")

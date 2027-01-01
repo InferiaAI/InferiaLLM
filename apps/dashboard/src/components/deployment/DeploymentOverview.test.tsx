@@ -71,11 +71,28 @@ describe("DeploymentOverview — endpoint display with default INFERENCE_URL", (
       </QueryClientProvider>,
       { wrapper: MemoryRouter }
     );
+    expect(screen.getByRole("link", { name: "Open in Sandbox" })).toHaveAttribute("href", "/dashboard/sandbox?deployment=dep-001");
     expect(screen.getByRole("link", { name: "Open Multi-model" })).toHaveAttribute("href", "/dashboard/multi-model");
     expect(screen.getByText(location.origin + "/inf/v1/audio/transcriptions")).toBeInTheDocument();
     expect(screen.getByText(location.origin + "/inf/v1/audio/speech")).toBeInTheDocument();
     expect(screen.queryByText(/chat\/completions/)).not.toBeInTheDocument();
   });
+
+  it.each([["image_generation", "images"], ["video_generation", "videos"]])(
+    "shows the gateway route and Sandbox for %s", async (model_type, path) => {
+      const { default: DeploymentOverview } = await import("./DeploymentOverview");
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <DeploymentOverview deployment={{ ...baseDeployment, model_type, engine: "openai", workload_type: "external" }} />
+        </QueryClientProvider>,
+        { wrapper: MemoryRouter }
+      );
+      expect(screen.getByText(location.origin + "/inf/v1/" + path + "/generations")).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: "Open in Sandbox" })).toHaveAttribute("href", "/dashboard/sandbox?deployment=dep-001");
+      expect(screen.queryByText(/chat\/completions/)).not.toBeInTheDocument();
+      if (path === "videos") expect(screen.getByText("GET " + location.origin + "/inf/v1/videos/{id}?model=llama3")).toBeInTheDocument();
+    },
+  );
 
   it("shows the chat completions endpoint", async () => {
     const { default: DeploymentOverview } = await import("./DeploymentOverview");

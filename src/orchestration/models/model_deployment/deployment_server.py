@@ -21,6 +21,8 @@ from orchestration.v1 import (
 )
 
 from common.service_ports import orchestration_grpc_addr
+from common.worker_compose import omni_image
+from orchestration.models.model_deployment.artifacts import HF_RECIPES
 from orchestration.models.model_deployment.vllm_settings import (
     VLLM_ENGINES,
     invalid_settings,
@@ -28,10 +30,6 @@ from orchestration.models.model_deployment.vllm_settings import (
     settings_for_dispatch,
 )
 from common.exception_handlers import errors_without_input
-
-from orchestration.repositories.provider_repo import (
-    ProviderResourceRepository,
-)
 
 from orchestration.provisioning.engine.registry import (
     get_adapter,
@@ -988,12 +986,14 @@ async def deployment_preflight(req: PreflightRequest):
 
         # Check 2: Model format compatibility
         if hf_info and req.engine:
-            fmt = await check_model_format(req.model_id, req.engine, _hf_token, **pin)
+            fmt = await check_model_format(
+                req.model_id, req.engine, _hf_token, hf_info=hf_info, **pin
+            )
             if fmt.skipped:
                 checks.append(PreflightCheckResult(
                     check="model_format",
                     passed=True,
-                    message=f"Format check not required for {req.engine}.",
+                    message="Model file layout was not verified.",
                 ))
             elif fmt.compatible:
                 checks.append(PreflightCheckResult(
@@ -1042,7 +1042,8 @@ async def deployment_preflight(req: PreflightRequest):
 
         # Check 4: Pipeline tag vs engine compatibility
         if hf_info and req.engine:
-            pipe = check_pipeline_compatibility(hf_info, req.engine, req.model_type)
+            task = req.model_type if "model_type" in req.model_fields_set else None
+            pipe = check_pipeline_compatibility(hf_info, req.engine, task)
             if pipe.skipped:
                 checks.append(PreflightCheckResult(
                     check="pipeline_compatible",
@@ -1579,8 +1580,12 @@ async def deploy_recipe(launch: approved.RecipeLaunch, request: Request):
         "approved_recipe": recipe.public(),
         **recipe.settings.model_dump(exclude_none=True),
     }
+    # Both immediate loads and later starts read runtime flags from config.
+    if recipe.source != "endpoint" and recipe.model_type != "inference":
+        config["config"] = {"model_type": recipe.model_type}
     if recipe.pinned_weights:
         config["revision"] = recipe.revision
+    if recipe.source != "endpoint" and recipe.engine in HF_RECIPES:
         from orchestration.models.model_cache import deps as cache
 
         token = None
@@ -1595,7 +1600,8 @@ async def deploy_recipe(launch: approved.RecipeLaunch, request: Request):
             check = await deployment_preflight(
                 PreflightRequest(
                     model_id=recipe.model,
-                    revision=recipe.revision,
+                    # A site runtime release is not a model commit.
+                    revision=config.get("revision"),
                     engine=recipe.engine,
                     model_type=recipe.model_type,
                     hf_token=token,
@@ -1762,18 +1768,15 @@ async def _launch_deployment(req: DeployModelRequest, request: Request):
             detail="ami_id is required for vLLM deployments on AWS",
         )
 
-    # 1b'. vLLM Omni is a GPU container engine we only support on the AWS
-    # provisioning path (the dashboard restricts it to AWS pools too). Reject
-    # it on any other provider with an actionable 422 rather than letting it
-    # provision a node that can't run the recipe.  Inferia Diffusion is no
-    # longer gated here — Nosana and other direct-provision providers handle
-    # it via their own job builder / adapter.
-    # They deploy like sglang/ollama — no engine AMI required.
-    if (req.engine or "").lower() in ("vllm-omni",) and _provider != "aws":
-        raise HTTPException(
-            status_code=422,
-            detail=f"engine '{req.engine}' is only supported on AWS pools",
-        )
+    # Site workers select their own image. On AWS, bootstrap has to pass it
+    # to the worker, so fail before provisioning a GPU without a usable pin.
+    if (req.engine or "").lower() == "vllm-omni" and (reviewed or {}).get("source") != "endpoint":
+        mode = adapter_class(_provider).POOL_MODE
+        if mode == "aws":
+            if not omni_image():
+                raise HTTPException(422, "Set INFERIA_IMAGE_VLLM_OMNI to an image pinned by SHA-256 before launching on AWS.")
+        elif mode != "worker" or (reviewed or {}).get("source") != "release":
+            raise HTTPException(422, "Omni requires an approved worker release or a configured AWS pool.")
 
     _refuse_invalid_vllm_settings(req.configuration)
 
@@ -1808,6 +1811,8 @@ async def _launch_deployment(req: DeployModelRequest, request: Request):
     )
     _recipe = (req.engine or "vllm").lower()
     _revision = revision_from(req.configuration) if _recipe in VLLM_ENGINES else None
+    if _recipe == "vllm-omni" and _revision:
+        raise HTTPException(422, "Omni uses a site release. Model revision pins are not supported.")
     _uri = resolve_artifact_uri(
         configuration=req.configuration,
         inference_model=req.inference_model,

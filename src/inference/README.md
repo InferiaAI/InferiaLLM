@@ -1,406 +1,76 @@
-# Inference Gateway
+# Inference gateway
 
-The Inference Gateway resolves a deployment, checks access and quotas, then forwards the request to a worker, an inference engine or an external provider.
+The gateway checks access to a deployment and forwards the request to its worker or upstream service. Use `http://localhost:8000/inf/v1` for local testing in unified mode. In production use the private HTTPS address and a deployment-scoped bearer key. Keep the [hosted portal and customer keys](../../docs/operations/distribution.md) separate.
 
-Use `http://localhost:8000/inf` as the base URL for the paths below in unified mode. A standalone inference service defaults to port 8001. See [routing and admission control](../../docs/operations/gateway-routing.md) for prefix affinity, external proxies, concurrency limits and monitoring.
+For each request send the **deployment name** in `model`. InferiaLLM resolves the model identifier used by the engine. Check [model support](../../docs/operations/model-support.md) before registering a service. An engine can implement a subset of the operations below.
 
----
+## Text and embeddings
 
-## Endpoints
+| Method and path relative to the base | Request | Response |
+| --- | --- | --- |
+| `GET /models` | Bearer token | Visible models |
+| `POST /chat/completions` | JSON with `model`, `messages` and optional `stream` | Chat choices or server-sent events ending in `[DONE]` |
+| `POST /messages` | Anthropic-compatible messages. Use a bearer token or `x-api-key`. | Converted messages or stream |
+| `POST /embeddings` | JSON with `model` and `input` | Vectors in `data` |
 
-### List Models
+For a file question, use a compatible chat deployment. This example sends a local image inline. Set `INFERIA_BASE` to the private base URL including `/inf/v1`.
 
-```
-GET /v1/models
-```
+```python
+import base64
+import os
+from pathlib import Path
+import httpx
 
-**Headers**:
-| Header | Required | Description |
-|--------|----------|-------------|
-| `Authorization` | Yes | `Bearer <token>` |
-| `x-sandbox` | No | `"true"` to enable sandbox mode |
-
-**Response**:
-```json
-{
-  "object": "list",
-  "data": [
-    {
-      "id": "model-name",
-      "object": "model",
-      "owned_by": "organization"
-    }
-  ]
-}
-```
-
----
-
-### Chat Completions
-
-```
-POST /v1/chat/completions
+image = base64.b64encode(Path("sample.png").read_bytes()).decode("ascii")
+response = httpx.post(
+    os.environ["INFERIA_BASE"] + "/chat/completions",
+    headers={"Authorization": "Bearer " + os.environ["INFERIA_API_KEY"]},
+    json={"model": "inspection", "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "Describe this part."},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + image}},
+    ]}]},
+    timeout=60,
+)
+response.raise_for_status()
+print(response.json()["choices"][0]["message"]["content"])
 ```
 
-**Headers**:
-| Header | Required | Description |
-|--------|----------|-------------|
-| `Authorization` | Yes | `Bearer <token>` |
-| `x-sandbox` | No | `"true"` to enable sandbox mode |
+Inline files are removed from the gateway's chat logging payload. Verify retention separately on the upstream server. See [file types and limits](../../docs/operations/model-support.md#ask-about-a-file).
 
-**Request Body**:
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `model` | string | Yes | Model identifier |
-| `messages` | array | Yes | Array of `{role, content}` objects |
-| `stream` | boolean | No | Enable SSE streaming |
-| `temperature` | float | No | Sampling temperature (0.0–2.0) |
-| `top_p` | float | No | Nucleus sampling (0.0–1.0) |
-| `max_tokens` | integer | No | Max tokens to generate |
-| `n` | integer | No | Number of completions |
-| `stop` | string/array | No | Stop sequences |
-| `presence_penalty` | float | No | Presence penalty |
-| `frequency_penalty` | float | No | Frequency penalty |
-| `seed` | integer | No | Random seed |
-| `tools` | array | No | Tool/function definitions |
-| `tool_choice` | string/object | No | Tool selection strategy |
-| `response_format` | object | No | Response format spec |
+## Audio
 
-**Response** (non-streaming):
-```json
-{
-  "id": "chatcmpl-...",
-  "object": "chat.completion",
-  "created": 1234567890,
-  "model": "model-name",
-  "choices": [
-    {
-      "index": 0,
-      "message": {
-        "role": "assistant",
-        "content": "Hello!"
-      },
-      "finish_reason": "stop"
-    }
-  ],
-  "usage": {
-    "prompt_tokens": 10,
-    "completion_tokens": 5,
-    "total_tokens": 15
-  }
-}
+Transcription accepts one multipart recording with a maximum request size of 25 MiB. Speech accepts JSON up to 64 KiB and 4,096 input characters. Choose a voice supported by the deployed model.
+
+```sh
+curl --fail "$INFERIA_BASE/audio/transcriptions" \
+  -H "Authorization: Bearer $INFERIA_API_KEY" \
+  -F model=transcriber -F file=@sample.wav
+
+curl --fail "$INFERIA_BASE/audio/speech" \
+  -H "Authorization: Bearer $INFERIA_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"narrator","input":"Ready.","voice":"alloy","response_format":"wav"}' \
+  --output reply.wav
 ```
 
-**Response** (streaming): Server-Sent Events (`text/event-stream`) with delta objects.
+## Images and video
 
----
+Use JSON with a maximum request size of 24 MiB. Send local files inline as base64, up to 16 MiB per file. Choose a resolution and duration your model supports. All paths use POST except job status.
 
-### Embeddings
+| Path | Fields in addition to `model` |
+| --- | --- |
+| `/images/generations` | `prompt`, optional `size`, `n` from 1 to 4, `response_format` |
+| `/images/edits` | `image`, `prompt`, optional `mask` |
+| `/images/variations` | `image` |
+| `/videos/generations` | `prompt`, optional `input_reference`, `size`, `seconds` from 4 to 20 |
+| `/videos/edits` | `video`, optional `prompt` |
+| `/videos/extensions` | `video`, `prompt` |
+| `GET /videos/{id}?model=<deployment>` | The same credential and deployment as the original request |
 
-```
-POST /v1/embeddings
-```
+OpenAI-compatible and Omni video services receive a single generation at `/v1/videos`. The gateway retrieves status and completed content from the same origin. Video editing, extensions and multiple outputs require a compatible diffusion service.
 
-**Headers**:
-| Header | Required | Description |
-|--------|----------|-------------|
-| `Authorization` | Yes | `Bearer <token>` |
-| `x-sandbox` | No | `"true"` to enable sandbox mode |
+A completed result contains a `data` list with inline `b64_json`, an image `url` or a `video_url`. A queued video has a signed `id`. [Poll that job](../../docs/operations/model-support.md#track-a-video) instead of submitting another request. Reject unexpected content types and sizes before decoding. Avoid loading an untrusted external link automatically.
 
-**Request Body**:
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `model` | string | Yes | Embedding model identifier |
-| `input` | string/array | Yes | Text(s) to embed |
+## Operations
 
-**Response**:
-```json
-{
-  "object": "list",
-  "data": [
-    {
-      "object": "embedding",
-      "embedding": [0.001, -0.002, ...],
-      "index": 0
-    }
-  ],
-  "model": "model-name",
-  "usage": {
-    "prompt_tokens": 10,
-    "total_tokens": 10
-  }
-}
-```
-
----
-
-### Image Generation
-
-```
-POST /v1/images/generations
-```
-
-**Headers**:
-| Header | Required | Description |
-|--------|----------|-------------|
-| `Authorization` | Yes | `Bearer <token>` |
-| `x-sandbox` | No | `"true"` to enable sandbox mode |
-
-**Request Body**:
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `model` | string | Yes | Image model identifier |
-| `prompt` | string | Yes | Text description |
-| `n` | integer | No | Number of images (default 1) |
-| `size` | string | No | Image size (e.g. `"512x512"`, `"1280x720"`) |
-| `response_format` | string | No | `"url"` or `"b64_json"` |
-| `quality` | string | No | `"hd"` or `"standard"` |
-| `style` | string | No | Style parameter |
-| `step` | integer | No | Diffusion steps |
-| `seed` | integer | No | Random seed |
-| `mode` | string | No | Generation mode |
-| `scheduler` | string | No | Scheduler type |
-| `strength` | float | No | Strength parameter |
-
-**Response**:
-```json
-{
-  "created": 1234567890,
-  "data": [
-    {
-      "url": "data:image/png;base64,...",
-      "b64_json": "..."
-    }
-  ]
-}
-```
-
----
-
-### Image Edits
-
-```
-POST /v1/images/edits
-```
-
-**Headers**: Same as image generation.
-
-**Request Body**:
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `model` | string | Yes | Image model identifier |
-| `prompt` | string | Yes | Edit instructions |
-| `image` | string | Yes | Base64 encoded source image |
-| `mask` | string | No | Base64 mask image |
-| `n` | integer | No | Number of results (default 1) |
-| `size` | string | No | Output size |
-| `strength` | float | No | Edit strength |
-| `step` | integer | No | Diffusion steps |
-| `seed` | integer | No | Random seed |
-
-**Response**: Same format as image generation.
-
----
-
-### Image Variations
-
-```
-POST /v1/images/variations
-```
-
-**Headers**: Same as image generation.
-
-**Request Body**:
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `model` | string | Yes | Image model identifier |
-| `image` | string | Yes | Base64 encoded source image |
-| `n` | integer | No | Number of variations (default 1) |
-| `size` | string | No | Output size |
-
-**Response**: Same format as image generation.
-
----
-
-### Video Generation
-
-```
-POST /v1/videos/generations
-```
-
-Video generation is **asynchronous**. The endpoint returns immediately with a video ID. Poll `GET /v1/videos/{video_id}` for completion.
-
-**Headers**:
-| Header | Required | Description |
-|--------|----------|-------------|
-| `Authorization` | Yes | `Bearer <token>` |
-| `x-sandbox` | No | `"true"` to enable sandbox mode |
-
-**Request Body**:
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `model` | string | Yes | Video model identifier |
-| `prompt` | string | Yes | Text description |
-| `n` | integer | No | Number of videos (default 1) |
-| `seconds` | integer | No | Video duration (4–20s) |
-| `size` | string | No | Resolution (e.g. `"1280x720"`) |
-| `input_reference` | string | No | Base64 image for image-to-video |
-| `seed` | integer | No | Random seed |
-| `step` | integer | No | Diffusion steps |
-| `mode` | string | No | Generation mode |
-| `scheduler` | string | No | Scheduler type |
-| `strength` | float | No | Strength parameter |
-
-**Response**:
-```json
-{
-  "id": "vid_...",
-  "status": "processing"
-}
-```
-
----
-
-### Video Edits
-
-```
-POST /v1/videos/edits
-```
-
-**Headers**: Same as video generation.
-
-**Request Body**:
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `model` | string | Yes | Video model identifier |
-| `video` | string | Yes | Base64 encoded source video |
-| `prompt` | string | No | Edit instructions |
-| `n` | integer | No | Number of results (default 1) |
-| `seconds` | integer | No | Output duration |
-
-**Response**: Same as video generation (async, poll for result).
-
----
-
-### Video Extensions
-
-```
-POST /v1/videos/extensions
-```
-
-**Headers**: Same as video generation.
-
-**Request Body**:
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `model` | string | Yes | Video model identifier |
-| `video` | string | Yes | Base64 encoded video to extend |
-| `prompt` | string | No | Extension guidance |
-| `n` | integer | No | Number of results (default 1) |
-| `seconds` | integer | No | Additional duration |
-
-**Response**: Same as video generation (async, poll for result).
-
----
-
-### Video Status (Polling)
-
-```
-GET /v1/videos/{video_id}?model=<model_name>
-```
-
-Poll this endpoint after initiating video generation, edits, or extensions.
-
-**Path Parameters**:
-| Param | Type | Description |
-|-------|------|-------------|
-| `video_id` | string | Video generation ID from the POST response |
-
-**Query Parameters**:
-| Param | Type | Required | Description |
-|-------|------|----------|-------------|
-| `model` | string | Yes | Model name used for the generation |
-
-**Headers**:
-| Header | Required | Description |
-|--------|----------|-------------|
-| `Authorization` | Yes | `Bearer <token>` |
-| `x-sandbox` | No | `"true"` to enable sandbox mode |
-
-**Response** (processing):
-```json
-{
-  "status": "processing",
-  "id": "vid_..."
-}
-```
-
-**Response** (completed):
-```json
-{
-  "object": "video",
-  "data": [
-    {
-      "id": "vid_...",
-      "url": "data:video/mp4;base64,...",
-      "video_url": "data:video/mp4;base64,..."
-    }
-  ]
-}
-```
-
-**Response** (failed): Returns HTTP 500 with error detail.
-
----
-
-## Error Responses
-
-Before streaming begins, a typical error response looks like this.
-
-```json
-{
-  "detail": "Error message"
-}
-```
-
-| Status | Description |
-|--------|-------------|
-| 400 | Bad request (missing required fields, invalid JSON) |
-| 401 | Unauthorized (invalid/missing API key) |
-| 404 | Deployment not found for model |
-| 429 | Rate limit exceeded (includes `Retry-After` header) |
-| 500 | Internal server error / generation failed |
-| 502 | Upstream provider error |
-| 503 | No eligible worker or upstream unavailable |
-| 504 | Request timed out |
-
-Once HTTP headers have been sent, an upstream failure can arrive as an SSE error event. Treat the stream as incomplete. The gateway does not replay a partially served request.
-
----
-
-## Policy Pipeline
-
-1. The control plane authenticates the request and resolves the organization and deployment.
-2. The gateway enforces the configured deployment RPM and user quota.
-3. Installed request extensions can decline chat requests. The Anthropic `/v1/messages` surface goes through the same chat pipeline.
-4. Routing picks the upstream and admission control bounds active and queued requests.
-5. Background logging records usage and latency according to the payload logging policy.
-
----
-
-## Supported Providers
-
-| Engine | Type | Format |
-|--------|------|--------|
-| `openai` | Text | OpenAI native |
-| `groq` | Text | OpenAI-compatible |
-| `cerebras` | Text | OpenAI-compatible |
-| `gemini` | Text | OpenAI-compatible |
-| `openrouter` | Text | OpenAI-compatible |
-| `anthropic` | Text | Anthropic → OpenAI conversion |
-| `cohere` | Text | Cohere → OpenAI conversion |
-| `vllm` | Text | OpenAI-compatible |
-| `ollama` | Text | OpenAI-compatible |
-| `infinity` | Embedding | OpenAI-compatible |
-| `tei` | Embedding | OpenAI-compatible |
-| `inferia-diffusion` | Image/Video | Custom paths (`/generate/v1/...`) |
+Keep the [routing and concurrency limits](../../docs/operations/gateway-routing.md) consistent across replicas. On 429, honor `Retry-After`. On a timeout, check job status or usage before reissuing a request. A live gateway alone cannot prove model readiness. [Check a deployed model](../../docs/operations/site.md) and test each media operation with an actual input before opening access.

@@ -16,7 +16,10 @@ async def test_only_the_pinned_commit_can_supply_an_offline_deployment(monkeypat
     sha = "a" * 40
     spec = {"config": {"revision": sha}} if worker else {"revision": sha}
     repo = AsyncMock()
-    repo.get_by_key.return_value = {"status": "cached", "commit_sha": cached}
+    repo.get_by_key.return_value = {
+        "status": "cached", "commit_sha": cached,
+        "file_meta": {"config.json": {}, "model.safetensors": {}},
+    }
     request = dict(recipe="vllm", artifact_uri="hf://org/m", cache_repo=repo)
     assert derive_cache_key("vllm", "hf://org/m", sha) == ("hf", "org/m", sha)
     blocked = await blocking_uncached_model(**request, revision=sha)
@@ -26,6 +29,24 @@ async def test_only_the_pinned_commit_can_supply_an_offline_deployment(monkeypat
     assert repo.get_by_key.await_count == 2
     for call in repo.get_by_key.await_args_list:
         assert call.kwargs == {"source": "hf", "model_id": "org/m", "revision": sha}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("files, blocked", [
+    ('{"config.json": {}, "pytorch_model.bin": {}}', None),
+    ({"config.json": {}, "model-00001-of-00002.safetensors": {}}, "org/m"),
+    ({"config.json": {}, "model.gguf": {}}, "org/m"),
+    ("[]", "org/m"),
+    (None, "org/m"),
+])
+async def test_offline_pinned_weights_need_a_complete_manifest(monkeypatch, files, blocked):
+    monkeypatch.setattr(cache_deps, "egress_allowed", lambda: False)
+    repo = AsyncMock()
+    sha = "a" * 40
+    repo.get_by_key.return_value = {"status": "cached", "commit_sha": sha, "file_meta": files}
+    assert await blocking_uncached_model(
+        recipe="vllm", artifact_uri="hf://org/m", cache_repo=repo, revision=sha
+    ) == blocked
 
 
 def test_derive_cache_key_hf():

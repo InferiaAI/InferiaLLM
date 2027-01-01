@@ -1,6 +1,6 @@
 # Offering hosted inference
 
-Install the optional [hosted extension](../../plugins/hosted/) for a customer portal, separate distributor credentials and prepaid text chat. A private installation can leave it disabled. Operators issue credit manually. Payment processing, email verification, password recovery and automated partner invoicing require separate systems.
+Install the optional [hosted extension](../../plugins/hosted/) for a customer portal, separate distributor credentials and prepaid inference. A private installation can leave it disabled. Operators issue credit manually. Payment processing, email verification, password recovery and automated partner invoicing require separate systems.
 
 ## Where to find it
 
@@ -14,9 +14,9 @@ Sign in as the local superadmin and open **Workspace → Distribution**. The ope
 
 ## Prepare the service
 
-1. Create a dedicated serving organization. Deploy each approved model and verify that the engine enforces the configured context and output limits and reports final token counts for both ordinary and streamed requests.
+1. Create a dedicated serving organization. Verify each [model and output format](model-support.md) privately. For chat, confirm the engine enforces context and output limits and reports final token counts for both ordinary and streamed requests.
 2. With `api_key:create`, call `POST /api/management/api-keys` with `name` and `deployment_id` for each serving deployment. Inject each returned `secret_key` through a server-side secret manager into the variable named by `service_key_env`. Restrict these keys to serving traffic. Check every existing unbound key before upgrade, since older deployment deletions could leave keys with organization-wide access. Rotate or revoke ambiguous keys. Verify denials across replicas after authorization caches expire.
-3. In the same environment as InferiaLLM, run `pip install ./plugins/hosted`. [Generate a catalog](../../plugins/hosted/README.md) with the deployment name, region, prices and audience. The generator uses a shared prompt and reply limit. For an engine with separate limits, see [models.example.yaml](../../plugins/hosted/models.example.yaml). Set `INFERIA_HOSTED_SUPPORT_EMAIL` to a public billing mailbox so customers can request credit.
+3. In the same environment as InferiaLLM, run `pip install ./plugins/hosted`. [Generate a catalog](../../plugins/hosted/README.md) with the deployment name, region, prices and audience. Chat offers use a shared prompt and reply limit. For an engine with separate limits, see [models.example.yaml](../../plugins/hosted/models.example.yaml). Set `INFERIA_HOSTED_SUPPORT_EMAIL` to a public billing mailbox so customers can request credit.
 4. For both migration and runtime, set `INFERIA_HOSTED_ENABLED=true` and point `INFERIA_HOSTED_MODELS_FILE` at the absolute catalog path. Set `INFERIA_EXTENSIONS=hosted` or include `hosted` in an existing comma-separated list of required extensions. Explicit selection makes a missing plugin or failed migration stop startup. Set `INFERIA_HOSTED_PUBLIC_ORIGIN` to an HTTPS origin without a path, such as `https://inference.example.com`. This is used to build links for the operator. It does not configure DNS, TLS or ingress. Run `inferiallm migrate` and restart the unified server. Its gateway connects to the inference service over loopback on `APP_PORT`. Check `GET /api/hosted/catalog` and verify that anonymous access to `/api/hosted/v1/models` returns 401. Roll out the same catalog to every replica.
 
 For Compose, include `hosted` in `INFERIA_BUILD_PLUGINS` and rebuild. [Install the catalog for the container user](../../plugins/hosted/README.md#publish-and-verify) and set `INFERIA_HOSTED_MODELS_FILE=/etc/inferia/recipes/hosted.yaml`. Keep serving keys in runtime secrets. The first reporting migration reads previous reservations and blocks new writes while building totals. Drain traffic, back up the ledger and time the upgrade on a restore before scheduling production.
@@ -31,8 +31,9 @@ Replace incoming forwarding headers at the edge. Set `FORWARDED_ALLOW_IPS` to th
 | POST | `/signup`, `/login` | JSON email and password. Invited signups also send `invitation_token`. |
 | GET | `/account` | Customer session bearer |
 | POST | `/keys/rotate`, `/logout` | Customer session bearer |
-| GET | `/v1/models` | Hosted API key bearer |
+| GET | `/v1/models`, `/v1/services` | Hosted API key bearer |
 | POST | `/v1/chat/completions` | Hosted API key bearer |
+| POST | `/v1/embeddings`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/images/generations`, `/v1/videos/generations` | Hosted API key bearer. Allow only the services you publish. |
 
 ## Customer access
 
@@ -48,11 +49,19 @@ Changing registration leaves existing accounts active. Before switching a public
 
 1. Register at `https://<public-host>/api/hosted/`. Use a password of at least 12 characters and at most 72 UTF-8 bytes. Save the one-time API key in a secret manager. The customer starts with $0 and has no management access.
 2. Choose **Add credit**. Send the provider the account ID and amount. After confirming payment separately, the operator records the credit in **Distribution → Access** using a unique order reference. Refresh the portal and match the credit to the amount received.
-3. Select a model under **Estimate a request**. Compare its estimated cost with the temporary hold. Choose **Test a request**, enter the key and confirm the call. Check the token counts, charge and request ID in the activity table. Verify the remaining balance and release of unused credit. Repeat with streaming through the API before inviting a wider audience.
+3. For a fixed price, use **Use a service** and match the returned charge against the listing. For chat, select a model under **Estimate a request**. Compare its estimated cost with the temporary hold. Choose **Test a request**, enter the key and confirm the call. Check the token counts, charge and request ID in the activity table. Verify the remaining balance and release of unused credit. Repeat with streaming through the API before inviting a wider audience.
 
 A new login replaces the previous 12-hour session. Replacing the key invalidates the old key for new calls. Signing out ends the session and leaves the key active.
 
-Set the OpenAI client base URL to `https://<public-host>/api/hosted/v1`. Use the hosted key, a published model ID and text messages. The JSON body limit is 256 KiB. Include a distinct `Idempotency-Key` header for each logical request. Reusing an admitted key on the same account returns 409, even after a refund. Disable automatic retries and check activity after an interrupted request. Match `X-Hosted-Request-ID` to the ledger. Successful non-streamed replies also include `X-Hosted-Charge-Micros` in millionths of a US dollar.
+For chat, set the OpenAI client base URL to `https://<public-host>/api/hosted/v1`. Use the hosted key, a published model ID and text messages. The JSON body limit is 256 KiB. Include a distinct `Idempotency-Key` header for each logical request. Reusing an admitted key on the same account returns 409, even after a refund. Disable automatic retries and check activity after an interrupted request. Match `X-Hosted-Request-ID` to the ledger. Successful non-streamed replies also include `X-Hosted-Charge-Micros` in millionths of a US dollar.
+
+### Check a fixed price
+
+Use the customer or partner key with `GET /api/hosted/v1/services`. The response lists the allowed tasks, price in millionths of a dollar, limits and paths relative to `/api/hosted`. The separate OpenRouter feed at `/v1/models` lists chat only. Verify each partner can use the service contract before enabling it.
+
+[Configure a fixed price](../../plugins/hosted/README.md#price-one-result) and test one successful request, one rejected input and one duplicate. The full price is reserved once. The gateway charges when it prepares a result in the expected format. A timeout or unusable upstream response releases the reservation. A client disconnect after generation can still incur a charge. Check account activity before retrying. A crash during settlement requires ledger reconciliation.
+
+The fixed-price routes accept uploads for 30 seconds and wait up to 120 seconds for generation, including video polling. Set edge timeouts accordingly. Each web process admits eight active service calls by default. Set `INFERIA_HOSTED_SERVICE_CONCURRENCY` from 1 to 64 based on measured memory and upstream capacity. At the limit a new request receives 429 before billing. Size and enforce shared account limits at the edge across all replicas.
 
 ## Operator grants and distributors
 
@@ -79,7 +88,7 @@ Statements group requests by admission month in UTC. A late settlement updates t
 
 ## Metering and recovery
 
-Test the engine with a prompt just beyond its limit, including formatting. It must reject excess input before generation. With `shared_context: true`, the prompt and reply together must fit `max_input_tokens`. Otherwise the prompt alone must stay within that ceiling even for a one-token reply. In both modes the reply must respect the requested limit.
+For token billing, test the engine with a prompt just beyond its limit, including formatting. It must reject excess input before generation. With `shared_context: true`, the prompt and reply together must fit `max_input_tokens`. Otherwise the prompt alone must stay within that ceiling even for a one-token reply. In both modes the reply must respect the requested limit.
 
 Rates are integer millionths of a US dollar per million tokens. The gateway reserves the full configured input ceiling plus the requested output limit. It rounds the combined charge up once to a whole microdollar. At $0.50 input and $1.50 output per million, a 4,096 input ceiling and 128 output limit hold 2,240 microdollars. Actual usage of 1,200 input and 100 output costs 750 and releases 1,490.
 

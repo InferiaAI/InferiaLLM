@@ -5,12 +5,12 @@ then routes to the actual model provider.
 """
 
 import json
+import os
 from typing import Optional
 import jwt
 
 from common.inference_privacy import client_ip_logging_enabled
 from common.jwks_verifier import JWKSVerifier, JWKSVerifyError
-from common.schemas.common import HealthCheckResponse
 from inference.client import api_gateway_client
 from inference.config import settings
 from inference.core.http_client import http_client
@@ -18,6 +18,7 @@ from inference.core.orchestrator import OrchestrationService
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 from common.exception_handlers import register_exception_handlers
 from common.logger import setup_logging
@@ -40,9 +41,6 @@ app = FastAPI(
 
 # Register standard exception handlers
 register_exception_handlers(app)
-
-# CORS configuration (Standardized)
-import os
 
 setup_cors(app, os.getenv("ALLOWED_ORIGINS", ""), settings.is_development)
 
@@ -176,20 +174,6 @@ def extract_client_ip(request: Request) -> Optional[str]:
     return None
 
 
-async def parse_json_body(request: Request) -> dict:
-    try:
-        body = await request.json()
-    except json.JSONDecodeError as e:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid JSON in request body: {str(e)}",
-        )
-    return body
-
-
-# stream_with_tracking removed - logic moved to core.orchestrator.OrchestrationService
-
-
 @app.get("/v1/models")
 async def list_models(
     authorization: str = Header(None),
@@ -216,7 +200,7 @@ async def create_completion(
     """
     is_sandbox = sandbox.lower() == "true" if sandbox else False
     api_key = extract_api_key(authorization, is_sandbox)
-    body = await parse_json_body(request)
+    body = await _media_json(request)
     client_ip = extract_client_ip(request)
 
     return await OrchestrationService.handle_completion(
@@ -248,7 +232,7 @@ async def create_message(
         api_key = extract_api_key(authorization, True)
     else:
         api_key = x_api_key or extract_api_key(authorization, False)
-    body = await parse_json_body(request)
+    body = await _media_json(request)
     client_ip = extract_client_ip(request)
 
     return await OrchestrationService.handle_messages(
@@ -273,7 +257,7 @@ async def create_embeddings(
     """
     is_sandbox = sandbox.lower() == "true" if sandbox else False
     api_key = extract_api_key(authorization, is_sandbox)
-    body = await parse_json_body(request)
+    body = await _media_json(request)
     client_ip = extract_client_ip(request)
 
     return await OrchestrationService.handle_embeddings(
@@ -285,9 +269,45 @@ async def create_embeddings(
     )
 
 
-# OpenAI's limit. Checked before the form is read: the API key is only
-# validated later, so an oversized upload must not reach memory first.
+# Bound the entire envelope, including uploads without a content-length.
 MAX_AUDIO_BYTES = 25 * 1024 * 1024
+MAX_MEDIA_JSON_BYTES = 24 * 1024 * 1024
+
+
+class _UploadTooLarge(MultiPartException):
+    """Let the multipart parser close any spooled files on overflow."""
+
+
+async def _limited_stream(request: Request, limit: int):
+    try:
+        declared = int(request.headers.get("content-length", "0"))
+    except ValueError:
+        raise HTTPException(400, "Invalid content length") from None
+    if declared < 0:
+        raise HTTPException(400, "Invalid content length")
+    if declared > limit:
+        raise _UploadTooLarge("Upload exceeds the request limit")
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > limit:
+            raise _UploadTooLarge("Upload exceeds the request limit")
+        yield chunk
+
+
+async def _media_json(request: Request, limit: int = MAX_MEDIA_JSON_BYTES) -> dict:
+    content = bytearray()
+    try:
+        async for chunk in _limited_stream(request, limit):
+            content.extend(chunk)
+        body = json.loads(content)
+    except _UploadTooLarge:
+        raise HTTPException(413, "Request body too large") from None
+    except (ValueError, RecursionError):
+        raise HTTPException(400, "Invalid JSON in request body") from None
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Expected a JSON object")
+    return body
 
 
 @app.post("/v1/audio/transcriptions")
@@ -300,30 +320,33 @@ async def create_transcription(
     """Speech-to-text endpoint - OpenAI compatible (multipart upload)."""
     is_sandbox = sandbox.lower() == "true" if sandbox else False
     api_key = extract_api_key(authorization, is_sandbox)
+    if request.headers.get("content-type", "").partition(";")[0].lower() != "multipart/form-data":
+        raise HTTPException(400, "Expected a multipart form")
     try:
-        declared = int(request.headers.get("content-length") or 0)
-    except ValueError:
-        declared = 0
-    if declared > MAX_AUDIO_BYTES:
-        raise HTTPException(status_code=413, detail="Audio file too large (max 25 MB)")
-    try:
-        form = await request.form()
-    except Exception:
-        raise HTTPException(status_code=400, detail="Expected a multipart form")
-    upload = form.get("file")
-    if upload is None or isinstance(upload, str):
-        raise HTTPException(status_code=400, detail="Model and file are required")
-    fields = {
-        k: v for k, v in form.items() if isinstance(v, str) and k not in ("model", "file")
-    }
+        form = await MultiPartParser(
+            request.headers, _limited_stream(request, MAX_AUDIO_BYTES),
+            max_files=1, max_fields=16, max_part_size=64 * 1024,
+        ).parse()
+    except _UploadTooLarge:
+        raise HTTPException(413, "Audio upload too large (max 25 MiB)") from None
+    except (MultiPartException, ValueError):
+        raise HTTPException(400, "Expected a multipart form") from None
 
-    audio = await upload.read(MAX_AUDIO_BYTES + 1)
-    if len(audio) > MAX_AUDIO_BYTES:
-        raise HTTPException(status_code=413, detail="Audio file too large (max 25 MB)")
+    try:
+        upload = form.get("file")
+        model = form.get("model")
+        if upload is None or isinstance(upload, str) or not isinstance(model, str):
+            raise HTTPException(400, "Model and file are required")
+        fields = {
+            k: v for k, v in form.items() if isinstance(v, str) and k not in ("model", "file")
+        }
+        audio = await upload.read(MAX_AUDIO_BYTES + 1)
+    finally:
+        await form.close()
 
     return await OrchestrationService.handle_transcription(
         api_key=api_key,
-        model=str(form.get("model") or ""),
+        model=model,
         audio=audio,
         filename=upload.filename or "audio",
         content_type=upload.content_type,
@@ -344,7 +367,7 @@ async def create_speech(
     """Text-to-speech endpoint - OpenAI compatible. Returns audio bytes."""
     is_sandbox = sandbox.lower() == "true" if sandbox else False
     api_key = extract_api_key(authorization, is_sandbox)
-    body = await parse_json_body(request)
+    body = await _media_json(request, 64 * 1024)
 
     return await OrchestrationService.handle_speech(
         api_key=api_key,
@@ -363,12 +386,11 @@ async def create_image(
     sandbox: str = Header(None, alias="x-sandbox"),
 ):
     """
-    Image generation endpoint - OpenAI compatible (text-to-image).
-    Supports image generation models deployed via InferaDiffusion.
+    Generate images with an image deployment.
     """
     is_sandbox = sandbox.lower() == "true" if sandbox else False
     api_key = extract_api_key(authorization, is_sandbox)
-    body = await parse_json_body(request)
+    body = await _media_json(request)
     client_ip = extract_client_ip(request)
 
     return await OrchestrationService.handle_image_generation(
@@ -393,7 +415,7 @@ async def create_image_edit(
     """
     is_sandbox = sandbox.lower() == "true" if sandbox else False
     api_key = extract_api_key(authorization, is_sandbox)
-    body = await parse_json_body(request)
+    body = await _media_json(request)
     client_ip = extract_client_ip(request)
 
     return await OrchestrationService.handle_image_edit(
@@ -418,7 +440,7 @@ async def create_image_variation(
     """
     is_sandbox = sandbox.lower() == "true" if sandbox else False
     api_key = extract_api_key(authorization, is_sandbox)
-    body = await parse_json_body(request)
+    body = await _media_json(request)
     client_ip = extract_client_ip(request)
 
     return await OrchestrationService.handle_image_variations(
@@ -438,12 +460,12 @@ async def create_video(
     sandbox: str = Header(None, alias="x-sandbox"),
 ):
     """
-    Video generation endpoint - OpenAI compatible (text-to-video and image-to-video).
-    Supports video generation models deployed via InferaDiffusion.
+    Generate video from text and an optional inline reference image.
+    Poll a pending job with the returned ID, same API key and model.
     """
     is_sandbox = sandbox.lower() == "true" if sandbox else False
     api_key = extract_api_key(authorization, is_sandbox)
-    body = await parse_json_body(request)
+    body = await _media_json(request)
     client_ip = extract_client_ip(request)
 
     return await OrchestrationService.handle_video_generation(
@@ -468,7 +490,7 @@ async def create_video_edit(
     """
     is_sandbox = sandbox.lower() == "true" if sandbox else False
     api_key = extract_api_key(authorization, is_sandbox)
-    body = await parse_json_body(request)
+    body = await _media_json(request)
     client_ip = extract_client_ip(request)
 
     return await OrchestrationService.handle_video_edit(
@@ -493,7 +515,7 @@ async def create_video_extension(
     """
     is_sandbox = sandbox.lower() == "true" if sandbox else False
     api_key = extract_api_key(authorization, is_sandbox)
-    body = await parse_json_body(request)
+    body = await _media_json(request)
     client_ip = extract_client_ip(request)
 
     return await OrchestrationService.handle_video_extension(
@@ -508,7 +530,7 @@ async def create_video_extension(
 @app.get("/v1/videos/{video_id}")
 async def get_video_status(
     video_id: str,
-    model: str = Query(..., description="Model name used for the video generation"),
+    model: str = Query(..., min_length=1, max_length=256, description="Model used for video generation"),
     authorization: str = Header(None),
     sandbox: str = Header(None, alias="x-sandbox"),
 ):

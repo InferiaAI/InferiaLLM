@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { setToken } from "@/lib/tokenStore";
 import DashboardLayout from "@/layouts/DashboardLayout";
 import DeploymentDetail from "../DeploymentDetail";
 import Sandbox from "../Sandbox";
@@ -48,13 +49,17 @@ function renderRoute(path: string) {
   );
 }
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  setToken(null);
+  vi.unstubAllGlobals();
+});
 
 beforeEach(() => {
   isSuperadmin = false;
   canUpdate = false;
   identity = { user_id: "operator", org_id: "org" };
   sessionStorage.clear();
+  setToken("sandbox-token");
   get.mockReset().mockImplementation(async (path: string) => {
     if (path === "/deployment/deployments") return { data: { deployments: [first, deployment] } };
     if (path === "/deployment/pool/pool") return { data: { pool_name: "Managed pool" } };
@@ -225,12 +230,27 @@ describe("deployment navigation", () => {
     expect(request.mock.calls[0][0]).toBe("/inf/v1/" + route);
     const body = JSON.parse(request.mock.calls[0][1].body);
     if (type === "image_generation") {
-      expect(body.prompt).toBe("sunrise");
+      expect(body).toMatchObject({ prompt: "sunrise", size: "1024x1024", num_inference_steps: 50, true_cfg_scale: 4 });
+      expect(body).not.toHaveProperty("height");
+      expect(body).not.toHaveProperty("width");
       expect(await screen.findByRole("img", { name: "Generated" })).toBeInTheDocument();
     } else {
       expect(body.messages).toEqual([{ role: "user", content: "sunrise" }]);
       expect(await screen.findByText("Done")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Chat" }));
+      expect(await screen.findByText("Chat for omni-inference")).toBeInTheDocument();
     }
+  });
+
+  it("rejects malformed embedding vectors without breaking the page", async () => {
+    const model = { ...first, model_type: "embedding" };
+    get.mockResolvedValueOnce({ data: { deployments: [model] } }).mockResolvedValueOnce({ data: model });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ data: [{ embedding: ["invalid"] }] })));
+    renderRoute("/dashboard/sandbox");
+    fireEvent.change(await screen.findByLabelText("Text to embed"), { target: { value: "test" } });
+    fireEvent.click(screen.getByRole("button", { name: "Compute embeddings" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("no valid embedding");
+    expect(screen.queryByText("Embedding Vector")).toBeNull();
   });
 
   it("opens the exact linked embedding model beyond the first page", async () => {

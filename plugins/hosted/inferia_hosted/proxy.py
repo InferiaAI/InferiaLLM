@@ -1,9 +1,10 @@
-"""Customer and distributor access to explicitly published text models."""
+"""Authenticated catalog access and token-metered text chat."""
 from __future__ import annotations
 
 import json
 import logging
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 from uuid import UUID, uuid4, uuid5
@@ -17,22 +18,24 @@ from pydantic import Field, ValidationError
 
 from . import ledger
 from .accounts import no_store
-from .offer import Offer, Strict
+from .offer import Offer, ServiceOffer, Strict
 
 router = APIRouter(prefix="/hosted", dependencies=[Depends(no_store)])
 log = logging.getLogger(__name__)
 MAX_BODY_BYTES = 256 * 1024
 
 
-def load_models() -> dict[str, Offer]:
+def load_models() -> dict[str, Offer | ServiceOffer]:
     path = Path(os.environ["INFERIA_HOSTED_MODELS_FILE"])
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(data, list) or not data:
         raise ValueError("Expected a list of published models")
     models = {}
     for row in data:
-        offer = Offer.model_validate(row)
-        if offer.id in models or offer.max_output_tokens + int(offer.shared_context) > offer.max_input_tokens:
+        schema = ServiceOffer if isinstance(row, dict) and "task" in row else Offer
+        offer = schema.model_validate(row)
+        if offer.id in models or (isinstance(offer, Offer) and
+                                  offer.max_output_tokens + int(offer.shared_context) > offer.max_input_tokens):
             raise ValueError("Duplicate model or output limit exceeds context length")
         if not os.environ.get(offer.service_key_env, "").strip():
             raise ValueError(f"Missing serving credential for {offer.id}")
@@ -58,17 +61,30 @@ class Chat(Strict):
     stream_options: Options | None = None
 
 
-async def _access(request: Request):
+@dataclass(frozen=True)
+class Catalog:
+    """Check one requested model in constant time. Only discovery lists all offers."""
+
+    models: dict[str, Offer | ServiceOffer]
+    kind: str
+
+    def get(self, name: str):
+        offer = self.models.get(name)
+        if offer and ((self.kind == "distributor" and offer.distributor)
+                      or (self.kind == "customer" and offer.public)):
+            return offer
+        return None
+
+    def values(self):
+        return (offer for name in self.models if (offer := self.get(name)) is not None)
+
+
+async def access(request: Request) -> tuple[UUID, Catalog]:
     auth = request.headers.get("authorization", "").split()
     if len(auth) != 2 or auth[0].lower() != "bearer":
         raise HTTPException(401, "A hosted API key is required")
-    account = await ledger.authorize(auth[1])
-    kind = await ledger.account_kind(account)
-    offers = {
-        name: model for name, model in request.app.state.hosted_models.items()
-        if (kind == "distributor" and model.distributor) or (kind == "customer" and model.public)
-    }
-    return account, offers
+    account, kind = await ledger.authorize(auth[1])
+    return account, Catalog(request.app.state.hosted_models, kind)
 
 
 @router.get("/catalog")
@@ -90,15 +106,30 @@ async def catalog(request: Request):
                 "output_usd_per_million": m.output_micros_per_million / 1_000_000,
             }
             for m in request.app.state.hosted_models.values()
-            if m.public
+            if m.public and isinstance(m, Offer)
         ],
+        "services": [m.listing() for m in request.app.state.hosted_models.values()
+                     if m.public and isinstance(m, ServiceOffer)],
     }
 
 
 @router.get("/v1/models")
 async def models(request: Request):
-    _, offers = await _access(request)
-    return {"data": [offer.feed() for offer in offers.values()]}
+    _, offers = await access(request)
+    return {"data": [offer.feed() for offer in offers.values() if isinstance(offer, Offer)]}
+
+
+@router.get("/v1/services")
+async def services(request: Request):
+    _, offers = await access(request)
+    return {"data": [offer.listing() for offer in offers.values() if isinstance(offer, ServiceOffer)]}
+
+
+def operation_id(request: Request, account: UUID) -> UUID:
+    retry_key = request.headers.get("idempotency-key")
+    if retry_key is not None and not 1 <= len(retry_key) <= 128:
+        raise HTTPException(400, "Invalid Idempotency-Key")
+    return uuid5(account, retry_key) if retry_key else uuid4()
 
 
 async def _settle(operation: UUID, offer: Offer, usage: object, limit: int):
@@ -144,7 +175,7 @@ async def _stream(response, operation, offer, limit):
 
 @router.post("/v1/chat/completions")
 async def chat(request: Request, http_response: Response):
-    account, offers = await _access(request)
+    account, offers = await access(request)
     data = bytearray()
     async for chunk in request.stream():
         if len(data) + len(chunk) > MAX_BODY_BYTES:
@@ -155,15 +186,12 @@ async def chat(request: Request, http_response: Response):
     except ValidationError:
         raise HTTPException(400, "Expected a supported text chat request") from None
     offer = offers.get(body.model)
-    if not offer:
+    if not isinstance(offer, Offer):
         raise HTTPException(404, "Model unavailable")
     limit = body.max_tokens or offer.max_output_tokens
     if limit > offer.max_output_tokens:
         raise HTTPException(400, "Output limit exceeds model allowance")
-    retry_key = request.headers.get("idempotency-key")
-    if retry_key is not None and not 1 <= len(retry_key) <= 128:
-        raise HTTPException(400, "Invalid Idempotency-Key")
-    operation = uuid5(UUID(str(account)), retry_key) if retry_key else uuid4()
+    operation = operation_id(request, account)
     url = f'http://127.0.0.1:{int(os.getenv("APP_PORT", "8000"))}/inf/v1/chat/completions'
     client = request.app.state.hosted_client
     payload = body.model_dump(exclude_none=True, exclude={"stream_options"})

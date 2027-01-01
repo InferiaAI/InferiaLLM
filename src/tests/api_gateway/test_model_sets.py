@@ -280,6 +280,22 @@ async def test_pagination_competing_edits_and_atomic_audit(site):
 
 
 @pytest.mark.asyncio
+async def test_voice_rejects_reversed_single_task_models(site):
+    client, headers, sessions = site
+    client.headers.update(headers("operator"))
+    synthesis = uuid4()
+    async with sessions.begin() as db:
+        row = await db.get(Deployment, UUID(AUDIO))
+        row.engine = "vllm"
+        db.add(Deployment(id=synthesis, model_name="speaker", org_id="site",
+                          model_type="audio_generation", engine="vllm-omni"))
+    assert (await client.post(BASE, json=VOICE)).status_code == 422
+    voice = VOICE | {"speech_id": str(synthesis)}
+    assert (await client.post(BASE, json=voice | {"transcription_id": str(synthesis)})).status_code == 422
+    assert (await client.post(BASE, json=voice)).status_code == 201
+
+
+@pytest.mark.asyncio
 async def test_options_are_bounded_and_do_not_substitute_missing_models(site):
     client, headers, sessions = site
     path = "/api/management/deployment-options"
@@ -295,7 +311,7 @@ async def test_options_are_bounded_and_do_not_substitute_missing_models(site):
     client.headers.update(headers("viewer"))
     first = (await client.get(path, params={"kind": "inference"})).json()
     assert first["more"] and len(first["items"]) == 50
-    assert set(first["items"][0]) == {"id", "name", "model_type", "status"}
+    assert set(first["items"][0]) == {"id", "name", "model_type", "engine", "status"}
     filtered = (await client.get(path, params={"kind": "inference", "q": "_%"})).json()
     assert [row["id"] for row in filtered["items"]] == [CHAT]
     params = {"kind": "inference", "selected": [CHAT, FOREIGN, SECOND], "q": "other"}

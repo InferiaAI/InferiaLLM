@@ -59,6 +59,38 @@ def test_invalid_cluster_policy(value):
         VllmProfile.model_validate(value)
 
 
+@pytest.mark.parametrize("change", [
+    {"start": "24:01"}, {"end": "7:30"}, {"start": "12:60"},
+    {"start": "02:00"}, {"replicas": 4}, {"replicas": 2}, {"replicas": True},
+    {"timezone": "local"},
+])
+def test_invalid_warm_window(change):
+    window = {"start": "22:15", "end": "02:00", "replicas": 3}
+    with pytest.raises(ValueError):
+        VllmProfile(version=1, min_replicas=2, warm_window_utc=window | change)
+
+
+@pytest.mark.asyncio
+async def test_warm_window_keeps_both_demand_triggers(adapter, tmp_path, monkeypatch):
+    window = {"start": "22:15", "end": "02:00", "replicas": 3}
+    configure(tmp_path, monkeypatch, warm_window_utc=window, max_replicas=5)
+    await deploy(adapter, autoscale_max_replicas=4)
+    spec = _scaled_object_of(adapter)["spec"]
+    assert (spec["minReplicaCount"], spec["maxReplicaCount"]) == (1, 4)
+    assert [t["type"] for t in spec["triggers"]] == ["prometheus", "prometheus", "cron"]
+    assert spec["triggers"][2]["metadata"] == {
+        "timezone": "UTC", "start": "15 22 * * *", "end": "0 2 * * *", "desiredReplicas": "3",
+    }
+
+
+@pytest.mark.asyncio
+async def test_recipe_cannot_silently_cap_site_schedule(adapter, tmp_path, monkeypatch):
+    configure(tmp_path, monkeypatch, warm_window_utc={"start": "08:00", "end": "13:30", "replicas": 3})
+    with pytest.raises(ValueError, match="Scheduled warm replicas"):
+        await deploy(adapter, autoscale_max_replicas=2)
+    adapter.apps.create_namespaced_stateful_set.assert_not_called()
+
+
 def test_unreadable_profile_is_not_ignored(tmp_path, monkeypatch):
     monkeypatch.setenv("INFERIA_K8S_PROFILE_FILE", str(tmp_path / "missing.yaml"))
     with pytest.raises(ValueError, match="Cannot read"):

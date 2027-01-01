@@ -300,6 +300,85 @@ describe("ChatInterface", () => {
   });
 });
 
+describe("Chat files", () => {
+  const chat = { ...deployment, model_type: "inference", engine: "vllm" };
+
+  it.each([
+    ["image/png", { type: "image_url", image_url: { url: "data:image/png;base64,eA==" } }],
+    ["image/jpeg", { type: "image_url", image_url: { url: "data:image/jpeg;base64,eA==" } }],
+    ["audio/x-wav", { type: "input_audio", input_audio: { format: "wav", data: "eA==" } }],
+    ["video/mp4", { type: "video_url", video_url: { url: "data:video/mp4;base64,eA==" } }],
+  ] as const)("sends %s once, without storing or replaying the exchange", async (type, part) => {
+    const request = vi.fn().mockResolvedValueOnce(okResponse("Private answer")).mockResolvedValueOnce(okResponse("Next answer"));
+    vi.stubGlobal("fetch", request);
+    saveChat("dep-1", [{ id: "a", role: "user", content: "Earlier question", timestamp: new Date() }]);
+    render(<ChatInterface deployment={chat} />);
+    const input = screen.getByLabelText("Message");
+    const file = new File(["x"], "private-name", { type });
+    fireEvent.change(screen.getByLabelText("Chat attachment"), { target: { files: [file] } });
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    expect(screen.getByText("private-name")).toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "Private question" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(await screen.findByText("Private answer")).toBeInTheDocument();
+    await screen.findByRole("button", { name: "Send" });
+    expect(request.mock.calls[0][0]).toMatch(/\/v1\/chat\/completions$/);
+    expect(request.mock.calls[0][1]).toMatchObject({ redirect: "error", cache: "no-store" });
+    expect(lastRequestBody(request).messages).toEqual([
+      { role: "user", content: [{ type: "text", text: "Private question" }, part] },
+    ]);
+    expect(screen.queryByText("private-name")).toBeNull();
+    expect(JSON.stringify(sessionStorage)).not.toMatch(/eA==|private/i);
+    fireEvent.change(input, { target: { value: "Next question" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await screen.findByText("Next answer");
+    expect(lastRequestBody(request).messages).toEqual([
+      { role: "user", content: "Earlier question" }, { role: "user", content: "Next question" },
+    ]);
+    expect(screen.queryByText("Private answer")).toBeNull();
+    // A streamed draft can appear before the completed turn is persisted.
+    await waitFor(() => expect(loadChat("dep-1").map(m => m.content))
+      .toEqual(["Earlier question", "Next question", "Next answer"]));
+  });
+
+  it("rejects unsupported uploads, lets the user remove a file and hides controls for incompatible engines", () => {
+    const request = vi.fn();
+    vi.stubGlobal("fetch", request);
+    const { rerender } = render(<ChatInterface deployment={chat} />);
+    const choose = (file: File) => fireEvent.change(screen.getByLabelText("Chat attachment"), { target: { files: [file] } });
+    choose(new File(["x"], "test.svg", { type: "image/svg+xml" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("PNG, JPEG, WAV or MP4");
+    const file = new File(["x"], "test.mp4", { type: "video/mp4" });
+    Object.defineProperty(file, "size", { value: 16 * 1024 * 1024 + 1 });
+    choose(file);
+    expect(screen.getByRole("alert")).toHaveTextContent("16 MiB");
+    choose(new File(["x"], "photo", { type: "image/png" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Remove file" }));
+    expect(screen.queryByText("photo")).toBeNull();
+    rerender(<ChatInterface deployment={{ ...chat, engine: "ollama" }} />);
+    expect(screen.queryByRole("button", { name: "Attach" })).toBeNull();
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("aborts in-flight requests without saving the file or question", async () => {
+    const request = vi.fn((_: string, init: RequestInit) => new Promise((_, reject) => {
+      init.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+    }));
+    vi.stubGlobal("fetch", request);
+    render(<ChatInterface deployment={chat} />);
+    fireEvent.change(screen.getByLabelText("Chat attachment"), { target: { files: [new File(["x"], "photo", { type: "image/png" })] } });
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Private question" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(request).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    await waitFor(() => expect(screen.getByLabelText("Message")).toHaveValue("Private question"));
+    expect(request.mock.calls[0][1].signal?.aborted).toBe(true);
+    expect(screen.queryByText("photo")).toBeNull();
+    expect(loadChat("dep-1")).toEqual([]);
+  });
+});
+
 describe("ChatMessageItem", () => {
   const base = (over: Partial<ChatMessage>): ChatMessage => ({
     id: "m",

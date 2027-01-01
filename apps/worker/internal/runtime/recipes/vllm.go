@@ -53,8 +53,7 @@ func prepareVLLMConfig(cfg map[string]any) error {
 	return nil
 }
 
-// vllmRecipe builds an invocation of vllm/vllm-openai. It is also reused for
-// vllm-omni, which supports a subset of the CLI.
+// vllmRecipe builds an invocation of vllm/vllm-openai.
 type vllmRecipe struct {
 	image        string
 	port         int
@@ -86,6 +85,18 @@ func (r vllmRecipe) BuildPlan(in BuildInput) (Plan, error) {
 		"CUDA_MODULE_LOADING": "LAZY",
 	}
 	gpuCfg, gpuEnv := vllm.GPUOptimalConfig(in.GPUName, in.GPUMemoryMiB, len(in.GPUIndices))
+	task, _ := cfg["model_type"].(string)
+	if task == "embedding" || task == "audio_generation" {
+		// Chat profile sizes can exceed the model's encoder limits. Keep
+		// hardware settings and explicit limits, and let vLLM infer the rest.
+		delete(gpuCfg, "max_model_len")
+		delete(gpuCfg, "max_num_seqs")
+		delete(gpuCfg, "max_num_batched_tokens")
+		gpuCfg["enable_prefix_caching"] = false
+		if cfg["enable_prefix_caching"] == true {
+			return Plan{}, fmt.Errorf("prefix caching requires a generative chat recipe")
+		}
+	}
 	for k, v := range gpuCfg {
 		if _, ok := cfg[k]; !ok {
 			cfg[k] = v
@@ -122,6 +133,9 @@ func (r vllmRecipe) BuildPlan(in BuildInput) (Plan, error) {
 		"--served-model-name", model,
 		"--host", "0.0.0.0",
 		"--port", fmt.Sprintf("%d", r.port),
+	}
+	if task == "embedding" {
+		cmd = append(cmd, "--runner", "pooling")
 	}
 	// vLLM 0.22.1 aborts active requests by default. Allow extra time for
 	// process teardown before Docker can send SIGKILL.
@@ -171,6 +185,51 @@ func (r vllmRecipe) BuildPlan(in BuildInput) (Plan, error) {
 		GPUIndices:         in.GPUIndices,
 		ReadyPath:          r.readyPath,
 		StopTimeoutSeconds: stopSeconds,
+	}, nil
+}
+
+// The Omni CUDA image has no entrypoint. Its model-specific stages choose
+// their own settings. Never apply the chat GPU profile or arbitrary flags.
+type omniRecipe struct{}
+
+var omniRepo = regexp.MustCompile(`^hf://([A-Za-z0-9][A-Za-z0-9_.-]*/)?[A-Za-z0-9][A-Za-z0-9_.-]*$`)
+
+func (omniRecipe) BuildPlan(in BuildInput) (Plan, error) {
+	if err := validate(in); err != nil {
+		return Plan{}, err
+	}
+	if err := requireGPU(in); err != nil {
+		return Plan{}, err
+	}
+	if !omniRepo.MatchString(in.ArtifactURI) {
+		return Plan{}, fmt.Errorf("Omni requires a Hugging Face repository")
+	}
+	if _, ok := in.Config["revision"]; ok {
+		return Plan{}, fmt.Errorf("Omni requires a release recipe, not a model revision")
+	}
+	switch in.Config["model_type"] {
+	case nil, "image_generation", "video_generation", "audio_generation":
+	default:
+		return Plan{}, fmt.Errorf("unsupported Omni task")
+	}
+	if in.Config["trust_remote_code"] == true {
+		return Plan{}, fmt.Errorf("Omni does not allow remote model code")
+	}
+	env := make(map[string]string)
+	for _, key := range []string{"HF_TOKEN", "HF_ENDPOINT"} {
+		if value := in.Env[key]; value != "" {
+			env[key] = value
+		}
+	}
+	return Plan{
+		ContainerName:    containerName("inferia-vllm", in.DeploymentID),
+		Cmd:              []string{"vllm", "serve", stripScheme(in.ArtifactURI), "--omni", "--host", "0.0.0.0", "--port", "8000"},
+		Env:              env,
+		ContainerPort:    8000,
+		HostPort:         in.HostPort,
+		GPUIndices:       in.GPUIndices,
+		ReadyPath:        "/health",
+		ReadinessTimeout: diffusionReadinessTimeout,
 	}, nil
 }
 

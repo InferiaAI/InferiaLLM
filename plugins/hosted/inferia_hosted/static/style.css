@@ -135,3 +135,11 @@ dialog .actions { justify-content: flex-end; margin-top: 1.5rem; flex-wrap: wrap
   .bar { flex-wrap: wrap; }
   button { min-height: 40px; }
 }
+#services { margin: 1.6rem 0 2rem; }
+#services summary { cursor: pointer; padding: 1rem 0; font-weight: 550; }
+#services details { border-bottom: 1px solid var(--line); }
+#services details[open] { padding-bottom: 1rem; }
+#services label { margin-top: .25rem; }
+#service { max-width: 100%; }
+#service-command { overflow-wrap: anywhere; }
+#service-list td:nth-child(2), #service-list td:nth-child(3) { text-align: left; }

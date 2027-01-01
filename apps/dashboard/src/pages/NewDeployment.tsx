@@ -266,7 +266,7 @@ function endpointBase(input: string) {
     const url = new URL(input);
     if (!url.hostname || url.username || url.password || url.port === "0") return null;
     const path = url.pathname.replace(/\/+$/, "");
-    if (/\/(?:chat\/completions|completions|embeddings|audio(?:\/(?:transcriptions|speech))?|models)$/i.test(path)) return null;
+    if (/\/(?:chat\/completions|completions|embeddings|images(?:\/(?:generations|edits|variations))?|videos(?:\/.*)?|audio(?:\/(?:transcriptions|speech))?|models)$/i.test(path)) return null;
     return url.origin + path;
   } catch {
     return null;
@@ -312,12 +312,17 @@ function Endpoint({ busy, submit, org, owner, audio }: Launch & { org: string; o
             setUrl("");
             setModel("");
           }}>
-            <option value="inference">Text generation</option>
+            <option value="inference">Chat and text</option>
             <option value="embedding">Embeddings</option>
+            <option value="image_generation">Image generation</option>
+            <option value="video_generation">Video generation</option>
             <option value="audio">Audio</option>
           </Select>
           <p className="text-muted-foreground">{speech
             ? "Use a Speaches-compatible server. Register separate transcription and speech models individually."
+            : task === "image_generation" ? "Use a server that accepts image requests at /v1/images/generations."
+            : task === "video_generation" ? "Use a server with a compatible /v1/videos API for creating jobs, checking status and retrieving video."
+            : task === "inference" ? "Use a chat server with an OpenAI-compatible API. To ask about files, choose a model that accepts them."
             : "Use an existing OpenAI-compatible server."}</p>
         </div>
         <div className="space-y-2">

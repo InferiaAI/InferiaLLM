@@ -102,3 +102,31 @@ def test_existing_catalog_and_symlinks_are_never_replaced(tmp_path):
         with pytest.raises(SystemExit):
             main([*ARGS, "--output", str(path)])
     assert live.read_text() == "untouched"
+
+
+@pytest.mark.parametrize("task,limits", [
+    ("image", ["--size", "1024x1024", "--max-characters", "512"]),
+    ("video", ["--size", "1280x720", "--max-characters", "512", "--seconds", "4"]),
+    ("transcription", ["--seconds", "30"]),
+    ("speech", ["--voice", "alloy", "--max-characters", "1024"]),
+    ("embedding", ["--max-characters", "500"]),
+])
+def test_fixed_price_catalog_roundtrip(task, limits, capsys):
+    from inferia_hosted.offer import ServiceOffer
+
+    args = ARGS[:6] + ARGS[-6:] + ["--task", task, "--request-usd", "0.010001"]
+    main(args + limits)
+    [config] = yaml.safe_load(capsys.readouterr().out)
+    service = ServiceOffer.model_validate(config)
+    assert service.request_micros == 10001 and service.task == task
+    assert "service_key_env" not in service.listing()
+    for invalid in [args, args + limits + ["--context", "1024"], args + limits + ["--request-usd", "0"]]:
+        with pytest.raises(SystemExit):
+            main(invalid)
+
+
+@pytest.mark.parametrize("duration", ["1", "3", "21"])
+def test_offers_reject_video_duration_outside_gateway_range(duration):
+    with pytest.raises(SystemExit):
+        main(ARGS[:6] + ARGS[-6:] + ["--task", "video", "--request-usd", "1",
+            "--size", "1280x720", "--max-characters", "256", "--seconds", duration])

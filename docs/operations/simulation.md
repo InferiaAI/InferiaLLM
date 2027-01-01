@@ -30,6 +30,8 @@ The lab needs a free loopback port. Omit `--port 8000` to choose one automatical
 
 For an automated check, run `make smoke-local` in place of the last command. It uses `--check-preview` to test the preview and exit. It also takes the controller offline while serving a deployed model, checks a worker pool, rejects a reused token, exercises signup restrictions and runs the [site probe](site.md). Both modes verify the customer and distributor reports against the ledger.
 
+The preview also lists five fixed-price services. They return a test vector, a short transcript, silence, color bars and a four-second black clip. The automated check runs all five through the real gateway and credit ledger, polls a queued video, rejects duplicates and checks the partner can see only the published subset. This tests delivery and billing. Measure output quality and capacity separately with real models.
+
 To exercise the native worker too, build the binary with the repository's Go toolchain and pass its absolute path to the disposable lab.
 
 ```sh

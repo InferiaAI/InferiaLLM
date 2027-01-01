@@ -47,6 +47,17 @@ def test_readiness_timeout_is_configurable():
     assert "READINESS_TIMEOUT_SECONDS=1200" in script
 
 
+def test_omni_image_override_is_pinned_and_gpu_only(monkeypatch):
+    image = "mirror.example:5000/models/omni:v0.34.0@sha256:" + "a" * 64
+    monkeypatch.setenv("INFERIA_IMAGE_VLLM_OMNI", image)
+    assert f"-e INFERIA_IMAGE_VLLM_OMNI={image} " in build_user_data(**VALID)
+    cpu = build_user_data(**{**VALID, "instance_class": "cpu", "gpu_count": 0})
+    assert "INFERIA_IMAGE_VLLM_OMNI" not in cpu
+    for invalid in ("", "img:latest", "img@sha256:abc", "img;pwd#@sha256:" + "a" * 64):
+        monkeypatch.setenv("INFERIA_IMAGE_VLLM_OMNI", invalid)
+        assert "INFERIA_IMAGE_VLLM_OMNI" not in build_user_data(**VALID)
+
+
 def test_waits_for_dpkg_lock_before_apt():
     """Regression: the DLAMI runs unattended-upgrades at boot, holding the dpkg
     lock. Under `set -e` an unguarded apt-get races it, fails, and aborts the

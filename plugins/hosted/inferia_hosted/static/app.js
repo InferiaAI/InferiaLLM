@@ -76,6 +76,59 @@ function charge(model, prompt, reply) {
   return Number((amount + 999999n) / 1000000n);
 }
 
+const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
+const serviceNames = {image: "Image", video: "Video", transcription: "Transcription", speech: "Speech", embedding: "Embedding"};
+let services = [];
+
+function serviceExample() {
+  const offer = services[byId("service").selectedIndex];
+  if (!offer) return;
+  const form = offer.task === "transcription";
+  const speech = offer.task === "speech";
+  const field = ["image", "video"].includes(offer.task) ? "prompt" : "input";
+  const text = (field === "prompt" ? "A red sailboat" : "Hello").slice(0, offer.max_characters);
+  const body = {model: offer.id, [field]: text};
+  const url = new URL("./" + offer.path.slice(1), location.href);
+  const lines = [
+    "curl --fail-with-body " + quote(url.href),
+    '  -H "Authorization: Bearer $INFERIA_API_KEY"',
+  ];
+  if (form) {
+    lines.push("  -F " + quote("model=" + offer.id), "  -F 'file=@clip.wav;type=audio/wav'");
+  } else {
+    lines.push("  -H 'Content-Type: application/json'", "  -d " + quote(JSON.stringify(body)));
+    if (speech) lines.push("  --output reply.wav");
+  }
+  byId("service-command").textContent = lines.join(" \\\n");
+  const enough = available != null && available >= offer.request_micros;
+  const info = form ? "Use a 16-bit PCM WAV recording (8–48 kHz). Keep the whole upload under 8 MiB."
+    : speech ? "The example saves the audio to reply.wav."
+    : field === "prompt" ? "Decode data[0].b64_json to save your " + (offer.task === "image" ? "image." : "MP4.")
+    : "The vector is in data[0].embedding.";
+  const credit = available == null ? "" : enough ? " Your balance covers this request."
+    : " Add " + money(offer.request_micros - available) + " to make a request.";
+  message("service-help", info + credit);
+  if (!models.length && token) message("account-status", "Select a service below to check your credit.");
+}
+
+function listServices() {
+  byId("services").hidden = !services.length;
+  byId("service-list").replaceChildren();
+  byId("service").replaceChildren();
+  for (const item of services) {
+    const limits = [
+      item.max_characters && item.max_characters.toLocaleString() + " characters",
+      item.size && item.size.replace("x", " × "),
+      item.seconds && item.seconds + " seconds",
+      item.voice
+    ].filter(Boolean).join(" · ");
+    const name = serviceNames[item.task];
+    row("service-list", [item.id, name, item.region, limits, money(item.request_micros)]);
+    byId("service").add(new Option(name + " · " + item.name + " (" + item.id + ")", item.id));
+  }
+  serviceExample();
+}
+
 function example() {
   const model = selected();
   if (model?.shared_context && output.validity.valid) {
@@ -104,7 +157,6 @@ function example() {
       : "Ready to use " + model.id + ".";
   }
   const body = {model: model.id, messages: [{role: "user", content: "Hello!"}], max_tokens: limit};
-  const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
   byId("command").textContent = language === "curl" ? [
     "curl --fail-with-body " + quote(base + "/chat/completions"),
     '  -H "Authorization: Bearer $INFERIA_API_KEY"',
@@ -150,6 +202,8 @@ async function loadCatalog() {
       byId("provider").replaceChildren(contact);
     }
     models = catalog.data;
+    services = catalog.services || [];
+    listServices();
     byId("model").replaceChildren();
     byId("model-list").replaceChildren();
     for (const model of models) {
@@ -165,12 +219,14 @@ async function loadCatalog() {
       }
     }
     byId("prices").hidden = byId("example").hidden = !models.length;
-    byId("reload").hidden = !!models.length;
-    byId("catalog-status").textContent = models.length
-      ? "Prices in USD per million tokens. Limits apply to each request." +
-        (models.some(model => model.shared_context) ? " For shared limits, the prompt and reply must fit together." : "")
-      : "No models are available yet. Check back with your provider.";
-    if (!models.length) byId("account-status").textContent = "Waiting for your provider to publish a model.";
+    const empty = !models.length && !services.length;
+    byId("reload").hidden = !empty;
+    byId("chat-title").hidden = !services.length || !models.length;
+    byId("chat-units").hidden = !models.length;
+    byId("chat-units").textContent = "Prices in USD per million tokens. Limits apply to each request." +
+      (models.some(model => model.shared_context) ? " For shared limits, the prompt and reply must fit together." : "");
+    message("catalog-status", empty ? "No models are available yet. Check back with your provider." : "");
+    if (empty) message("account-status", "Waiting for your provider to publish a model.");
     selectModel();
   } catch {
     byId("catalog-status").textContent = "Couldn’t load pricing. Reload to check current prices.";
@@ -226,6 +282,7 @@ function setSession(value) {
 function logout() {
   available = undefined;
   setSession(null);
+  serviceExample();
   trial.close();
   byId("funding").close();
   message("trial-result");
@@ -252,11 +309,13 @@ function showAccount(account) {
   byId("spent").textContent = money(account.total_spent_micros);
   byId("requests").textContent = account.total_requests.toLocaleString();
   example();
+  serviceExample();
   if (!account.recent_requests) return;
   byId("usage").replaceChildren();
   for (const item of account.recent_requests) {
+    const fixed = services.some(service => service.id === item.model);
     row("usage", [
-      new Date(item.created_at).toLocaleString(), item.model, item.input_tokens, item.output_tokens,
+      new Date(item.created_at).toLocaleString(), item.model, fixed ? "—" : item.input_tokens, fixed ? "—" : item.output_tokens,
       item.charge_micros == null ? money(item.reserved_micros) + " reserved" : money(item.charge_micros),
       item.request_id
     ]);
@@ -362,6 +421,7 @@ for (const button of document.querySelectorAll("[data-copy]")) {
 
 byId("switch").onclick = () => { setSignup(!signup); byId("email").focus(); };
 byId("model").onchange = selectModel;
+byId("service").onchange = serviceExample;
 input.oninput = output.oninput = example;
 for (const type of ["curl", "python"]) {
   byId(type).onclick = () => {

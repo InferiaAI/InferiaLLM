@@ -1,8 +1,24 @@
 """Worker image defaults and deployment template shared by the CLI and dashboard."""
 
+import os
+import re
+
 DEFAULT_WORKER_IMAGE = "inferia-worker"
 DEFAULT_WORKER_TAG = "local"
 LOCAL_WORKER_REF = f"{DEFAULT_WORKER_IMAGE}:{DEFAULT_WORKER_TAG}"
+
+
+def omni_image() -> str | None:
+    """A site-selected image safe to pass to an automatically provisioned GPU."""
+    image = os.getenv("INFERIA_IMAGE_VLLM_OMNI", "")
+    if len(image) > 512 or not re.fullmatch(
+        r"(?:[a-z0-9][a-z0-9.-]*(?::[0-9]+)?/)?"
+        r"[a-z0-9][a-z0-9_.-]*(?:/[a-z0-9][a-z0-9_.-]*)*"
+        r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?@sha256:[a-f0-9]{64}",
+        image,
+    ):
+        return None
+    return image
 
 
 def has_registry(image: str) -> bool:

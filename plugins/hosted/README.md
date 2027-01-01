@@ -1,8 +1,8 @@
-# Offer a chat model to customers or distributors
+# Sell inference to customers or distributors
 
 The hosted plugin adds a customer portal, separate partner keys and prepaid usage. Keep the administration dashboard private. Customers use `/api/hosted/` on your public HTTPS domain.
 
-## Prepare one offer
+## Price chat by token
 
 Verify a chat request against the live deployment, including final usage in a streamed response. Copy the exact `model` value from that successful request. Create a serving key bound to the deployment UUID and store it in a server secret. The command takes only the variable name.
 
@@ -25,6 +25,30 @@ python scripts/hosted_offer.py \
 
 The command checks the plugin schema offline. It never connects to a deployment, reads a serving key or changes a live catalog. Omit `--output` to preview the YAML. An existing file is never overwritten. For multiple deployments, combine the list entries in a separate review file and keep each model ID unique.
 
+## Price one result
+
+First test the exact [model and format](../../docs/operations/model-support.md) privately. This example offers one short spoken reply for $0.01. Use a voice your model supports.
+
+```sh
+python scripts/hosted_offer.py \
+  --deployment narrator --name "Narrator" --task speech \
+  --key-env INFERIA_SERVING_NARRATOR --request-usd 0.01 \
+  --voice alloy --max-characters 500 \
+  --country US --region us-east --channel public
+```
+
+Change the task and its limits together. Use a unique deployment ID per offer. The operator chooses the voice, size and duration. A caller can request one result at a time.
+
+| Task | Example limits | Customer supplies | Result |
+| --- | --- | --- | --- |
+| `speech` | `--voice alloy --max-characters 500` | `input` text | PCM WAV |
+| `transcription` | `--seconds 30` | Multipart `file` | JSON text |
+| `image` | `--size 512x512 --max-characters 512` | `prompt` | Base64 PNG or JPEG |
+| `video` | `--size 1280x720 --seconds 4 --max-characters 512` | `prompt` | Base64 MP4 |
+| `embedding` | `--max-characters 1024` | `input` text | One numeric vector |
+
+Include `model` with every request. Text is limited to 4,096 characters and 32 KiB of JSON. For transcription, send 16-bit PCM WAV at 8–48 kHz, mono or stereo, up to 60 seconds and 8 MiB including the request envelope. Image and video sides are capped at 2,048 pixels. Videos run 4–20 seconds. The gateway accepts inline results only. Response limits including encoding are 16 MiB for video, 8 MiB for image or speech, 1 MiB for embeddings and 256 KiB for transcription. Verify actual sizes with representative inputs.
+
 ## Publish and verify
 
 Follow the [distribution guide](../../docs/operations/distribution.md#prepare-the-service) to install the plugin, configure the catalog and credentials, run migrations and restart the service. For a first installation with standard Linux Compose, copy the reviewed catalog so the container user can read it. From your deployment directory run
@@ -35,4 +59,4 @@ test ! -e deploy/recipes/hosted.yaml && sudo install -o 10001 -m 0400 hosted.yam
 
 The image runs as user 10001. Allow that user to traverse the mounted directory. Adjust ownership for rootless Docker or user namespace mapping. Keep the original private file for review. Update every web replica together.
 
-Open **Distribution** to set registration and issue partner keys. Check `/api/hosted/catalog` for customer offers. With a funded key for each intended audience, verify `GET /api/hosted/v1/models` and `POST /api/hosted/v1/chat/completions`. Confirm the charge in **Traffic & charges** before sharing access. A [router listing](../../docs/operations/distribution.md#openrouter-handoff) requires separate approval.
+Open **Distribution** to set registration and issue partner keys. Check `/api/hosted/catalog` for customer offers. With a funded key for each intended audience, check `GET /api/hosted/v1/models` for chat and `GET /api/hosted/v1/services` for fixed prices. Send a request using the portal example. Confirm the charge in **Traffic & charges** before sharing access. A [router listing](../../docs/operations/distribution.md#openrouter-handoff) requires separate approval.

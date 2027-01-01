@@ -10,6 +10,13 @@ def enabled() -> bool:
     return os.getenv("INFERIA_HOSTED_ENABLED", "").strip().lower() == "true"
 
 
+def service_concurrency() -> int:
+    value = os.getenv("INFERIA_HOSTED_SERVICE_CONCURRENCY", "8")
+    if not re.fullmatch(r"[0-9]{1,2}", value) or not 1 <= int(value) <= 64:
+        raise ValueError("Set INFERIA_HOSTED_SERVICE_CONCURRENCY to 1–64 per process")
+    return int(value)
+
+
 def initial_signup_mode() -> str:
     mode = os.getenv("INFERIA_HOSTED_SIGNUP_MODE", "").strip().lower() or "closed"
     if mode not in {"closed", "invite", "public"}:
