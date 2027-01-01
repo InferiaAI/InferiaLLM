@@ -321,6 +321,7 @@ describe("Chat files", () => {
     fireEvent.change(input, { target: { value: "Private question" } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(await screen.findByText("Private answer")).toBeInTheDocument();
+    await screen.findByRole("button", { name: "Send" });
     expect(request.mock.calls[0][0]).toMatch(/\/v1\/chat\/completions$/);
     expect(request.mock.calls[0][1]).toMatchObject({ redirect: "error", cache: "no-store" });
     expect(lastRequestBody(request).messages).toEqual([
@@ -335,7 +336,9 @@ describe("Chat files", () => {
       { role: "user", content: "Earlier question" }, { role: "user", content: "Next question" },
     ]);
     expect(screen.queryByText("Private answer")).toBeNull();
-    expect(loadChat("dep-1").map(m => m.content)).toEqual(["Earlier question", "Next question", "Next answer"]);
+    // A streamed draft can appear before the completed turn is persisted.
+    await waitFor(() => expect(loadChat("dep-1").map(m => m.content))
+      .toEqual(["Earlier question", "Next question", "Next answer"]));
   });
 
   it("rejects unsupported uploads, lets the user remove a file and hides controls for incompatible engines", () => {
