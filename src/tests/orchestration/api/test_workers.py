@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
 
 import pytest
@@ -82,6 +82,7 @@ class FakeInventory:
         self.heartbeats.append({
             "node_id": node_id, "used": used, "loaded_models": loaded_models,
             "gpu_inventory": gpu_inventory,
+            "deploy_metrics": deploy_metrics,
         })
 
 
@@ -487,6 +488,45 @@ def test_channel_missing_token_closes(app_and_deps):
             pass
 
 
+def test_channel_refreshes_assignments_before_linker_on_every_connect(app_and_deps):
+    app, auth, _registry, _inventory = app_and_deps
+    node_id = "11111111-0000-0000-0000-000000000001"
+    deployment_id = UUID("22222222-0000-0000-0000-000000000002")
+    token = auth.mint_worker_token(node_id=node_id, pool_id=POOL_ID)
+    db = app.state.pool = MagicMock()
+    fetch = db.acquire.return_value.__aenter__.return_value.fetch = AsyncMock(
+        side_effect=[[{"deployment_id": deployment_id, "state": "RUNNING"}], []],
+    )
+    with TestClient(app) as client, patch.object(workers, "_fire_linker_on_channel_ready") as linker:
+        for expected in [{str(deployment_id): "RUNNING"}, {}]:
+            with client.websocket_connect(
+                "/v1/workers/channel", headers={"Authorization": f"Bearer {token}"}
+            ) as ws:
+                hello = ws.receive_json()
+                assert hello["type"] == "Hello"
+                assert hello["body"]["deployment_states"] == expected
+        assert linker.call_count == 2
+    assert fetch.await_count == 2
+    sql, node, pool = fetch.await_args.args
+    assert (node, pool) == (UUID(node_id), POOL_UUID)
+    assert "target_node_id = $1 AND pool_id = $2" in sql
+    assert "state IN ('RUNNING', 'DEPLOYING')" in sql
+
+
+def test_channel_does_not_send_empty_assignment_on_db_failure(app_and_deps):
+    app, auth, _registry, inventory = app_and_deps
+    token = auth.mint_worker_token(node_id=OTHER_POOL_ID, pool_id=POOL_ID)
+    db = app.state.pool = MagicMock()
+    db.acquire.return_value.__aenter__.return_value.fetch = AsyncMock(side_effect=TimeoutError)
+    with pytest.raises(WebSocketDisconnect) as closed:
+        with TestClient(app).websocket_connect(
+            "/v1/workers/channel", headers={"Authorization": f"Bearer {token}"}
+        ):
+            pytest.fail("A failed assignment read must force a retry")
+    assert closed.value.code == 1013
+    assert not inventory.marked_ready
+
+
 def test_channel_hello_then_heartbeat(app_and_deps):
     app, auth, _reg, inventory = app_and_deps
     token = auth.mint_worker_token(node_id="node-n1", pool_id=POOL_ID)
@@ -500,7 +540,14 @@ def test_channel_hello_then_heartbeat(app_and_deps):
         ws.send_json({
             "type": "Heartbeat",
             "id": "hb-1",
-            "body": {"used": {"cpu_pct": "10"}, "loaded_models": ["dep-1"]},
+            "body": {
+                "used": {"cpu_pct": "10"},
+                "loaded_models": ["dep-1"],
+                "deploy_metrics": [{
+                    "deployment_id": "dep-1", "recipe": "vllm",
+                    "engine_metrics": {"vllm:num_requests_running": 2, "vllm:kv_cache_usage_perc": 0.4},
+                }],
+            },
         })
         # Give the server a moment to process the message.
         import time as _t
@@ -509,6 +556,9 @@ def test_channel_hello_then_heartbeat(app_and_deps):
     # After the context exits, the worker should have been marked ready and
     # at least one heartbeat recorded.
     assert "node-n1" in inventory.marked_ready
+    assert inventory.heartbeats[0]["deploy_metrics"][0]["engine_metrics"] == {
+        "vllm:num_requests_running": 2, "vllm:kv_cache_usage_perc": 0.4,
+    }
     assert any(h["node_id"] == "node-n1" for h in inventory.heartbeats)
 
 

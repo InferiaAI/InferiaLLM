@@ -35,6 +35,7 @@ func TestSiteEngineSelection(t *testing.T) {
 
 func TestPinnedEngineImages(t *testing.T) {
 	for engine, tag := range map[string]string{
+		"vllm":     "docker.io/vllm/vllm-openai:v0.22.1",
 		"ollama":   "docker.io/ollama/ollama:0.40.26",
 		"infinity": "docker.io/michaelf34/infinity:0.0.80",
 	} {
@@ -45,7 +46,7 @@ func TestPinnedEngineImages(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			plan, err := r.BuildPlan(BuildInput{DeploymentID: "d", ArtifactURI: "hf://org/model", HostPort: 18000})
+			plan, err := r.BuildPlan(BuildInput{DeploymentID: "d", ArtifactURI: "hf://org/model", GPUIndices: []int{0}, HostPort: 18000})
 			if err != nil {
 				t.Fatal(err)
 			}

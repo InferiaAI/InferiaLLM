@@ -6,39 +6,27 @@ is a fraction of a request's duration, so the number moved with the streaming
 share of traffic rather than with performance. Adding streaming traffic made
 latency appear to improve.
 
-The throughput figures had the inverse coalesce, so they were contaminated the
-other way.
-
-These assert on the SQL expressions rather than the handler, because the
-existing tests mock the database result entirely and so never exercise the
-layer the bug lived in.
+Throughput uses the whole time window, independent of request duration.
 """
+
 from types import SimpleNamespace
 
 import pytest
 
 from api_gateway.management.insights import (
-    _active_duration_expr,
     _latency_expr,
     _ttft_expr,
 )
 
 
 class TestExpressionsMeanWhatTheySay:
-
     def test_latency_is_latency(self):
         assert str(_latency_expr()) == "InferenceLog.latency_ms"
 
     def test_ttft_is_ttft(self):
         assert str(_ttft_expr()) == "InferenceLog.ttft_ms"
 
-    def test_active_duration_is_latency(self):
-        """Throughput divides by summed request duration, not by TTFT."""
-        assert str(_active_duration_expr()) == "InferenceLog.latency_ms"
-
-    @pytest.mark.parametrize(
-        "expr", [_latency_expr, _ttft_expr, _active_duration_expr]
-    )
+    @pytest.mark.parametrize("expr", [_latency_expr, _ttft_expr])
     def test_nothing_falls_back_to_the_other_column(self, expr):
         sql = str(expr()).lower()
         assert "coalesce" not in sql
@@ -68,7 +56,6 @@ class TestTheResponseCarriesBoth:
             total_tokens=60,
             avg_latency_ms=avg_latency_ms,
             avg_ttft_ms=avg_ttft_ms,
-            active_duration_ms=2000.0,
             avg_tokens_per_second=20.0,
         )
         db.execute.return_value = result
@@ -87,6 +74,8 @@ class TestTheResponseCarriesBoth:
         got = await self._summary(avg_latency_ms=1400.0, avg_ttft_ms=120.0)
         assert got.latency_ms.avg == 1400.0
         assert got.ttft_ms.avg == 120.0
+        assert got.throughput.requests_per_minute == pytest.approx(2 / 120)
+        assert got.throughput.tokens_per_second == pytest.approx(40 / 7200)
 
     async def test_they_are_not_the_same_number(self):
         got = await self._summary(avg_latency_ms=1400.0, avg_ttft_ms=120.0)
@@ -149,11 +138,17 @@ async def test_the_summary_statement_compiles_to_the_intended_sql():
         captured.append(stmt)
         result = MagicMock()
         result.first.return_value = SimpleNamespace(
-            requests=1, successful_requests=1, failed_requests=0,
-            prompt_tokens=1, completion_tokens=1, total_tokens=2,
-            avg_latency_ms=10.0, avg_ttft_ms=2.0,
-            latency_samples=1, ttft_samples=1,
-            active_duration_ms=10.0, avg_tokens_per_second=1.0,
+            requests=1,
+            successful_requests=1,
+            failed_requests=0,
+            prompt_tokens=1,
+            completion_tokens=1,
+            total_tokens=2,
+            avg_latency_ms=10.0,
+            avg_ttft_ms=2.0,
+            latency_samples=1,
+            ttft_samples=1,
+            avg_tokens_per_second=1.0,
         )
         return result
 
@@ -176,7 +171,9 @@ async def test_the_summary_statement_compiles_to_the_intended_sql():
     assert "avg(inference_logs.latency_ms)" in select
     assert "avg(inference_logs.ttft_ms)" in select
     assert "count(inference_logs.latency_ms) AS latency_samples" in select
-    assert "count(inference_logs.ttft_ms) AS ttft_samples" in select
+    assert "count(inference_logs.ttft_ms) FILTER (WHERE" in select
+    assert "inference_logs.is_streaming IS true" in select
+    assert "sum(inference_logs.latency_ms)" not in select
 
     # The bug: either column standing in for the other.
     assert "coalesce(inference_logs.ttft_ms, inference_logs.latency_ms)" not in select
@@ -192,6 +189,8 @@ async def test_site_reporting_targets(monkeypatch):
     monkeypatch.setattr(settings, "target_success_pct", 99.95)
     result = await TestTheResponseCarriesBoth._summary(120, None)
     assert result.targets.model_dump() == {
-        "first_token_ms": 3200, "first_token_pct": 97.5,
-        "success_pct": 99.95, "on_time_streams": 0,
+        "first_token_ms": 3200,
+        "first_token_pct": 97.5,
+        "success_pct": 99.95,
+        "on_time_streams": 0,
     }

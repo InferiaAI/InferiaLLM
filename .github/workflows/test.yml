@@ -147,6 +147,19 @@ jobs:
       - name: Install locked development dependencies
         run: uv sync --locked --extra dev --all-packages
 
+      - name: Enable Prometheus rules and autoscaling tests
+        if: matrix.python == '3.12'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          archive=prometheus-3.17.0.linux-amd64
+          curl --retry 3 --fail --silent --show-error --location \
+            "https://github.com/prometheus/prometheus/releases/download/v3.17.0/$archive.tar.gz" -o prom.tgz
+          echo '9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427  prom.tgz' | sha256sum -c -
+          tar -xzf prom.tgz "$archive/promtool"
+          "$archive/promtool" --version
+          echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
+
       - name: Match the release tag to the installed distribution
         if: github.event_name == 'release'
         env:

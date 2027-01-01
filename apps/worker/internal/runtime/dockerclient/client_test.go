@@ -74,8 +74,18 @@ func TestEngineLifecycle(t *testing.T) {
 				t.Errorf("unexpected devices %v", devices)
 			}
 			io.WriteString(w, `{"Id":"test-engine"}`)
+		case path == "/containers/json":
+			if r.URL.Query().Get("all") != "1" || !strings.Contains(r.URL.Query().Get("filters"), "inferia.worker=worker") {
+				t.Errorf("missing inventory filters: %s", r.URL)
+			}
+			io.WriteString(w, `[{"Id":"test-engine"}]`)
+		case path == "/containers/missing/json":
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, `{"message":"not found"}`)
 		case path == "/containers/test-engine/json":
-			io.WriteString(w, `{"Id":"test-engine","State":{"Running":true,"Status":"running"}}`)
+			io.WriteString(w, `{"Id":"test-engine","Name":"/test-model","State":{"Running":true,"Status":"running"},
+			 "Config":{"Image":"test:local","Labels":{"inferia.managed_by":"inferia-worker","inferia.worker":"worker","inferia.deployment_id":"x"}},
+			 "HostConfig":{"PortBindings":{"8000/tcp":[{"HostIp":"127.0.0.1","HostPort":"18000"}]}}}`)
 		case strings.HasPrefix(path, "/containers/") && strings.HasSuffix(path, "/json"):
 			io.WriteString(w, `{"Id":"worker","NetworkSettings":{"Networks":{}}}`)
 		case path == "/containers/test-engine/start" && r.Method == "POST":
@@ -129,13 +139,20 @@ func TestEngineLifecycle(t *testing.T) {
 	if err != nil || !info.Running || info.Status != "running" || info.ID != id {
 		t.Fatalf("inspect=%v err=%v", info, err)
 	}
+	items, err := engine.ListManaged(ctx, "worker")
+	if err != nil || len(items) != 1 || items[0].HostPort != 18000 || items[0].ContainerPort != 8000 || !engine.UsesModelNetwork() {
+		t.Fatalf("unexpected inventory: %+v, err=%v", items, err)
+	}
+	if err := engine.RemoveByName(ctx, id, "other-worker", "x"); err == nil {
+		t.Fatal("removed another worker's model")
+	}
 	if err := engine.Stop(ctx, id, 8); err != nil {
 		t.Fatal(err)
 	}
 	if err := engine.Remove(ctx, id); err != nil {
 		t.Fatal(err)
 	}
-	if err := engine.RemoveByName(ctx, "missing"); err != nil {
+	if err := engine.RemoveByName(ctx, "missing", "worker", "x"); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {

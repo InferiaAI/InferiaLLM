@@ -19,7 +19,7 @@ def load_manifest(filename):
     monitor, rules = yaml.safe_load_all((K8S / filename).read_text())
     assert monitor["kind"] == "PodMonitor"
     assert rules["kind"] == "PrometheusRule"
-    alerts = [rule for group in rules["spec"]["groups"] for rule in group["rules"]]
+    alerts = [rule for group in rules["spec"]["groups"] for rule in group["rules"] if "alert" in rule]
     expressions = {rule["alert"]: rule["expr"] for rule in alerts}
     assert len(expressions) == len(alerts)
     for rule in alerts:
@@ -53,15 +53,18 @@ def test_gateway_rules_match_live_metric_names_labels_and_bucket(monkeypatch):
             prometheus_client, name, partial(constructor, registry=registry)
         )
     metrics = runpy.run_path(str(ROOT / "src/inference/core/metrics.py"))
-    metrics["observe_request"](
-        deployment_id="dep",
-        org_id="org",
-        model="test",
-        request_type="llm",
-        status_code=503,
-        duration_seconds_value=3,
-        ttft_ms=2000,
-    )
+    # Both calls count toward availability. Only the successful stream
+    # contributes to the two-second first-token bucket.
+    for status in (200, 503):
+        metrics["observe_request"](
+            deployment_id="dep",
+            org_id="org",
+            model="test",
+            request_type="llm",
+            status_code=status,
+            duration_seconds_value=3,
+            ttft_ms=2000,
+        )
     metrics["queued"].labels(deployment="dep").set(1)
     _, rules = load_manifest("gateway-monitoring.yaml")
     selectors = re.findall(r"(inferia_[a-z_]+)\{([^}]+)\}", "\n".join(rules.values()))
@@ -93,7 +96,7 @@ def test_missing_demand_alert_checks_both_vllm_scaler_gauges():
     assert relabel["sourceLabels"] == ["__meta_kubernetes_pod_label_inferia_instance"]
     assert relabel["targetLabel"] == "inferia_instance"
     missing = rules["InferiaVllmDemandMetricsMissing"]
-    assert "unless on (namespace, pod, inferia_instance)" in missing
+    assert "unless on (cluster, namespace, pod, inferia_instance)" in missing
     assert set(re.findall(r"vllm:[a-z_]+", missing)) == {
         "vllm:num_requests_running",
         "vllm:num_requests_waiting",
@@ -179,6 +182,67 @@ def test_partial_scale_out_and_recovery_with_prometheus(tmp_path):
         "tests": [
             {"interval": "1m", "input_series": series, "alert_rule_test": checks}
         ],
+    }
+    (tmp_path / "test.yml").write_text(yaml.safe_dump(test))
+    subprocess.run(["promtool", "test", "rules", "test.yml"], cwd=tmp_path, check=True)
+
+
+@pytest.mark.skipif(not shutil.which("promtool"), reason="requires Prometheus promtool")
+def test_fleet_metrics_and_partial_demand_with_prometheus(tmp_path):
+    from providers.k8s.k8s_adapter import _engine_demand_query
+
+    _, manifest = yaml.safe_load_all((K8S / "monitoring.yaml").read_text())
+    (tmp_path / "rules.yml").write_text(yaml.safe_dump(manifest["spec"]))
+    labels = 'namespace="models",inferia_instance="chat",model_name="qwen"'
+    series = []
+
+    def add(metric, pod, values, extra=""):
+        series.append({
+            "series": f'{metric}{{{labels},pod="{pod}"{extra}}}',
+            "values": values,
+        })
+
+    # The second pod loses its waiting gauge, then recovers. A second scrape
+    # of the first pod must never inflate its contribution to KEDA.
+    add("vllm:num_requests_running", "one", "2+0x7")
+    add("vllm:num_requests_running", "one", "2+0x7", ',job="duplicate"')
+    add("vllm:num_requests_waiting", "one", "1+0x7")
+    add("vllm:num_requests_running", "two", "3+0x7")
+    add("vllm:num_requests_waiting", "two", "4+0x5 stale 4")
+    for pod, hits, queries in [("one", 10, 10), ("two", 0, 30)]:
+        add("vllm:prefix_cache_hits_total", pod, f"0+{hits}x7")
+        add("vllm:prefix_cache_queries_total", pod, f"0+{queries}x7")
+        add("vllm:generation_tokens_total", pod, "0+60x7")
+    add("vllm:kv_cache_usage_perc", "one", "0.5+0x7")
+    add("vllm:kv_cache_usage_perc", "two", "0.75+0x7")
+    for le in ("1", "+Inf"):
+        add("vllm:request_queue_time_seconds_bucket", "one", "0+10x7", f',le="{le}"')
+
+    query = _engine_demand_query("chat", "models")
+    checks = [
+        {"expr": query, "eval_time": time, "exp_samples": expected}
+        for time, expected in [
+            ("5m", [{"labels": "{}", "value": 10}]),
+            ("6m", []),
+            ("7m", [{"labels": "{}", "value": 10}]),
+        ]
+    ]
+    for name, value in [
+        ("prefix_cache_hit_ratio:rate5m", 0.25),
+        ("generation_tokens:rate5m", 2),
+        ("kv_cache_usage_ratio:max", 0.75),
+        ("request_queue_time_seconds:p95_5m", 0.95),
+    ]:
+        metric = "inferia_model:" + name
+        checks.append({
+            "expr": metric,
+            "eval_time": "5m",
+            "exp_samples": [{"labels": f"{metric}{{{labels}}}", "value": value}],
+        })
+    test = {
+        "rule_files": ["rules.yml"],
+        "evaluation_interval": "1m",
+        "tests": [{"interval": "1m", "input_series": series, "promql_expr_test": checks}],
     }
     (tmp_path / "test.yml").write_text(yaml.safe_dump(test))
     subprocess.run(["promtool", "test", "rules", "test.yml"], cwd=tmp_path, check=True)

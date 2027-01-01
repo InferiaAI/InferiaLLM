@@ -18,6 +18,7 @@ interface DeploymentData {
     endpoint_url?: string
     gpu_per_replica?: number
     replicas?: number
+    auto_replica_enabled?: boolean
     inference_model?: string
     created_at?: string
     model_name?: string
@@ -188,7 +189,7 @@ export default function DeploymentOverview({ deployment }: DeploymentOverviewPro
                         </div>
                         <div>
                             <div className="text-xs text-muted-foreground font-mono mb-2 uppercase">Replicas</div>
-                            <div className="text-lg font-medium">{deployment.replicas ?? "—"}</div>
+                            <div className="text-lg font-medium">{deployment.auto_replica_enabled ? "Autoscaled" : deployment.replicas ?? "—"}</div>
                         </div>
                         <div>
                             <div className="text-xs text-muted-foreground font-mono mb-2 uppercase">Engine</div>

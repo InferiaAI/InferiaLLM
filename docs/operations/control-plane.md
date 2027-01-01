@@ -1,5 +1,7 @@
 # Run the control plane on Kubernetes
 
+If InferiaLLM will start and scale the models itself, follow the [fleet instructions](fleet.md) for the image, permissions and network policy. Both options share the private web tier, database and migration process.
+
 Use the [Kustomize example](../../deploy/k8s/control-plane/) with an existing HTTPS vLLM service. The serving site owns GPU scaling and request routing. Inferia authenticates callers, applies policy and forwards traffic. This configuration requires no cloud SDKs, Kubernetes API access from pods or direct worker connections.
 
 | Listener | Default | Reachability |

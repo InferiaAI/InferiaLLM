@@ -4,7 +4,7 @@ Install the optional [hosted extension](../../plugins/hosted/) for a customer po
 
 ## Where to find it
 
-Sign in as the local superadmin and open **Administration → Distribution**. The operator console stays private. Customers only need the separate portal at `/api/hosted/`. The [interactive preview](simulation.md#interactive-preview) uses a disposable public-signup example.
+Sign in as the local superadmin and open **Workspace → Distribution**. The operator console stays private. Customers only need the separate portal at `/api/hosted/`. The [interactive preview](simulation.md#interactive-preview) uses a disposable public-signup example.
 
 | Tab | Use it for |
 | --- | --- |
@@ -25,7 +25,7 @@ Use a dedicated HTTPS origin. Allow only the methods and paths listed below on t
 
 | Method | Paths | Credential |
 | --- | --- | --- |
-| GET | `/`, `/app.js`, `/style.css`, `/catalog` | Public |
+| GET | `/`, `/app.js`, `/style.css`, `/logo.svg`, `/catalog` | Public |
 | POST | `/signup`, `/login` | JSON email and password. Invited signups also send `invitation_token`. |
 | GET | `/account` | Customer session bearer |
 | POST | `/keys/rotate`, `/logout` | Customer session bearer |

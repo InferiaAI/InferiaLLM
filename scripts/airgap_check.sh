@@ -28,7 +28,7 @@ IMAGE=$(docker inspect "$APP" --format '{{.Config.Image}}')
 OLLAMA_MODEL=${OLLAMA_MODEL:-qwen2:0.5b}
 OLLAMA_IMAGE=${OLLAMA_IMAGE:-ollama/ollama:latest}
 OLLAMA_C=airgap-ollama
-VLLM_IMAGE=${VLLM_IMAGE:-docker.io/vllm/vllm-openai:v0.22.1}
+VLLM_IMAGE=${VLLM_IMAGE:-docker.io/vllm/vllm-openai:v0.22.1@sha256:953d3a06d5e64ab582985cd7401289d3abf2a2c14ef2158e9a84313daeec77d7}
 VLLM_C=airgap-vllm
 VLLM_TIMEOUT=${VLLM_TIMEOUT:-900}
 

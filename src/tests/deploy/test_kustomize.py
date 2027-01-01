@@ -111,3 +111,46 @@ def test_web_drain_hook_uses_pod_scratch_and_reserves_shutdown_time():
     args = container["args"]
     drain = int(args[args.index("--timeout-graceful-shutdown") + 1])
     assert delay > 0 and pod["terminationGracePeriodSeconds"] > delay + drain
+
+
+def test_fleet_grants_cluster_access_only_to_controller():
+    resources = render(SOURCE.parent / "fleet")
+    assert {r["metadata"]["namespace"] for r in resources} == {"inferia-system"}
+    for item in resources:
+        bootstrap = item["metadata"].get("labels", {}).get("inferia.ai/phase") == "access"
+        assert bootstrap == (item["kind"] in {"NetworkPolicy", "ServiceAccount"})
+    assert not any(r["kind"] in {"ClusterRole", "ClusterRoleBinding", "Secret"} for r in resources)
+    controller = resource(resources, "Deployment", "inferia-orchestration")["spec"]["template"]
+    web = resource(resources, "Deployment", "inferia-web")["spec"]["template"]
+    assert not web["spec"]["automountServiceAccountToken"]
+    assert controller["spec"]["automountServiceAccountToken"]
+    account_name = controller["spec"]["serviceAccountName"]
+    assert account_name == "inferia-orchestration"
+    assert not resource(resources, "ServiceAccount", account_name)["automountServiceAccountToken"]
+    env = controller["spec"]["containers"][0]["envFrom"][0]["configMapRef"]
+    config = resource(resources, "ConfigMap", env["name"])["data"]
+    assert config["INFERIA_COMPUTE_PROVIDERS"] == "k8s"
+    assert config["K8S_SERVICE_TYPE"] == "ClusterIP"
+    hpa = resource(resources, "HorizontalPodAutoscaler", "inferia-web")["spec"]
+    budget = resource(resources, "PodDisruptionBudget", "inferia-web")["spec"]
+    assert budget["minAvailable"] == hpa["minReplicas"] - 1
+    recipe, = yaml.safe_load((SOURCE.parent / "fleet/recipe.json").read_text())["recipes"]
+    scale = recipe["autoscaling"]
+    limit = int(config["UPSTREAM_PER_DEPLOYMENT_MAX_IN_FLIGHT"])
+    assert limit <= int(config["UPSTREAM_GLOBAL_MAX_IN_FLIGHT"])
+    assert limit * budget["minAvailable"] >= scale["max_replicas"] * scale["in_flight_per_replica"]
+    sites = next(v for v in controller["spec"]["volumes"] if v["name"] == "sites")
+    mounted = resource(resources, "ConfigMap", sites["configMap"]["name"])["data"]
+    profile = Path(config["INFERIA_K8S_PROFILE_FILE"]).name
+    assert mounted[profile] == (SOURCE.parent / "fleet" / profile).read_text()
+    assert yaml.safe_load(mounted["approved.json"])["recipes"] == []
+    api = resource(resources, "NetworkPolicy", "inferia-kubernetes-api")["spec"]
+    assert api["podSelector"]["matchLabels"].items() <= controller["metadata"]["labels"].items()
+    assert not api["podSelector"]["matchLabels"].items() <= web["metadata"]["labels"].items()
+    egress = resource(resources, "NetworkPolicy", "inferia-serving")["spec"]["egress"]
+    assert not any("ipBlock" in peer for rule in egress for peer in rule["to"])
+    engine = next(rule for rule in egress if rule["ports"][0]["port"] == "http")
+    peer, = engine["to"]
+    assert peer["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"] == config["K8S_NAMESPACE"]
+    network = yaml.safe_load((SOURCE.parent / "engine-network.yaml").read_text())
+    assert peer["podSelector"] == network["spec"]["podSelector"]

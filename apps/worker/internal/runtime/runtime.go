@@ -23,6 +23,7 @@ type LoadResult struct {
 
 // Config wires up the Runtime's dependencies.
 type Config struct {
+	WorkerID              string // stable pool and node identity, never a credential
 	Docker                dockerclient.Client
 	Network               string
 	PullTimeout           time.Duration
@@ -36,18 +37,21 @@ type Config struct {
 
 // Runtime is the per-worker model lifecycle owner.
 type Runtime struct {
-	cfg Config
+	cfg   Config
+	ports *PortAllocator
 
 	mu          sync.Mutex
 	deployments map[string]*deployment // by deploymentID
 }
 
 type deployment struct {
-	containerID string
-	hostPort    int
-	endpointURL string
-	state       State
-	plan        recipes.Plan
+	cancelRecovery context.CancelFunc
+	pinDigest      string
+	containerID    string
+	hostPort       int
+	endpointURL    string
+	state          State
+	plan           recipes.Plan
 
 	// prog buffers lifecycle/pull-progress lines surfaced as logs before the
 	// container exists. Always non-nil for a registered deployment.
@@ -75,15 +79,17 @@ func New(cfg Config) *Runtime {
 		// uncompressed) need well over 10 min to pull+extract on gp3.
 		cfg.PullTimeout = 1800 * time.Second
 	}
+	var ports *PortAllocator
 	if cfg.HostPortAllocator == nil {
-		alloc := NewPortAllocator(19000, 19999)
-		cfg.HostPortAllocator = alloc.Next
+		ports = NewPortAllocator(19000, 19999)
+		cfg.HostPortAllocator = ports.Next
 	}
 	if cfg.AdvertiseHost == "" {
 		cfg.AdvertiseHost = "127.0.0.1"
 	}
 	return &Runtime{
 		cfg:         cfg,
+		ports:       ports,
 		deployments: map[string]*deployment{},
 	}
 }
@@ -97,7 +103,7 @@ func (r *Runtime) DeploymentInfo(deploymentID string) (recipe, model, phase stri
 		return "", "", "", 0, 0, false
 	}
 
-	recipe = d.plan.Image // Simplification: Use image as recipe name or extend recipes.Plan
+	recipe = d.plan.Recipe
 	model = ""
 	if d.plan.Env != nil {
 		model = d.plan.Env["INFERIA_OLLAMA_MODEL"]
@@ -169,7 +175,7 @@ func (r *Runtime) ContainerForDeployment(deploymentID string) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	d, ok := r.deployments[deploymentID]
-	if !ok {
+	if !ok || d.state == StatePending {
 		return ""
 	}
 	return d.containerID
@@ -185,12 +191,22 @@ func (r *Runtime) LoadModel(ctx context.Context, deploymentID string, plan recip
 	defer d.init.Unlock()
 
 	// Re-check state under the per-deployment lock.
-	if r.StatusOf(deploymentID) == StateRunning && r.EndpointURL(deploymentID) != "" {
+	if !r.current(deploymentID, d) || r.StatusOf(deploymentID) == StateStopping {
+		return nil, errors.New("deployment has been stopped")
+	}
+	if d.containerID != "" {
 		if plan.Image != d.plan.Image {
 			return nil, fmt.Errorf("deployment has a different engine image; stop it before changing the image")
 		}
-		if plan.PinnedModel != d.plan.PinnedModel {
+		if pinDigest(plan.PinnedModel) != d.pinDigest {
 			return nil, fmt.Errorf("deployment has a different model revision; stop it before changing the pin")
+		}
+		if r.StatusOf(deploymentID) != StateRunning {
+			// The controller is replaying an interrupted deployment. Use the
+			// original Docker binding and complete any engine-specific setup.
+			if err := r.resume(ctx, deploymentID, d, &plan); err != nil {
+				return nil, err
+			}
 		}
 		return &LoadResult{EndpointURL: r.EndpointURL(deploymentID)}, nil
 	}
@@ -200,11 +216,16 @@ func (r *Runtime) LoadModel(ctx context.Context, deploymentID string, plan recip
 	if hostPort == 0 {
 		p, err := r.cfg.HostPortAllocator()
 		if err != nil {
+			r.drop(deploymentID)
 			return nil, fmt.Errorf("port allocation: %w", err)
 		}
 		hostPort = p
 		plan.HostPort = hostPort
+	} else if r.ports != nil && !r.ports.Reserve(hostPort) {
+		r.drop(deploymentID)
+		return nil, fmt.Errorf("worker port %d is in use", hostPort)
 	}
+	d.hostPort = hostPort
 
 	// Pull. Surface progress as deployment logs (visible in the dashboard's
 	// terminal while the container does not yet exist).
@@ -254,18 +275,14 @@ func (r *Runtime) LoadModel(ctx context.Context, deploymentID string, plan recip
 		r.drop(deploymentID)
 		return nil, fmt.Errorf("spec: %w", err)
 	}
-	// Idempotency: a prior load attempt may have left a container occupying this
-	// deployment's FIXED name (inferia-<recipe>-<deployment_id>). That happens
-	// when the control plane restarts and cancels the request ctx mid-load — the
-	// failure-path cleanup below then no-ops on the dead ctx — or when the worker
-	// process itself restarts before cleanup. Docker rejects the next create with
-	// "container name already in use" and the deploy is stuck DEPLOYING forever
-	// with no running container. Force-remove any stale same-name container first
-	// so a re-drive (or retry) always recreates cleanly. Missing container is a
-	// no-op; a real removal error is surfaced as a log but not fatal — the create
-	// below reports the actual conflict if the stale container truly survived.
-	if err := r.cfg.Docker.RemoveByName(ctx, spec.Name); err != nil {
-		d.prog.append("Note: could not clear stale container " + spec.Name + ": " + err.Error())
+	labelForRecovery(spec, r.cfg.WorkerID, deploymentID, plan)
+	// A cancelled create can leave an orphan. Never force-remove a
+	// same-name container without verifying its worker and deployment.
+	if err := r.cfg.Docker.RemoveByName(ctx, spec.Name, r.cfg.WorkerID, deploymentID); err != nil {
+		d.prog.append("Cannot clear stale container: " + err.Error())
+		d.prog.markFailed()
+		r.drop(deploymentID)
+		return nil, fmt.Errorf("clear stale container: %w", err)
 	}
 
 	cid, err := r.cfg.Docker.Create(ctx, spec)
@@ -294,16 +311,7 @@ func (r *Runtime) LoadModel(ctx context.Context, deploymentID string, plan recip
 	d.prog.append("Container started. Streaming container logs…")
 	d.prog.markContainerStarted(cid)
 
-	// Wait for readiness. Probe the model container at the SAME address the
-	// inference proxy will route to: AdvertiseHost:hostPort (the host-bound
-	// port). The worker runs with `--network host` (see the AWS bootstrap),
-	// so it shares the host network namespace — the model container's
-	// 127.0.0.1:<hostPort> host binding is reachable, but a bridge container
-	// NAME is NOT resolvable from host-network. Probing by container name
-	// (the previous behaviour) therefore always timed out on the AWS path →
-	// the worker killed the freshly-loaded container after ReadinessTimeout.
-	// Probing the host-bound endpoint keeps probe + proxy consistent.
-	endpoint := fmt.Sprintf("http://%s:%d", r.cfg.AdvertiseHost, hostPort)
+	endpoint := r.modelEndpoint(plan)
 	probeURL := endpoint + plan.ReadyPath
 	if !r.waitReady(ctx, probeURL, r.readinessTimeout(plan)) {
 		cctx, ccancel := cleanupCtx()
@@ -327,28 +335,51 @@ func (r *Runtime) LoadModel(ctx context.Context, deploymentID string, plan recip
 
 	r.mu.Lock()
 	d.containerID = cid
-	d.hostPort = hostPort
+	d.pinDigest = pinDigest(plan.PinnedModel)
 	d.endpointURL = endpoint
 	d.plan = plan
 	r.mu.Unlock()
 
 	r.setState(deploymentID, StateRunning)
-
+	if r.StatusOf(deploymentID) == StateStopping {
+		return nil, context.Canceled
+	}
 	return &LoadResult{EndpointURL: endpoint}, nil
 }
 
 // UnloadModel stops and removes the container for deploymentID. Absent is OK.
 func (r *Runtime) UnloadModel(ctx context.Context, deploymentID string) error {
 	r.mu.Lock()
-	d, ok := r.deployments[deploymentID]
+	d := r.deployments[deploymentID]
+	if d != nil {
+		d.beginStop()
+	}
 	r.mu.Unlock()
-	if !ok {
+	if d == nil {
 		return nil
 	}
+	return r.unload(ctx, deploymentID, d)
+}
+
+// Caller holds r.mu. Once withdrawn, an old probe or load completion
+// cannot publish this generation again while Docker is stopping it.
+func (d *deployment) beginStop() {
+	d.state = StateStopping
+	if d.cancelRecovery != nil {
+		d.cancelRecovery()
+	}
+}
+
+func (r *Runtime) unload(ctx context.Context, deploymentID string, d *deployment) error {
 	d.init.Lock()
 	defer d.init.Unlock()
+	if !r.current(deploymentID, d) {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
-	r.setState(deploymentID, StateStopping)
 	if d.containerID != "" {
 		timeout := d.plan.StopTimeoutSeconds
 		if timeout <= 0 {
@@ -397,7 +428,7 @@ func (r *Runtime) getOrCreate(deploymentID string) *deployment {
 func (r *Runtime) setState(id string, s State) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if d, ok := r.deployments[id]; ok {
+	if d, ok := r.deployments[id]; ok && d.state != StateStopping {
 		d.state = s
 		d.enteredAt[s] = time.Now()
 	}
@@ -414,6 +445,9 @@ func (r *Runtime) setContainerID(id, cid string) {
 func (r *Runtime) drop(id string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if d := r.deployments[id]; d != nil && r.ports != nil {
+		r.ports.Release(d.hostPort)
+	}
 	delete(r.deployments, id)
 }
 
@@ -429,9 +463,9 @@ func (r *Runtime) readinessTimeout(plan recipes.Plan) time.Duration {
 
 func (r *Runtime) waitReady(ctx context.Context, url string, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
+	for ctx.Err() == nil && time.Now().Before(deadline) {
 		if r.cfg.ReadinessProbe(url) {
-			return true
+			return ctx.Err() == nil
 		}
 		select {
 		case <-ctx.Done():
@@ -444,7 +478,10 @@ func (r *Runtime) waitReady(ctx context.Context, url string, timeout time.Durati
 
 // httpProbe is the default readiness probe: 200 = ready.
 func httpProbe(url string) bool {
-	client := &http.Client{Timeout: 2 * time.Second}
+	client := &http.Client{
+		Timeout:       2 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	resp, err := client.Get(url)
 	if err != nil {
 		return false

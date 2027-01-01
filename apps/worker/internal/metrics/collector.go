@@ -2,9 +2,14 @@ package metrics
 
 import (
 	"bufio"
+	"fmt"
+	"io"
+	"maps"
+	"math"
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,7 +20,7 @@ import (
 type deploymentBucket struct {
 	requestsTotal    atomic.Int64
 	activeRequests   atomic.Int64
-	latencyHistogram *PeakHistogram
+	latencyHistogram latencyWindow
 
 	recipe string
 	model  string
@@ -37,56 +42,39 @@ func NewCollector() *Collector {
 
 func (c *Collector) getBucket(id string, recipe, model string) *deploymentBucket {
 	c.mu.RLock()
-	b, ok := c.deployments[id]
-	c.mu.RUnlock()
-
-	if ok {
-		if recipe != "" {
-			b.recipe = recipe
-		}
-		if model != "" {
-			b.model = model
-		}
+	b := c.deployments[id]
+	if b != nil && (recipe == "" || b.recipe == recipe) && (model == "" || b.model == model) {
+		c.mu.RUnlock()
 		return b
 	}
+	c.mu.RUnlock()
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if b, ok := c.deployments[id]; ok {
-		if recipe != "" {
-			b.recipe = recipe
-		}
-		if model != "" {
-			b.model = model
-		}
-		return b
+	b = c.deployments[id]
+	if b == nil {
+		b = &deploymentBucket{}
+		c.deployments[strings.Clone(id)] = b // Fiber reuses header storage after the handler returns.
 	}
-
-	b = &deploymentBucket{
-		latencyHistogram: NewPeakHistogram(1000, []int64{
-			10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000,
-		}),
-		recipe: recipe,
-		model:  model,
+	if recipe != "" {
+		b.recipe = recipe
 	}
-	c.deployments[id] = b
+	if model != "" {
+		b.model = model
+	}
 	return b
 }
 
-func (c *Collector) RecordRequest(id, recipe, model string, latencyMs int64) {
+// BeginRequest ties the stream to the original bucket. A late close after
+// unload must not recreate an old deployment or change a new one's counters.
+func (c *Collector) BeginRequest(id, recipe, model string) func(int64) {
 	b := c.getBucket(id, recipe, model)
-	b.requestsTotal.Add(1)
-	b.latencyHistogram.Observe(latencyMs)
-}
-
-func (c *Collector) IncActive(id string) {
-	b := c.getBucket(id, "", "")
 	b.activeRequests.Add(1)
-}
-
-func (c *Collector) DecActive(id string) {
-	b := c.getBucket(id, "", "")
-	b.activeRequests.Add(-1)
+	return func(latencyMs int64) {
+		b.requestsTotal.Add(1)
+		b.latencyHistogram.Observe(latencyMs)
+		b.activeRequests.Add(-1)
+	}
 }
 
 func (c *Collector) RemoveDeployment(id string) {
@@ -95,42 +83,86 @@ func (c *Collector) RemoveDeployment(id string) {
 	delete(c.deployments, id)
 }
 
+var scrapeClient = &http.Client{
+	Timeout:       3 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+// vLLM exposes multiple labelled samples per engine. Keep only bounded,
+// additive series, plus the busiest engine's KV cache utilization.
+var engineSample = regexp.MustCompile(`^(vllm:\w+)(?:\{.*\})?\s+(\S+)`)
+
+func trackedSeries(key string) bool {
+	switch key {
+	case "vllm:num_requests_running", "vllm:num_requests_waiting", "vllm:kv_cache_usage_perc",
+		"vllm:request_success_total", "vllm:num_preemptions_total",
+		"vllm:prompt_tokens_total", "vllm:generation_tokens_total",
+		"vllm:prefix_cache_hits_total", "vllm:prefix_cache_queries_total",
+		"vllm:time_to_first_token_seconds_sum", "vllm:time_to_first_token_seconds_count",
+		"vllm:inter_token_latency_seconds_sum", "vllm:inter_token_latency_seconds_count",
+		"vllm:request_queue_time_seconds_sum", "vllm:request_queue_time_seconds_count":
+		return true
+	}
+	return false
+}
+
 func (c *Collector) ScrapeVLLM(id string, url string) error {
 	b := c.getBucket(id, "", "")
-	if b.recipe != "vllm" {
+	c.mu.RLock()
+	recipe := b.recipe
+	c.mu.RUnlock()
+	if recipe != "" && recipe != "vllm" {
 		return nil
 	}
+	samples, err := readVLLM(url)
+	c.mu.Lock()
+	b.vllmMetrics = samples // Replace atomically, including on scrape failure.
+	c.mu.Unlock()
+	return err
+}
 
-	resp, err := http.Get(url + "/metrics")
+func readVLLM(url string) (map[string]float64, error) {
+	resp, err := scrapeClient.Get(url + "/metrics")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if b.vllmMetrics == nil {
-		b.vllmMetrics = make(map[string]float64)
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("engine metrics: %s", resp.Status)
 	}
-
-	re := regexp.MustCompile(`^(vllm:\w+)\s+([\d.]+)$`)
-	scanner := bufio.NewScanner(resp.Body)
+	body := &io.LimitedReader{R: resp.Body, N: 4 << 20}
+	scanner := bufio.NewScanner(body)
+	values := make(map[string]float64)
 	for scanner.Scan() {
-		line := scanner.Text()
-		matches := re.FindStringSubmatch(line)
-		if len(matches) == 3 {
-			val, _ := strconv.ParseFloat(matches[2], 64)
-			b.vllmMetrics[matches[1]] = val
+		m := engineSample.FindSubmatch(scanner.Bytes())
+		if m == nil || !trackedSeries(string(m[1])) {
+			continue
+		}
+		key := string(m[1])
+		value, err := strconv.ParseFloat(string(m[2]), 64)
+		if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
+			continue
+		}
+		if key == "vllm:kv_cache_usage_perc" {
+			values[key] = max(values[key], value)
+		} else if total := values[key] + value; !math.IsInf(total, 0) {
+			values[key] = total
 		}
 	}
-	return nil
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	if body.N == 0 {
+		return nil, fmt.Errorf("engine metrics exceed 4 MiB")
+	}
+	return values, nil
 }
 
 func (c *Collector) GetVLLMMetrics(id string) map[string]float64 {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if b, ok := c.deployments[id]; ok {
-		return b.vllmMetrics
+		return maps.Clone(b.vllmMetrics)
 	}
 	return nil
 }
@@ -147,9 +179,12 @@ func (c *Collector) Snapshot(runtimeInfo map[string]RuntimeInfo) []control.Deplo
 
 	var results []control.DeploymentMetric
 	for id, b := range c.deployments {
-		p50, p95 := b.latencyHistogram.Snapshot()
-
 		info, ok := runtimeInfo[id]
+		if runtimeInfo != nil && !ok {
+			delete(c.deployments, id)
+			continue
+		}
+		p50, p95 := b.latencyHistogram.Snapshot()
 		recipe, model, phase := b.recipe, b.model, "unknown"
 		var pullDur, startDur int64
 
@@ -172,7 +207,7 @@ func (c *Collector) Snapshot(runtimeInfo map[string]RuntimeInfo) []control.Deplo
 			PullDurationMs:      pullDur,
 			StartDurationMs:     startDur,
 			Phase:               phase,
-			EngineMetrics:       b.vllmMetrics,
+			EngineMetrics:       maps.Clone(b.vllmMetrics),
 		})
 	}
 

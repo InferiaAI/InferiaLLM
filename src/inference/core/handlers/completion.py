@@ -7,10 +7,6 @@ from contextlib import aclosing, nullcontext
 from typing import Dict, Optional, Set
 
 from anyio import move_on_after
-
-# Prevent fire-and-forget log tasks from being GC'd before completion
-_background_log_tasks: Set[asyncio.Task] = set()
-
 from fastapi import BackgroundTasks, HTTPException
 from fastapi.responses import StreamingResponse
 
@@ -32,6 +28,9 @@ from ..service import GatewayService
 from ..stream_processor import StreamProcessor
 
 logger = logging.getLogger(__name__)
+
+# Retain unfinished stream accounting tasks through shutdown.
+_background_log_tasks: Set[asyncio.Task] = set()
 
 
 async def drain_stream_accounting():
@@ -364,7 +363,6 @@ class CompletionHandler:
         worker=None,
     ):
         status_code = 200
-        error_message = None
         prompt_tokens = 0
         completion_tokens = 0
 
@@ -387,15 +385,13 @@ class CompletionHandler:
             return echo_requested_model(response_data, model)
         except HTTPException as e:
             status_code = e.status_code
-            error_message = str(e.detail) if hasattr(e, "detail") else str(e)
             raise
-        except Exception as e:
+        except Exception:
             status_code = 500
-            error_message = str(e)
             raise
         finally:
-            background_tasks.add_task(
-                RequestLogger.log,
+            await RequestLogger.log_response(
+                background_tasks,
                 deployment_id=deployment_id,
                 user_id=user_context_id,
                 org_id=org_id,
@@ -407,7 +403,6 @@ class CompletionHandler:
                 log_payloads=log_payloads,
                 ip_address=ip_address,
                 status_code=status_code,
-                error_message=error_message,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 is_streaming=False,

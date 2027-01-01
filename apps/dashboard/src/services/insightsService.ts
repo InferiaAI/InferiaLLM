@@ -18,6 +18,9 @@ export interface InsightsTotals {
     requests: number;
     successful_requests: number;
     failed_requests: number;
+    server_errors?: number;
+    rate_limited_requests?: number;
+    streaming_requests?: number;
     success_rate: number;
     prompt_tokens: number;
     completion_tokens: number;
@@ -27,15 +30,17 @@ export interface InsightsTotals {
 export interface InsightsLatency {
     avg: number;
     samples: number;
+    p95?: number | null;
 }
 
 export interface InsightsThroughput {
     requests_per_minute: number;
     tokens_per_second: number;
     avg_tokens_per_second: number;
-    /** Mean per-stream rate after the first token. Older gateways omit both fields. */
+    /** Mean per-stream rate after the first token. */
     avg_decode_tokens_per_second?: number | null;
     decode_samples?: number;
+    p95_tpot_ms?: number | null;
 }
 
 interface ServiceTargets {
@@ -56,13 +61,22 @@ export interface PerformanceReport {
     interval_seconds: number;
     models: string[];
     targets: ServiceTargets;
+    /** Whole-window measurements, never averages of bucket percentiles. */
+    p95_ttft_ms?: number | null;
+    p95_tpot_ms?: number | null;
+    p50_decode_tokens_per_second?: number | null;
     buckets: {
         bucket_start: string;
         requests: number;
         failed_requests: number;
+        server_errors?: number;
+        rate_limited_requests?: number;
+        streaming_requests?: number;
         ttft_samples: number;
+        decode_samples?: number;
         on_time_streams: number;
         p95_ttft_ms: number | null;
+        p95_tpot_ms?: number | null;
         prompt_tokens: number;
         completion_tokens: number;
     }[];

@@ -84,6 +84,9 @@ func TestLoadModel_HappyPath(t *testing.T) {
 	if len(rt.loadCalls) != 1 {
 		t.Errorf("expected 1 load call, got %d", len(rt.loadCalls))
 	}
+	if rt.loadCalls[0].Recipe != "vllm" {
+		t.Fatal("engine telemetry identity not propagated")
+	}
 	if rt.loadCalls[0].HostPort != 1234 {
 		t.Errorf("plan HostPort: %d", rt.loadCalls[0].HostPort)
 	}
@@ -213,24 +216,22 @@ func TestMetricsPipeline_VerboseEndToEnd(t *testing.T) {
 	}
 
 	// ================================================================
-	// 2. SIMULATE PROXY MIDDLEWARE — IncActive / RecordRequest / DecActive
+	// 2. SIMULATE PROXY MIDDLEWARE — stream lifecycle
 	// ================================================================
 	t.Log("=== PROXY: Simulating 15 vLLM requests with varying latency ===")
 	for i := 0; i < 15; i++ {
-		mc.IncActive("dep-vllm")
+		finish := mc.BeginRequest("dep-vllm", "vllm", "llama3.1")
 		latency := int64(50 + i*15)
-		mc.RecordRequest("dep-vllm", "vllm", "llama3.1", latency)
-		mc.DecActive("dep-vllm")
+		finish(latency)
 		t.Logf("  req %2d: latency=%dms  → bucket recipe=vllm model=llama3.1", i+1, latency)
 	}
 	t.Log("")
 
 	t.Log("=== PROXY: Simulating 5 Ollama requests with higher latency ===")
 	for i := 0; i < 5; i++ {
-		mc.IncActive("dep-ollama")
+		finish := mc.BeginRequest("dep-ollama", "ollama", "gemma3:4b")
 		latency := int64(200 + i*50)
-		mc.RecordRequest("dep-ollama", "ollama", "gemma3:4b", latency)
-		mc.DecActive("dep-ollama")
+		finish(latency)
 		t.Logf("  req %2d: latency=%dms  → bucket recipe=ollama model=gemma3:4b", i+1, latency)
 	}
 	t.Log("")
@@ -440,7 +441,7 @@ vllm:avg_generation_throughput_toks_per_sec 58.3`
 	t.Log("=== SECOND HEARTBEAT: RequestsTotal is cumulative, peak histogram persists ===")
 
 	// RequestsTotal is Load() (cumulative), so it stays at 5.
-	// The histogram is NOT reset after snapshot (PeakHistogram), so latency
+	// The latency window persists across snapshots, so latency
 	// values from the first 5 requests survive into the second heartbeat.
 	for _, dm := range hb2.DeployMetrics {
 		if dm.DeploymentID == "dep-ollama" {

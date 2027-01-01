@@ -84,6 +84,7 @@ func (d *Dispatcher) LoadModel(ctx context.Context, body control.LoadModelBody) 
 	if err != nil {
 		return "", err
 	}
+	plan.Recipe = body.Recipe
 	if body.Port == 0 {
 		plan.HostPort = 0 // signal runtime to allocate
 	}

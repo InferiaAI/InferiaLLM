@@ -1,16 +1,14 @@
+import { share } from "./measurements";
 import type { InsightsSummaryResponse } from "@/services/insightsService";
 
 function Objective({ name, goal, good, count }: { name: string; goal: number; good: number; count: number }) {
     const met = good * 100 >= goal * count;
-    const percentage = count ? (good / count).toLocaleString(undefined, {
-        style: "percent", maximumFractionDigits: 3,
-    }) : null;
     return (
         <div className="flex flex-wrap justify-between gap-2 py-3">
             <dt>{name} <span className="text-muted-foreground">· Target {goal}%</span></dt>
             <dd className="tabular-nums">
                 {count
-                    ? <>{good.toLocaleString()} of {count.toLocaleString()} ({percentage}) <strong className="ml-2 font-semibold">{met ? "Met" : "Below target"}</strong></>
+                    ? <>{good.toLocaleString()} of {count.toLocaleString()} ({share(good, count)}) <strong className="ml-2 font-semibold">{met ? "Met" : "Below target"}</strong></>
                     : "No measurements"}
             </dd>
         </div>
@@ -31,7 +29,7 @@ export function ServiceTargets({ summary, streams }: { summary: InsightsSummaryR
             </dl>
             <details className="text-xs leading-5 text-muted-foreground">
                 <summary className="cursor-pointer">How to use these targets</summary>
-                <p className="mt-2">These site objectives (SLOs) cover the selected period and deployments. Success counts logged responses below HTTP 400. Only streams with a recorded first token count toward the time target.</p>
+                <p className="mt-2">These site objectives (SLOs) cover the selected period and deployments. Success counts logged responses below HTTP 400. Only successful streams with a measured first token count toward the time target.</p>
                 <p>If a target is missed, check waiting requests and available GPUs. Review the recipe’s scaling limits before adding capacity. Changing a reporting target does not change capacity.</p>
                 <p>For a customer agreement (SLA), also measure timeouts, rejected requests and interrupted streams at the client. Keep the agreed exclusions and remedies with the contract.</p>
             </details>

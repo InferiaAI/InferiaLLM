@@ -11,6 +11,8 @@ import logging
 import time
 from typing import Any, Dict, List, Optional
 
+from fastapi import BackgroundTasks
+
 from common.inference_privacy import inference_client_ip
 from inference.client import api_gateway_client
 from inference.core import metrics
@@ -31,6 +33,29 @@ _MAX_PAYLOAD_BYTES = 65_536
 
 class RequestLogger:
     """Unified inference request logger."""
+
+    @staticmethod
+    async def log_response(
+        background_tasks: BackgroundTasks, *, status_code: int, **fields: Any
+    ) -> None:
+        """Record a non-streaming response, including raised HTTP errors."""
+        if status_code < 400:
+            background_tasks.add_task(RequestLogger.log, status_code=status_code, **fields)
+            return
+
+        # FastAPI discards response tasks on exceptions. Submit the failure
+        # directly to the client's bounded log queue without saving a prompt.
+        fields.update(request_payload={}, log_payloads=False)
+        try:
+            # A saturated log writer must not hold up an overload response.
+            async with asyncio.timeout(1):
+                await RequestLogger.log(
+                    status_code=status_code,
+                    error_message="Inference request failed",
+                    **fields,
+                )
+        except Exception as exc:
+            logger.warning("Could not log inference failure (%s)", type(exc).__name__)
 
     @staticmethod
     async def log(
@@ -82,35 +107,37 @@ class RequestLogger:
             request_payload, log_payloads, model, request_type
         )
 
-        # Build usage dict per request type
+        record = api_gateway_client.log_inference(
+            deployment_id=deployment_id,
+            user_id=user_id,
+            model=model,
+            request_payload=final_payload,
+            latency_ms=latency_ms,
+            ttft_ms=ttft_ms,
+            tokens_per_second=tokens_per_second,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+            status_code=status_code,
+            error_message=error_message,
+            is_streaming=is_streaming,
+            applied_policies=applied_policies,
+            ip_address=inference_client_ip(ip_address),
+            request_type=request_type,
+            input_count=input_count or n_items,
+        )
+        # Failed standard requests delivered no output. A failed stream can
+        # still have delivered tokens, so preserve its existing accounting.
+        if status_code >= 400 and not is_streaming:
+            await record
+            return
+
         usage = RequestLogger._build_usage(
             request_type, prompt_tokens, completion_tokens, total_tokens,
             input_count, n_items,
         )
 
-        # Log + track in parallel
-        await asyncio.gather(
-            api_gateway_client.log_inference(
-                deployment_id=deployment_id,
-                user_id=user_id,
-                model=model,
-                request_payload=final_payload,
-                latency_ms=latency_ms,
-                ttft_ms=ttft_ms,
-                tokens_per_second=tokens_per_second,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                total_tokens=total_tokens,
-                status_code=status_code,
-                error_message=error_message,
-                is_streaming=is_streaming,
-                applied_policies=applied_policies,
-                ip_address=inference_client_ip(ip_address),
-                request_type=request_type,
-                input_count=input_count or n_items,
-            ),
-            api_gateway_client.track_usage(user_id, model, usage),
-        )
+        await asyncio.gather(record, api_gateway_client.track_usage(user_id, model, usage))
 
     @staticmethod
     def _sanitize_payload(

@@ -1,58 +1,96 @@
+import { type ReactNode } from "react";
 import { ArrowRight } from "lucide-react";
 import { Link } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
 import { isExternalAuthMode } from "@/lib/authMode";
 
-const steps = [
-  { title: "Connect compute", permission: "deployment:create", href: "/dashboard/compute/pools/new",
-    body: "Create a pool for your servers. Open the pool and add a worker on each host. For an existing service, choose a connection enabled by your operator." },
-  { title: "Deploy a model", permission: "deployment:create", href: "/dashboard/deployments/new",
-    body: "Choose a pool and an approved recipe. Review its settings, name the deployment and wait for Running." },
-  { title: "Try a request", permission: "deployment:list", href: "/dashboard/sandbox",
-    body: "Choose the deployment in Sandbox and send a short message. Check the response before sharing access." },
-  { title: "Combine models", permission: "deployment:list", href: "/dashboard/multi-model",
-    body: "Compare two responses, ask a second model to review a draft, or connect speech and chat for a voice agent." },
-  { title: "Create an API key", permission: "api_key:create", href: "/dashboard/api-keys",
-    body: "Create a separate key for each application. Limit it to the deployment it needs and store the key in a secret manager." },
-  { title: "Check performance", permission: "deployment:list", href: "/dashboard/insights",
-    body: "Open Usage to check request counts, errors and response times. Test with typical prompts and peak traffic before raising limits." },
-  { title: "Estimate capacity", permission: "deployment:list", href: "/dashboard/capacity",
-    body: "Use the measured request rate for one model copy. Reserve hosts for failures and check how many users you can serve at peak." },
-];
+function Action({ to, title, children }: { to: string; title: string; children: ReactNode }) {
+  return (
+    <Link to={to} className="group flex gap-4 py-4">
+      <div className="flex-1">
+        <h3 className="text-sm font-medium group-hover:underline">{title}</h3>
+        <p className="mt-1 text-sm leading-6 text-muted-foreground">{children}</p>
+      </div>
+      <ArrowRight size={16} className="mt-1 shrink-0" aria-hidden="true" />
+    </Link>
+  );
+}
 
 export default function Guide() {
   const { hasPermission, isSuperadmin } = useAuth();
-  const visible = steps.filter(item => hasPermission(item.permission) &&
-    (item.href !== "/dashboard/api-keys" || hasPermission("api_key:list")));
   const external = isExternalAuthMode();
+  const create = hasPermission("deployment:create");
+  const monitor = hasPermission("deployment:list");
   return (
-    <div className="mx-auto max-w-3xl space-y-7">
-      <h1 className="text-[27px] font-semibold">Setup guide</h1>
-      {visible.length > 0 && <ol className="divide-y border-y">
-        {visible.map(({ title, body, href }, i) => (
-          <li key={href}>
-            <Link to={href} className="group flex items-start gap-4 py-5">
-              <span className="grid size-7 shrink-0 place-items-center border bg-sidebar text-xs font-medium">{i + 1}</span>
-              <div className="flex-1">
-                <h2 className="font-semibold group-hover:underline">{title}</h2>
-                <p className="mt-1 text-sm leading-6 text-muted-foreground">{body}</p>
-              </div>
-              <ArrowRight size={16} className="mt-1.5 shrink-0"/>
-            </Link>
-          </li>
-        ))}
-      </ol>}
-      <section className="space-y-2 text-sm leading-6 text-muted-foreground">
-        <h2 className="text-base font-semibold text-foreground">Team access</h2>
-        {external ? <p>Your organization manages access through its sign-in service.</p> :
-          hasPermission("member:list") ? <p>Review <Link className="underline" to="/dashboard/settings/users">users</Link> and grant only the access each person needs.</p>
-            : <p>Ask an administrator for any access you need.</p>}
-        <p>Keep this console private. Give customers a separate address for signup and API keys.</p>
-        {isSuperadmin && !external && <p>In <Link className="underline" to="/dashboard/distribution">Distribution</Link>, choose who can sign up, issue a distributor key or review charges. Leave the portal off for a private installation.</p>}
+    <div className="mx-auto max-w-3xl space-y-8">
+      <header>
+        <h1 className="text-[27px] font-semibold tracking-tight">Setup guide</h1>
+        <p className="mt-2 text-sm leading-6 text-muted-foreground">
+          Applications call the gateway. It checks each key, sends the request to a model and records usage.
+          You can close this console. Keep the platform and model servers running.
+        </p>
+      </header>
+      {create && <section>
+        <h2 className="border-b pb-2 text-lg font-semibold">Connect compute</h2>
+        <div className="divide-y">
+          <Action to="/dashboard/compute/pools/new" title="Use your own GPU servers">
+            Create a pool and set the GPU limit per model copy. The pool starts empty.
+            Open Workers → Add worker. Use fresh setup files on each server, then check the connection and GPU count.
+          </Action>
+          <Action to="/dashboard/compute/pools" title="Use a cluster">
+            Ask your operator to configure the cluster connection and GPU limits.
+            Check the pool before deploying. A scaling recipe can add model copies.
+            Your cluster manages the number of servers.
+          </Action>
+          <Action to="/dashboard/deployments/new?source=endpoint" title="Connect an existing model instead">
+            Enter the model ID and a stable address the gateway can reach after you sign out.
+            The server owner handles GPUs and scaling. You can skip pool setup and recipe deployment.
+          </Action>
+        </div>
+      </section>}
+      {(create || monitor) && <section>
+        <h2 className="border-b pb-2 text-lg font-semibold">Deploy and verify</h2>
+        <div className="divide-y">
+          {create && <Action to="/dashboard/deployments/new" title="Deploy a recipe">
+            Choose a pool and an approved recipe. Check the model version and GPUs per copy.
+            Name the deployment and wait for it to start.
+          </Action>}
+          {monitor && <>
+            <Action to="/dashboard/sandbox" title="Test in Sandbox">
+              Choose the deployment and send a typical request. For chat, check that the reply starts and finishes.
+            </Action>
+            <Action to="/dashboard/insights" title="Check service targets">
+              Filter Usage by model. At peak load, check how many requests succeed, how quickly replies start and how fast tokens arrive.
+              Compare these results with the targets you agreed with customers.
+            </Action>
+            <Action to="/dashboard/capacity" title="Plan capacity">
+              Measure the requests one model copy handles while meeting your targets.
+              Use that rate to estimate demand and reserve servers for failures.
+            </Action>
+          </>}
+        </div>
+      </section>}
+      <section>
+        <h2 className="border-b pb-2 text-lg font-semibold">Choose who gets access</h2>
+        <p className="py-4 text-sm leading-6 text-muted-foreground">
+          Keep this console private. {external ? "Your organization manages team access through its sign-in service." :
+            hasPermission("member:list") ? <>Review <Link className="underline" to="/dashboard/settings/users">team members</Link> and grant only the permissions they need.</>
+              : "Ask your administrator for team access."}
+        </p>
+        <div className="divide-y">
+          {hasPermission("api_key:create") && hasPermission("api_key:list") &&
+            <Action to="/dashboard/api-keys" title="Internal applications">
+              Create a separate API key for each application. Store it in a secret manager and use the gateway address from the deployment.
+            </Action>}
+          {isSuperadmin && !external && <Action to="/dashboard/distribution" title="Customers and distributors">
+            In Distribution, check which models are available. Under Access, choose invitation only for a specific group or anyone for public signup.
+            Share the customer portal on its own HTTPS address. Under Distributors, issue and fund a separate key per partner, then test it before applying for a listing.
+          </Action>}
+        </div>
       </section>
       {hasPermission("organization:update") && <section className="space-y-2 text-sm leading-6 text-muted-foreground">
         <h2 className="text-base font-semibold text-foreground">Before launch</h2>
-        <p>Confirm the capacity of each pool, test a server failure and rehearse a database restore. Agree on response times, availability and who handles alerts.</p>
+        <p>Test a server failure and a database restore. Verify alerts reach the person on call. Measure errors and timeouts from the client too.</p>
         {hasPermission("organization:view") && <Link className="inline-flex items-center gap-2 font-medium text-foreground hover:underline" to="/dashboard/status">Check system status <ArrowRight size={14}/></Link>}
       </section>}
     </div>

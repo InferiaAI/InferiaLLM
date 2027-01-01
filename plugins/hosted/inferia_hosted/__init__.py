@@ -58,6 +58,10 @@ class HostedExtension:
                 ),
             })
 
+        @app.get("/hosted/logo.svg", include_in_schema=False)
+        async def logo():
+            return FileResponse(assets / "logo.svg", media_type="image/svg+xml")
+
         @app.get("/hosted/app.js", include_in_schema=False)
         async def javascript():
             return FileResponse(assets / "app.js", media_type="text/javascript")
@@ -69,7 +73,8 @@ class HostedExtension:
         # Only these exact paths use customer credentials or public assets.
         # The admin subrouter stays behind operator JWT auth and superadmin checks.
         app.state.extension_public_routes = getattr(app.state, "extension_public_routes", set()) | {
-            ("GET", "/hosted/"), ("GET", "/hosted/app.js"), ("GET", "/hosted/style.css"),
+            ("GET", "/hosted/"), ("GET", "/hosted/logo.svg"),
+            ("GET", "/hosted/app.js"), ("GET", "/hosted/style.css"),
             ("GET", "/hosted/catalog"), ("GET", "/hosted/v1/models"),
             ("POST", "/hosted/v1/chat/completions"), ("POST", "/hosted/signup"),
             ("POST", "/hosted/login"), ("POST", "/hosted/logout"),

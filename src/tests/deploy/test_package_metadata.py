@@ -34,3 +34,9 @@ def test_node_packages_match_core_and_lockfiles():
         for field in ("name", "version", "license"):
             assert lock["packages"][""][field] == manifest[field], directory
         assert lock["version"] == manifest["version"]
+
+
+def test_independent_customer_and_console_packages_ship_the_same_brand():
+    logo = ROOT / "apps/dashboard/public/logo.svg"
+    portal = ROOT / "plugins/hosted/inferia_hosted/static/logo.svg"
+    assert portal.read_bytes() == logo.read_bytes()

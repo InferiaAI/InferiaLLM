@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/InferiaAI/InferiaLLM/apps/worker/internal/runtime/dockerclient"
@@ -16,6 +18,7 @@ import (
 type Client struct {
 	mu sync.Mutex
 
+	Bridge          bool
 	Pinged          int
 	NetworksCreated []string
 	Pulled          []string
@@ -65,6 +68,8 @@ func New() *Client {
 		names:      map[string]string{},
 	}
 }
+
+func (c *Client) UsesModelNetwork() bool { return c.Bridge }
 
 func (c *Client) Ping(ctx context.Context) error {
 	c.mu.Lock()
@@ -134,7 +139,12 @@ func (c *Client) Create(ctx context.Context, spec *dockerclient.ContainerSpec) (
 	c.nextID++
 	id := "fake-id-" + spec.Name
 	c.Created = append(c.Created, spec)
-	c.containers[id] = &dockerclient.Inspect{ID: id, Running: false, Status: "created"}
+	hostPort, _ := strconv.Atoi(spec.PortBinding.HostPort)
+	containerPort, _ := strconv.Atoi(strings.TrimSuffix(spec.PortBinding.ContainerPort, "/tcp"))
+	c.containers[id] = &dockerclient.Inspect{
+		ID: id, Name: spec.Name, Status: "created", Image: spec.Image, Labels: spec.Labels,
+		HostPort: hostPort, ContainerPort: containerPort, StopTimeoutSeconds: spec.StopTimeoutSeconds,
+	}
 	if spec.Name != "" {
 		c.names[spec.Name] = id
 	}
@@ -193,7 +203,23 @@ func (c *Client) Remove(ctx context.Context, id string) error {
 	return nil
 }
 
-func (c *Client) RemoveByName(ctx context.Context, name string) error {
+func (c *Client) ListManaged(ctx context.Context, workerID string) ([]*dockerclient.Inspect, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.InspectErr != nil {
+		return nil, c.InspectErr
+	}
+	var items []*dockerclient.Inspect
+	for _, info := range c.containers {
+		if info.OwnedBy(workerID, info.Labels["inferia.deployment_id"]) {
+			cp := *info
+			items = append(items, &cp)
+		}
+	}
+	return items, nil
+}
+
+func (c *Client) RemoveByName(ctx context.Context, name, workerID, deploymentID string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.RemoveByNameErr != nil {
@@ -201,6 +227,9 @@ func (c *Client) RemoveByName(ctx context.Context, name string) error {
 	}
 	c.RemovedByName = append(c.RemovedByName, name)
 	if id, ok := c.names[name]; ok {
+		if !c.containers[id].OwnedBy(workerID, deploymentID) {
+			return errors.New("container belongs to another worker or deployment")
+		}
 		delete(c.containers, id)
 		delete(c.names, name)
 	}

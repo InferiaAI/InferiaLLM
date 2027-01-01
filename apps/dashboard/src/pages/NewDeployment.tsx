@@ -40,13 +40,14 @@ export default function NewDeployment() {
   const [params] = useSearchParams();
   if (!user?.org_id) return <p role="status">Select an organization to create a deployment.</p>;
   const audio = params.get("type") === "audio";
-  return <Wizard key={JSON.stringify([user.org_id, user.user_id, audio])} org={user.org_id} owner={user.user_id} audio={audio} />;
+  const endpoint = audio || params.get("source") === "endpoint";
+  return <Wizard key={JSON.stringify([user.org_id, user.user_id, audio, endpoint])} org={user.org_id} owner={user.user_id} audio={audio} endpoint={endpoint} />;
 }
 
-function Wizard({ org, owner, audio }: { org: string; owner: string; audio: boolean }) {
+function Wizard({ org, owner, audio, endpoint }: { org: string; owner: string; audio: boolean; endpoint: boolean }) {
   const navigate = useNavigate();
   const cache = useQueryClient();
-  const [external, setExternal] = useState(audio);
+  const [external, setExternal] = useState(endpoint);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);

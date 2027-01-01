@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/InferiaAI/InferiaLLM/apps/worker/internal/config"
-	"github.com/InferiaAI/InferiaLLM/apps/worker/internal/inference"
 	"github.com/InferiaAI/InferiaLLM/apps/worker/internal/runtime/dockerclient"
 )
 
@@ -19,8 +18,7 @@ func TestDirectAdminAccessRequiresOptInAndPoolAuth(t *testing.T) {
 
 	for _, enabled := range []bool{false, true} {
 		cfg := &config.Config{InferenceToken: "test-token", DirectAdminWS: enabled}
-		app := newHTTPApp(cfg, engine, nil)
-		app.Use(inference.NewProxy(inference.Config{}))
+		app := newHTTPApp(cfg, engine, nil, nil)
 		for _, path := range []string{"/v1/logs", "/v1/shell"} {
 			for _, authenticated := range []bool{false, true} {
 				req := httptest.NewRequest(http.MethodGet, path, nil)

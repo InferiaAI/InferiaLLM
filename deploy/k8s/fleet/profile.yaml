@@ -1,0 +1,9 @@
+# One service on eight 4-GPU hosts. Apply the matching namespace quota.
+version: 1
+gpu_resource: nvidia.com/gpu
+node_selector:
+  inferia.ai/fleet: chat
+model_cache_gib: 50
+min_replicas: 4
+max_replicas: 24
+scale_down_seconds: 600

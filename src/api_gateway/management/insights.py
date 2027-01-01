@@ -24,6 +24,7 @@ from api_gateway.schemas.insights import (
     InsightsDeploymentFilterOption,
     InsightsDeploymentTypeFilter,
     InsightsFiltersResponse,
+    InsightsFirstToken,
     InsightsGranularity,
     InsightsLogsResponse,
     InsightsPagination,
@@ -78,6 +79,15 @@ def _normalize_time_window(
     return normalized_start, normalized_end
 
 
+def _window_filters(org_id: str, start: datetime, end: datetime) -> List[Any]:
+    """Use the same half-open UTC window for reports, history and selectors."""
+    return [
+        DBDeployment.org_id == org_id,
+        DBInferenceLog.created_at >= start,
+        DBInferenceLog.created_at < end,
+    ]
+
+
 def _build_filters(
     org_id: str,
     start_time: datetime,
@@ -89,11 +99,7 @@ def _build_filters(
     deployment_type: InsightsDeploymentTypeFilter,
     request_id: str | None = None,
 ) -> List[Any]:
-    conditions: List[Any] = [
-        DBDeployment.org_id == org_id,
-        DBInferenceLog.created_at >= start_time,
-        DBInferenceLog.created_at <= end_time,
-    ]
+    conditions = _window_filters(org_id, start_time, end_time)
 
     if deployment_id:
         try:
@@ -148,30 +154,80 @@ def _ttft_expr():
     return DBInferenceLog.ttft_ms
 
 
-def _active_duration_expr():
-    """Summed request duration, used for the throughput figures."""
-    return DBInferenceLog.latency_ms
+def _ttft_sample():
+    """Count measured first tokens on successful streams only."""
+    log = DBInferenceLog
+    return and_(
+        log.status_code.between(200, 399),
+        log.is_streaming.is_(True),
+        log.ttft_ms >= 0,
+        log.latency_ms.is_(None) | (log.latency_ms >= log.ttft_ms),
+    )
 
 
 def _decode_sample():
     log = DBInferenceLog
     return and_(
-        log.status_code < 400,
-        log.is_streaming.is_(True),
-        log.ttft_ms >= 0,
+        _ttft_sample(),
         log.completion_tokens > 1,
         log.latency_ms > log.ttft_ms,
     )
 
 
+def _decode_tokens():
+    # Cast before the arithmetic so long responses cannot overflow INT4.
+    return cast(DBInferenceLog.completion_tokens, Float) - 1
+
+
+def _decode_ms():
+    return cast(DBInferenceLog.latency_ms, Float) - DBInferenceLog.ttft_ms
+
+
+def _decode_rate():
+    return _decode_tokens() * 1000.0 / func.nullif(_decode_ms(), 0)
+
+
+def _stream_metrics(selected):
+    """Shared coverage, failure counts and per-stream percentiles."""
+    log = DBInferenceLog
+    measured = selected & _ttft_sample()
+    decoded = selected & _decode_sample()
+    # Time per output token is a per-stream average after the first token.
+    # The gateway cannot observe the gaps between individual generated tokens.
+    tpot = _decode_ms() / func.nullif(_decode_tokens(), 0)
+    return (
+        func.count()
+        .filter(selected, log.is_streaming.is_(True))
+        .label("streaming_requests"),
+        func.count()
+        .filter(selected, log.status_code.between(500, 599))
+        .label("server_errors"),
+        func.count()
+        .filter(selected, log.status_code == 429)
+        .label("rate_limited_requests"),
+        func.count(log.ttft_ms).filter(measured).label("ttft_samples"),
+        func.count()
+        .filter(measured, log.ttft_ms <= settings.target_first_token_ms)
+        .label("on_time_streams"),
+        func.percentile_cont(0.95)
+        .within_group(log.ttft_ms)
+        .filter(measured)
+        .label("p95_ttft_ms"),
+        func.count().filter(decoded).label("decode_samples"),
+        func.percentile_cont(0.95)
+        .within_group(tpot)
+        .filter(decoded)
+        .label("p95_tpot_ms"),
+    )
+
+
 def _avg_decode_rate():
     """Mean output rate after the first token, measured at the gateway."""
-    log = DBInferenceLog
-    # Cast before the arithmetic so long responses cannot overflow INT4.
-    tokens = cast(log.completion_tokens, Float) - 1
-    elapsed_ms = cast(log.latency_ms, Float) - log.ttft_ms
-    rate = tokens * 1000.0 / func.nullif(elapsed_ms, 0)
-    return func.avg(rate).filter(_decode_sample()).label("avg_decode_tokens_per_second")
+    return (
+        func.avg(_decode_rate())
+        .filter(_decode_sample())
+        .label("avg_decode_tokens_per_second")
+    )
 
 
 def _service_targets(on_time_streams: int) -> ServiceTargets:
@@ -213,7 +269,6 @@ async def get_insights_performance(
     # Filter the measurements, leaving the model picker independent of the
     # selection. Both use one read of the same tenant and half-open window.
     selected = log.model == model if model is not None else true()
-    measured = selected & log.ttft_ms.isnot(None)
     stmt = (
         select(
             bucket_start,
@@ -222,14 +277,11 @@ async def get_insights_performance(
             func.count()
             .filter(selected, log.status_code >= 400)
             .label("failed_requests"),
-            func.count().filter(measured).label("ttft_samples"),
-            func.count()
-            .filter(measured, log.ttft_ms <= settings.target_first_token_ms)
-            .label("on_time_streams"),
-            func.percentile_cont(0.95)
-            .within_group(log.ttft_ms)
-            .filter(measured)
-            .label("p95_ttft_ms"),
+            *_stream_metrics(selected),
+            func.percentile_cont(0.5)
+            .within_group(_decode_rate())
+            .filter(selected, _decode_sample())
+            .label("p50_decode_tokens_per_second"),
             func.coalesce(func.sum(log.prompt_tokens).filter(selected), 0).label(
                 "prompt_tokens"
             ),
@@ -239,15 +291,13 @@ async def get_insights_performance(
         )
         .select_from(log)
         .join(DBDeployment, log.deployment_id == DBDeployment.id)
-        .where(
-            DBDeployment.org_id == user_ctx.org_id,
-            log.created_at >= start,
-            log.created_at < end,
-        )
-        .group_by(bucket_start)
-        .order_by(bucket_start)
+        .where(*_window_filters(user_ctx.org_id, start, end))
+        # ROLLUP computes whole-window percentiles from the original samples.
+        # Its final row has a null timestamp, even when the window is empty.
+        .group_by(func.rollup(bucket_start))
+        .order_by(bucket_start.asc().nulls_last())
     )
-    rows = (await db.execute(stmt)).all()
+    *rows, overall = (await db.execute(stmt)).all()
     buckets = [
         InsightsPerformanceBucket.model_validate(row, from_attributes=True)
         for row in rows
@@ -257,8 +307,11 @@ async def get_insights_performance(
         start_time=start,
         end_time=end,
         interval_seconds=seconds,
-        models=sorted({name for row in rows for name in row.models if name})[:500],
-        targets=_service_targets(sum(bucket.on_time_streams for bucket in buckets)),
+        models=sorted(name for name in (overall.models or []) if name),
+        targets=_service_targets(overall.on_time_streams),
+        p95_ttft_ms=overall.p95_ttft_ms,
+        p95_tpot_ms=overall.p95_tpot_ms,
+        p50_decode_tokens_per_second=overall.p50_decode_tokens_per_second,
         buckets=buckets,
     )
 
@@ -320,23 +373,13 @@ async def get_insights_summary(
             func.avg(_latency_expr())
             .filter(_latency_expr().isnot(None))
             .label("avg_latency_ms"),
-            func.avg(_ttft_expr())
-            .filter(_ttft_expr().isnot(None))
-            .label("avg_ttft_ms"),
-            # count() skips nulls, so this is the coverage of each average.
+            func.avg(_ttft_expr()).filter(_ttft_sample()).label("avg_ttft_ms"),
             func.count(_latency_expr()).label("latency_samples"),
-            func.count(_ttft_expr()).label("ttft_samples"),
-            func.count(_ttft_expr())
-            .filter(_ttft_expr() <= settings.target_first_token_ms)
-            .label("on_time_streams"),
-            func.coalesce(func.sum(_active_duration_expr()), 0).label(
-                "active_duration_ms"
-            ),
+            *_stream_metrics(true()),
             func.avg(DBInferenceLog.tokens_per_second)
             .filter(DBInferenceLog.tokens_per_second.isnot(None))
             .label("avg_tokens_per_second"),
             _avg_decode_rate(),
-            func.count().filter(_decode_sample()).label("decode_samples"),
         )
         .select_from(DBInferenceLog)
         .join(DBDeployment, DBInferenceLog.deployment_id == DBDeployment.id)
@@ -356,17 +399,11 @@ async def get_insights_summary(
     avg_ttft = _to_float(getattr(summary, "avg_ttft_ms", 0.0))
     latency_samples = _to_int(getattr(summary, "latency_samples", 0))
     ttft_samples = _to_int(getattr(summary, "ttft_samples", 0))
-    active_duration_ms = _to_float(getattr(summary, "active_duration_ms", 0.0))
     avg_tokens_per_second = _to_float(getattr(summary, "avg_tokens_per_second", 0.0))
 
     success_rate = (successful_requests / requests * 100.0) if requests > 0 else 0.0
-    active_duration_seconds = active_duration_ms / 1000.0
-    if active_duration_seconds > 0:
-        requests_per_minute = requests / (active_duration_seconds / 60.0)
-        tokens_per_second = completion_tokens / active_duration_seconds
-    else:
-        requests_per_minute = 0.0
-        tokens_per_second = 0.0
+    # Use elapsed wall time so overlapping requests and idle periods count.
+    window_seconds = (normalized_end - normalized_start).total_seconds()
 
     recent = []
     if include_samples and latency_samples:
@@ -388,16 +425,24 @@ async def get_insights_summary(
             requests=requests,
             successful_requests=successful_requests,
             failed_requests=failed_requests,
+            streaming_requests=_to_int(getattr(summary, "streaming_requests", 0)),
+            server_errors=_to_int(getattr(summary, "server_errors", 0)),
+            rate_limited_requests=_to_int(getattr(summary, "rate_limited_requests", 0)),
             success_rate=success_rate,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,
         ),
         latency_ms=InsightsLatency(avg=avg_latency, samples=latency_samples),
-        ttft_ms=InsightsLatency(avg=avg_ttft, samples=ttft_samples),
+        ttft_ms=InsightsFirstToken(
+            avg=avg_ttft,
+            samples=ttft_samples,
+            p95=getattr(summary, "p95_ttft_ms", None),
+        ),
         throughput=InsightsThroughput(
-            requests_per_minute=requests_per_minute,
-            tokens_per_second=tokens_per_second,
+            requests_per_minute=requests * 60 / window_seconds,
+            tokens_per_second=completion_tokens / window_seconds,
+            p95_tpot_ms=getattr(summary, "p95_tpot_ms", None),
             avg_tokens_per_second=avg_tokens_per_second,
             avg_decode_tokens_per_second=getattr(
                 summary, "avg_decode_tokens_per_second", None
@@ -465,9 +510,7 @@ async def get_insights_timeseries(
             func.avg(_latency_expr())
             .filter(_latency_expr().isnot(None))
             .label("avg_latency_ms"),
-            func.avg(_ttft_expr())
-            .filter(_ttft_expr().isnot(None))
-            .label("avg_ttft_ms"),
+            func.avg(_ttft_expr()).filter(_ttft_sample()).label("avg_ttft_ms"),
             _avg_decode_rate(),
             func.count(DBInferenceLog.id)
             .filter(success_condition)
@@ -726,7 +769,8 @@ async def get_insights_logs(
         DBInferenceLog.select_for_reporting()
         .join(DBDeployment, DBInferenceLog.deployment_id == DBDeployment.id)
         .where(*filters)
-        .order_by(DBInferenceLog.created_at.desc())
+        # A batch can have many rows with the same creation timestamp.
+        .order_by(DBInferenceLog.created_at.desc(), DBInferenceLog.id.desc())
         .limit(clamped_limit)
         .offset(offset)
     )
@@ -776,11 +820,7 @@ async def get_insights_filters(
         for row in deployments_result.all()
     ]
 
-    log_conditions = [
-        DBDeployment.org_id == user_ctx.org_id,
-        DBInferenceLog.created_at >= normalized_start,
-        DBInferenceLog.created_at <= normalized_end,
-    ]
+    log_conditions = _window_filters(user_ctx.org_id, normalized_start, normalized_end)
     if deployment_type != "all":
         log_conditions.append(DBDeployment.model_type == deployment_type)
 

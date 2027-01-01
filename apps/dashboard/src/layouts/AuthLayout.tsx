@@ -8,12 +8,7 @@ export default function AuthLayout() {
   return (
     <div className="flex min-h-dvh flex-col bg-background text-foreground">
       <header className="flex h-16 shrink-0 items-center gap-3 px-5 sm:h-20 sm:px-10">
-        <div className="flex shrink-0 items-center gap-2.5">
-          <svg width="27" height="27" viewBox="0 0 28 28" fill="none" stroke="currentColor" strokeWidth="3.3" strokeLinecap="butt" aria-hidden="true">
-            <path d="M3 12v5M8.5 7v14M14 3v22M19.5 7v14M25 12v5" />
-          </svg>
-          <span className="text-xl font-semibold tracking-[-.055em]">Inferia<span className="font-normal">LLM</span></span>
-        </div>
+        <img src="/logo.svg" alt="InferiaLLM" width="148" height="38" className="h-auto w-32 shrink-0 mix-blend-multiply sm:w-40 dark:mix-blend-screen dark:invert" />
         <span className="border-l border-border pl-3 text-xs text-muted-foreground sm:text-sm">
           Operator console
         </span>

@@ -216,7 +216,7 @@ async def test_portal_and_model_channel_isolation(client, gateway):
     assert portal.status_code == 200
     assert "frame-ancestors 'none'" in portal.headers["Content-Security-Policy"]
     assert "no-store" in portal.headers["Cache-Control"]
-    for asset in ("app.js", "style.css"):
+    for asset in ("app.js", "style.css", "logo.svg"):
         assert (await client.get(asset)).status_code == 200
     assert (await client.get("v1/models")).status_code == 401
     offer = gateway.state.hosted_models["lab-model"]

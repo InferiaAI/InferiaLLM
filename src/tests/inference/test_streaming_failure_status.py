@@ -200,7 +200,7 @@ class TestWhatActuallyReachesTheLog:
     """The point of the issue: what RequestLogger is told."""
 
     @staticmethod
-    async def _run(sink_contents):
+    async def _run(sink_contents, chunks=None):
         import asyncio
 
         from inference.core.handlers import completion as ch
@@ -215,7 +215,11 @@ class TestWhatActuallyReachesTheLog:
             async def _gen():
                 if sink_contents and error_sink is not None:
                     error_sink.update(sink_contents)
-                yield b'data: {"error": "something"}\n\n' if sink_contents else b"data: {}\n\n"
+                if chunks is not None:
+                    for chunk in chunks:
+                        yield chunk
+                else:
+                    yield b'data: {"error": "something"}\n\n' if sink_contents else b"data: {}\n\n"
             return _gen()
 
         with patch.object(ch.RequestLogger, "log", _log), \
@@ -251,3 +255,15 @@ class TestWhatActuallyReachesTheLog:
         logged = await self._run(None)
         assert logged["status_code"] == 200
         assert logged["error_message"] is None
+
+    async def test_failure_in_a_successful_http_body_reaches_the_log(self):
+        logged = await self._run(None, [
+            b'data:{"choices":[{"delta":{"content":"partial"}}],"usage":{"completion_tokens":1}}\n\n',
+            b'data:{"err',
+            b'or":{"message":"private provider detail"}}\n\n',
+            b'data: [DONE]\n\n',
+        ])
+        assert logged["status_code"] == 502
+        assert logged["error_message"] == "Upstream generation failed"
+        assert logged["completion_tokens"] == 1
+        assert logged["ttft_ms"] is not None

@@ -80,6 +80,30 @@ class TestObserveRequest:
         )
         assert total == 0.25, "the histogram is in seconds, the caller has ms"
 
+    @pytest.mark.parametrize(
+        "status,ttft_ms", [(499, 20), (502, 20), (200, -1), (200, 2001)]
+    )
+    def test_failed_streams_and_invalid_timings_do_not_meet_ttft_target(
+        self, status, ttft_ms
+    ):
+        deployment = f"invalid-{status}-{ttft_ms}"
+        labels = {"org": "unknown", "deployment": deployment, "model": "m"}
+        metrics.observe_request(
+            deployment_id=deployment,
+            model="m",
+            request_type="llm",
+            status_code=status,
+            duration_seconds_value=2,
+            ttft_ms=ttft_ms,
+        )
+        assert REGISTRY.get_sample_value(
+            "inferia_inference_ttft_seconds_count", labels
+        ) is None
+        assert REGISTRY.get_sample_value(
+            "inferia_inference_requests_total",
+            {**labels, "request_type": "llm", "status_code": str(status)},
+        ) == 1
+
     def test_a_request_without_ttft_records_no_ttft(self):
         """#304. A non-streaming request has no first token, so substituting
         total latency is what made the dashboard figure meaningless."""

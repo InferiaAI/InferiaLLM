@@ -20,6 +20,7 @@ import (
 func newRT(t *testing.T, fc *fake.Client, probe func(url string) bool) *Runtime {
 	t.Helper()
 	return New(Config{
+		WorkerID:              "pool/worker",
 		Docker:                fc,
 		Network:               "inferia-models",
 		PullTimeout:           5 * time.Second,
@@ -155,7 +156,10 @@ func TestLoadModel_ClearsStaleSameNameContainer(t *testing.T) {
 
 	plan := samplePlan("dep-1")
 	// Seed the orphaned leftover container under the deployment's name.
-	if _, err := fc.Create(ctx, &dockerclient.ContainerSpec{Name: plan.ContainerName}); err != nil {
+	spec := &dockerclient.ContainerSpec{Name: plan.ContainerName, Labels: map[string]string{
+		"inferia.managed_by": "inferia-worker", "inferia.worker": "pool/worker", "inferia.deployment_id": "dep-1",
+	}}
+	if _, err := fc.Create(ctx, spec); err != nil {
 		t.Fatalf("seed stale container: %v", err)
 	}
 

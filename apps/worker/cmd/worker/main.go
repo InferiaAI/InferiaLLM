@@ -31,12 +31,11 @@ import (
 	"github.com/InferiaAI/InferiaLLM/apps/worker/internal/metrics"
 	"github.com/InferiaAI/InferiaLLM/apps/worker/internal/runtime"
 	"github.com/InferiaAI/InferiaLLM/apps/worker/internal/runtime/dockerclient"
-	"github.com/InferiaAI/InferiaLLM/apps/worker/internal/runtime/recipes"
 	"github.com/InferiaAI/InferiaLLM/apps/worker/internal/shellbridge"
 	"github.com/InferiaAI/InferiaLLM/apps/worker/internal/telemetry"
 )
 
-func newHTTPApp(cfg *config.Config, docker dockerclient.Client, rt *runtime.Runtime) *fiber.App {
+func newHTTPApp(cfg *config.Config, docker dockerclient.Client, rt *runtime.Runtime, mc *metrics.Collector) *fiber.App {
 	app := fiber.New(fiber.Config{
 		DisableStartupMessage: true,
 		CaseSensitive:         true, // match the /v1/ token middleware
@@ -57,6 +56,13 @@ func newHTTPApp(cfg *config.Config, docker dockerclient.Client, rt *runtime.Runt
 			app.All(path, func(c *fiber.Ctx) error { return fiber.ErrNotFound })
 		}
 	}
+	app.Use(inference.NewProxy(inference.Config{
+		Runtime: rt,
+		Resolver: inference.PathResolver{
+			Header: "X-Inferia-Deployment-Id",
+		},
+		Metrics: mc,
+	}))
 	return app
 }
 
@@ -93,6 +99,7 @@ func main() {
 
 	rt := runtime.New(runtime.Config{
 		Docker:                docker,
+		WorkerID:              cfg.PoolID + "/" + cfg.NodeName,
 		Network:               cfg.ModelsNetwork,
 		LocalImagesOnly:       cfg.LocalImagesOnly,
 		PullTimeout:           time.Duration(cfg.PullTimeoutSeconds) * time.Second,
@@ -101,6 +108,10 @@ func main() {
 	})
 	if err := rt.EnsureNetwork(ctx); err != nil {
 		log.Fatalf("ensure docker network: %v", err)
+	}
+
+	if err := rt.Discover(ctx); err != nil {
+		log.Fatalf("inspect model containers: %v", err)
 	}
 
 	runtimeInfo := cloudenv.Detect()
@@ -159,7 +170,7 @@ func main() {
 
 	mc := metrics.NewCollector()
 
-	app := newHTTPApp(cfg, docker, rt)
+	app := newHTTPApp(cfg, docker, rt, mc)
 
 	// Dashboard operations use the separate authenticated control channel.
 	if raw, ok := docker.(dockerclient.RawAccessor); ok {
@@ -175,14 +186,6 @@ func main() {
 		log.Printf("admin endpoints: docker client does not expose Raw(); logs/shell tabs disabled")
 	}
 
-	app.Use(inference.NewProxy(inference.Config{
-		Runtime: rt,
-		Resolver: inference.PathResolver{
-			Header: "X-Inferia-Deployment-Id",
-		},
-		Metrics: mc,
-	}))
-
 	// Control channel dispatcher.
 	gpuName := ""
 	var gpuMemMiB uint64
@@ -191,7 +194,7 @@ func main() {
 		gpuMemMiB = gpus[0].MemoryTotalMiB
 	}
 	disp := dispatcher.NewDispatcher(
-		&runtimeAdapter{r: rt},
+		rt,
 		&hostTelemetry{},
 		mc,
 		gpuName,
@@ -205,6 +208,7 @@ func main() {
 		},
 		HeartbeatInterval: time.Duration(cfg.HeartbeatIntervalSeconds) * time.Second,
 		Dispatcher:        disp,
+		Reconcile:         rt.Reconcile,
 		DedupTTL:          5 * time.Minute,
 	}
 	ch.Runtime = runtimeInfo
@@ -244,27 +248,6 @@ func main() {
 	}
 	wg.Wait()
 	log.Println("bye")
-}
-
-// runtimeAdapter narrows *runtime.Runtime to the dispatcher.Runtime interface.
-type runtimeAdapter struct{ r *runtime.Runtime }
-
-func (a *runtimeAdapter) LoadModel(ctx context.Context, id string, plan recipes.Plan) (*runtime.LoadResult, error) {
-	res, err := a.r.LoadModel(ctx, id, plan)
-	if err != nil {
-		return nil, err
-	}
-	return &runtime.LoadResult{EndpointURL: res.EndpointURL}, nil
-}
-func (a *runtimeAdapter) UnloadModel(ctx context.Context, id string) error {
-	return a.r.UnloadModel(ctx, id)
-}
-func (a *runtimeAdapter) LoadedDeployments() []string { return a.r.LoadedDeployments() }
-func (a *runtimeAdapter) DeploymentInfo(deploymentID string) (recipe, model, phase string, pullDur, startDur time.Duration, ok bool) {
-	return a.r.DeploymentInfo(deploymentID)
-}
-func (a *runtimeAdapter) EndpointURL(deploymentID string) string {
-	return a.r.EndpointURL(deploymentID)
 }
 
 // hostTelemetry reads CPU/memory/GPU/net/disk from the host. It is stateful:

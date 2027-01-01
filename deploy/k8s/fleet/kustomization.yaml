@@ -1,0 +1,63 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# Configure the image, database, Redis and origin in the control-plane base.
+# This overlay manages only inferia-system. The serving namespace is separate.
+resources:
+  - ../control-plane
+  - controller-access.yaml
+
+configMapGenerator:
+  - name: inferia-runtime
+    namespace: inferia-system
+    behavior: merge
+    literals:
+      - INFERIA_COMPUTE_PROVIDERS=k8s
+      # Three surviving web pods can admit 24 copies x 8 requests each.
+      - UPSTREAM_PER_DEPLOYMENT_MAX_IN_FLIGHT=64
+      - UPSTREAM_GLOBAL_MAX_IN_FLIGHT=80
+      - K8S_NAMESPACE=inferia-models
+      - K8S_SERVICE_TYPE=ClusterIP
+      - INFERIA_K8S_PROFILE_FILE=/etc/inferia/profile.yaml
+      - KEDA_PROMETHEUS_ADDRESS=http://prometheus.monitoring.svc.cluster.local:9090
+  - name: inferia-sites
+    namespace: inferia-system
+    behavior: merge
+    files: [profile.yaml]
+
+patches:
+  - target: {kind: "NetworkPolicy|ServiceAccount"}
+    patch: |-
+      - op: add
+        path: /metadata/labels
+        value: {inferia.ai/phase: access}
+  - target: {kind: HorizontalPodAutoscaler, name: inferia-web}
+    patch: |-
+      - op: replace
+        path: /spec/minReplicas
+        value: 4
+  - target: {kind: PodDisruptionBudget, name: inferia-web}
+    patch: |-
+      - op: replace
+        path: /spec/minAvailable
+        value: 3
+  - target: {kind: Deployment, name: inferia-orchestration}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/serviceAccountName
+        value: inferia-orchestration
+      - op: replace
+        path: /spec/template/spec/automountServiceAccountToken
+        value: true
+  - target: {kind: NetworkPolicy, name: inferia-serving}
+    # Replace the managed HTTPS origin with access to the model pods.
+    patch: |-
+      - op: replace
+        path: /spec/egress/1
+        value:
+          to:
+            - namespaceSelector:
+                matchLabels: {kubernetes.io/metadata.name: inferia-models}
+              podSelector:
+                matchLabels: {inferia: worker}
+          ports:
+            - {port: http, protocol: TCP}

@@ -104,6 +104,19 @@ Use the disposable lab for larger tests. Each phase is requests per second × se
 
 ## Current gateway result
 
+Two local 0.2.0 development runs used the [llm-d v1.1.0 source](https://github.com/llm-d/llm-d-inference-sim/tree/c94a55a24e1508040f6821ac0d3cd315f1a99b93) with its listener bound to loopback. The simulator, PostgreSQL 17, Redis, gateway and client shared one Mac. Each run used the disposable lab schedule above. The sequence was 20 requests/s for five seconds, 50 for one minute, 100 for two minutes and 50 for 30 seconds.
+
+| Run | Scheduled | Completed | First text p99 at 100/s | End-to-end p99 at 100/s |
+| --- | ---: | ---: | ---: | ---: |
+| Initial | 16,600 | 16,275 | 4,440.06 ms | 4,521.98 ms |
+| Separate process group | 16,600 | 16,600 | 58.50 ms | 107.26 ms |
+
+The initial run missed 35 sends and reported 290 transport failures. The cause was not isolated. Counts for successful requests matched across logs, daily usage and Redis in both runs. The repeat counted 415,000 tokens. A separate 150-request check passed the native worker handshake against a Docker stub, customer and distributor accounting, controller outage and restore checks.
+
+Use a separate client host and real models for a capacity decision. These short echo responses cannot predict GPU throughput or an uptime guarantee.
+
+### Earlier package checks
+
 Using the installed wheels, run `python -u -m scripts.smoke.lab --preview --phases 20x5,100x60,20x5 --p99-ms 1000` to repeat the distribution build check. The load phase exercises the private gateway. The lab tests customer and distributor calls separately.
 
 | Package run | Scheduled | Completed | First text p99 at 100/s | End-to-end p99 at 100/s |

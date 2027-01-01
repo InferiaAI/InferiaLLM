@@ -1,41 +1,51 @@
-import { useState, type ReactNode } from "react";
+import { failureBreakdown, share } from "./measurements";
+import { useState } from "react";
 import { InfoHint } from "@/components/ui/info-hint";
+import { Select } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
 import type { PerformanceReport } from "@/services/insightsService";
 
 const number = new Intl.NumberFormat("en-US");
+const decimal = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
 const compact = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
 const clock = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 
 const preciseClock = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
 
+function rate(value: number) {
+  return value > 0 && value < 0.01 ? "<0.01" : decimal.format(value);
+}
+
 function duration(ms: number) {
-  return ms < 1000 ? Math.round(ms) + " ms" : Number((ms / 1000).toFixed(2)) + " s";
+  return ms < 1000 ? rate(ms) + " ms" : decimal.format(ms / 1000) + " s";
 }
 
 function objective(good: number, count: number, target: number) {
   const met = good * 100 >= target * count;
   return {
-    value: count ? (good / count).toLocaleString("en-US", { style: "percent", maximumFractionDigits: 3 }) : "—",
+    value: share(good, count),
     detail: count ? (met ? "Met" : "Below") + " · Target " + target + "%" : "No measurements",
     missed: !!count && !met,
   };
 }
 
 function Summary({ report }: { report: PerformanceReport }) {
-  const { targets, buckets } = report;
+  const { targets, buckets, p50_decode_tokens_per_second: median } = report;
   const sum = (key: "requests" | "failed_requests" | "ttft_samples" | "prompt_tokens" | "completion_tokens") =>
     buckets.reduce((total, item) => total + item[key], 0);
   const requests = sum("requests");
   const failures = sum("failed_requests");
   const metrics: { label: string; value: string; detail: string; help?: string; missed?: boolean }[] = [
-    { label: "Requests", value: number.format(requests), detail: number.format(failures) + " failed" },
+    { label: "Requests", value: number.format(requests), detail: number.format(failures) + " failed",
+      help: "Recorded requests only. Rejections before the gateway logs a deployment are excluded." },
     { label: "Success rate", ...objective(requests - failures, requests, targets.success_pct),
       help: "The share of logged requests with a status below 400. For customer agreements, also check timeouts and rejections at the client." },
     { label: "First token within " + duration(targets.first_token_ms),
       ...objective(targets.on_time_streams, sum("ttft_samples"), targets.first_token_pct),
-      help: "Only streams with a measured first token count toward this target. Each stream counts once, even during busy intervals." },
-    { label: "Output tokens", value: number.format(sum("completion_tokens")), detail: number.format(sum("prompt_tokens")) + " input tokens" },
+      help: "Only successful streams with a measured first token count toward this target. Each stream counts once, even during busy intervals." },
+    { label: "Output tokens", value: number.format(sum("completion_tokens")),
+      detail: median == null ? number.format(sum("prompt_tokens")) + " input tokens" : "Median " + rate(median) + " tokens/s",
+      help: "Total tokens generated across requests. Counts may be estimated if the provider omits them. Median speed measures a typical successful stream after its first token, including time to finish. It requires at least two output tokens." },
   ];
   return (
     <dl className="grid grid-cols-2 border-b lg:grid-cols-4">
@@ -59,18 +69,18 @@ function Summary({ report }: { report: PerformanceReport }) {
 function Plot({ values, selected, line, empty }: {
   values: (number | null)[]; selected?: number; line?: boolean; empty: string;
 }) {
-  const max = Math.max(1, ...values.map(v => v ?? 0));
+  const max = Math.max(0, ...values.map(v => v ?? 0)) || 1;
   const unit = 10 ** Math.floor(Math.log10(max));
   const limit = Math.ceil(max / unit) * unit;
   const y = (v: number) => 100 - 100 * v / limit;
   const x = (i: number) => (i + 0.5) * 100 / values.length;
-  const label = (n: number) => line ? duration(n) : compact.format(n);
+  const label = (n: number) => line ? duration(n) : n < 1 ? rate(n) : compact.format(n);
   const hasData = values.some(v => v !== null && (line || v > 0));
   return (
     <div className={cn("relative ml-14 mt-4", line ? "h-24" : "h-20")} aria-hidden="true">
       {!hasData ? <p className="absolute inset-y-0 -left-14 right-0 grid place-items-center border-y border-dashed text-center text-sm text-muted-foreground">{empty}</p> : <>
         {[0, 0.5, 1].map(f => (
-          <div key={f} hidden={!line && !Number.isInteger(limit * f)} style={{ bottom: (f * 100) + "%" }} className={cn("absolute inset-x-0 border-t", f > 0 && "border-dashed")}>
+          <div key={f} hidden={limit < 0.02 && f === 0.5} style={{ bottom: (f * 100) + "%" }} className={cn("absolute inset-x-0 border-t", f > 0 && "border-dashed")}>
             <span className="absolute right-full mr-2 -translate-y-1/2 whitespace-nowrap text-[11px] tabular-nums text-muted-foreground">{label(f * limit)}</span>
           </div>
         ))}
@@ -93,16 +103,17 @@ function Plot({ values, selected, line, empty }: {
   );
 }
 
-function ChartHeading({ children, detail }: { children: ReactNode; detail: string }) {
-  return <div className="flex flex-col gap-x-3 gap-y-1 sm:flex-row sm:items-center sm:justify-between">
-    <h3 className="flex items-center gap-1 text-sm font-semibold">{children}</h3>
-    <span className="text-xs tabular-nums text-muted-foreground">{detail}</span>
-  </div>;
-}
+const loads = {
+  requests: "Requests",
+  completion_tokens: "Output tokens",
+  on_time_streams: "On-time starts",
+} as const;
 
 function Timeline({ report }: { report: PerformanceReport }) {
   const { buckets, interval_seconds: seconds } = report;
   const [active, setActive] = useState<number>();
+  const [perToken, setPerToken] = useState(false);
+  const [load, setLoad] = useState<keyof typeof loads>("requests");
   const start = Date.parse(report.start_time);
   const interval = seconds * 1000;
   const count = Math.round((Date.parse(report.end_time) - start) / interval);
@@ -110,14 +121,31 @@ function Timeline({ report }: { report: PerformanceReport }) {
   const points = Array.from({ length: count }, (_, i) => byIndex.get(i));
   const time = (index: number) => (seconds < 60 ? preciseClock : clock).format(start + index * interval);
   const selected = active == null ? undefined : points[active];
-  const latency = selected?.p95_ttft_ms;
-  const speed = latency == null ? "No first token measured" : duration(latency) + " · " + number.format(selected?.ttft_samples ?? 0) + " measured";
-  const traffic = number.format(selected?.requests ?? 0) + (selected?.requests === 1 ? " request · " : " requests · ") + number.format(selected?.failed_requests ?? 0) + " failed";
-  const period = seconds < 60 ? seconds + " seconds" : seconds === 60 ? "minute" : seconds / 60 + " minutes";
-  const samples = buckets.reduce((sum, item) => sum + item.ttft_samples, 0);
-  const last = [...buckets].reverse().find(item => item.p95_ttft_ms != null);
-  const recent = last?.p95_ttft_ms == null ? "" : "Last measured " + duration(last.p95_ttft_ms) + " · ";
-  const coverage = recent + number.format(samples) + (samples === 1 ? " stream measured" : " streams measured");
+  const latencyKey = perToken ? "p95_tpot_ms" : "p95_ttft_ms";
+  const sampleKey = perToken ? "decode_samples" : "ttft_samples";
+  const latency = selected?.[latencyKey];
+  const speed = latency == null ? (perToken ? "No token speed measured" : "No first token measured")
+    : duration(latency) + " · " + number.format(selected?.[sampleKey] ?? 0) + " measured";
+  const samples = buckets.reduce((sum, item) => sum + (item[sampleKey] ?? 0), 0);
+  const streams = buckets.every(b => b.streaming_requests != null)
+    ? buckets.reduce((sum, item) => sum + (item.streaming_requests ?? 0), 0) : null;
+  const coverage = number.format(samples) + (streams == null ? "" : " of " + number.format(streams))
+    + ((streams ?? samples) === 1 ? " stream measured" : " streams measured");
+  const percentile = report[latencyKey];
+  const heading = (percentile == null ? "" : duration(percentile) + " · ") + coverage;
+  const noTiming = load === "on_time_streams" && !buckets.some(item => item.ttft_samples > 0);
+  const rates = points.map(p => (p?.[load] ?? 0) / seconds);
+  // Include idle intervals. A rate based only on busy buckets inflates capacity.
+  const average = buckets.reduce((sum, item) => sum + item[load], 0) / (seconds * count);
+  const requests = number.format(selected?.requests ?? 0) + (selected?.requests === 1 ? " request · " : " requests · ") + number.format(selected?.failed_requests ?? 0) + " failed";
+  const traffic = noTiming ? "No measured streams" : active == null ? rate(average) + "/s average · " + rate(Math.max(...rates)) + "/s peak"
+    : requests + " · " + rate(rates[active]) + "/s";
+  const outcomes = active == null ? buckets : selected ? [selected] : [];
+  const failures = outcomes.reduce((sum, item) => sum + item.failed_requests, 0);
+  const limited = outcomes.reduce((sum, item) => sum + (item.rate_limited_requests ?? 0), 0);
+  const errors = outcomes.reduce((sum, item) => sum + (item.server_errors ?? 0), 0);
+  const breakdown = outcomes.every(b => b.rate_limited_requests != null && b.server_errors != null)
+    ? failureBreakdown(failures, limited, errors) : "";
   const index = active ?? count - 1;
   const stamp = preciseClock.format(start + index * interval) + "–" + preciseClock.format(start + (index + 1) * interval);
   function inspect(event: React.PointerEvent<HTMLDivElement>) {
@@ -125,32 +153,60 @@ function Timeline({ report }: { report: PerformanceReport }) {
     setActive(Math.min(count - 1, Math.max(0, Math.floor((event.clientX - box.left) / box.width * count))));
   }
   return (
-    <div className="relative p-4 pb-5 sm:p-5">
-      <ChartHeading detail={active == null ? coverage : speed}>
-        Time to first token · p95
-        <InfoHint label="Time to first token">Each point shows the wait for the first token in milliseconds or seconds. About 95% of measured streams started within that time. Gaps mean no first tokens were measured.</InfoHint>
-      </ChartHeading>
-      <Plot values={points.map(p => p?.p95_ttft_ms ?? null)} selected={active} line empty="No first tokens measured in this period"/>
-      <div className="mt-7">
-        <ChartHeading detail={active == null ? "Requests per " + period : traffic}>Request load</ChartHeading>
-        <Plot values={points.map(p => p?.requests ?? 0)} selected={active} empty="No requests in this period"/>
+    <div className="p-4 pb-5 sm:p-5">
+      <div className="relative">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-center gap-1">
+            <Select aria-label="Stream timing" className="sm:w-60 sm:text-[13px]" value={latencyKey}
+              onChange={e => setPerToken(e.target.value === "p95_tpot_ms")}>
+              <option value="p95_ttft_ms">Time to first token · p95</option>
+              {report.p95_tpot_ms !== undefined && <option value="p95_tpot_ms">Time per token · p95</option>}
+            </Select>
+            <InfoHint label="Stream timing">
+              {perToken ? "For each successful stream, we divide the time after the first token by the remaining output tokens, including time to finish."
+                : "We measure how long successful streams wait for their first token."}
+              {" "}About 95% of measured streams were this fast or faster. The summary covers the selected period. Points show individual intervals. Gaps mean no measurements.
+            </InfoHint>
+          </div>
+          <span className="text-xs tabular-nums text-muted-foreground">{active == null ? heading : speed}</span>
+        </div>
+        <Plot values={points.map(p => p?.[latencyKey] ?? null)} selected={active} line
+          empty={perToken ? "No output token speeds measured" : "No first tokens measured in this period"}/>
+        <div className="mt-7 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <div className="relative z-10 flex items-center gap-1">
+            <Select aria-label="Traffic per second" className="sm:w-60 sm:text-[13px]" value={load}
+              onChange={e => setLoad(e.target.value as keyof typeof loads)}>
+              {Object.entries(loads).map(([key, label]) => <option key={key} value={key}>{label} per second</option>)}
+            </Select>
+            <InfoHint label="Traffic per second">
+              Each bar shows a rate over {seconds} seconds. The average includes idle time.
+              Output counts all recorded output tokens. On-time starts count successful streams that received a first token within {duration(report.targets.first_token_ms)}.
+            </InfoHint>
+          </div>
+          <span className="text-xs tabular-nums text-muted-foreground">{traffic}</span>
+        </div>
+        <Plot values={rates} selected={active} empty={noTiming ? "No first tokens measured" : "No " + loads[load].toLowerCase() + " in this period"}/>
+        <div className="ml-14 mt-3 flex justify-between text-[11px] tabular-nums text-muted-foreground">
+          <span hidden={active != null}>{time(0)}</span><span className="mx-auto text-foreground">{active == null ? time(count / 2) : stamp}</span><span hidden={active != null}>{time(count)}</span>
+        </div>
+        {buckets.length > 0 && <div role="slider" tabIndex={0} aria-label="Inspect performance by time" aria-valuemin={0} aria-valuemax={count - 1}
+          aria-valuenow={index} aria-valuetext={active == null ? "Use arrow keys to inspect intervals" : [stamp, speed, traffic].join(", ")}
+          className="absolute bottom-7 left-14 right-0 top-20 cursor-crosshair touch-pan-y sm:top-12"
+          onPointerDown={inspect} onPointerMove={inspect}
+          onPointerLeave={event => { if (event.pointerType === "mouse") setActive(undefined); }}
+          onBlur={() => setActive(undefined)}
+          onFocus={() => setActive(prev => prev ?? count - 1)}
+          onKeyDown={event => {
+            if (event.key === "Escape") { event.currentTarget.blur(); return; }
+            const moves: Record<string, number> = { ArrowLeft: index - 1, ArrowDown: index - 1, ArrowRight: index + 1, ArrowUp: index + 1, Home: 0, End: count - 1 };
+            if (!Object.hasOwn(moves, event.key)) return;
+            event.preventDefault();
+            setActive(Math.min(count - 1, Math.max(0, moves[event.key])));
+          }}/>}
       </div>
-      <div className="ml-14 mt-3 flex justify-between text-[11px] tabular-nums text-muted-foreground">
-        <span hidden={active != null}>{time(0)}</span><span className="mx-auto text-foreground">{active == null ? time(count / 2) : stamp}</span><span hidden={active != null}>{time(count)}</span>
-      </div>
-      {buckets.length > 0 && <div role="slider" tabIndex={0} aria-label="Inspect performance by time" aria-valuemin={0} aria-valuemax={count - 1}
-        aria-valuenow={index} aria-valuetext={active == null ? "Use arrow keys to inspect intervals" : [stamp, speed, traffic].join(", ")}
-        className="absolute bottom-14 left-[4.5rem] right-4 top-20 cursor-crosshair touch-pan-y sm:left-[4.75rem] sm:right-5 sm:top-14"
-        onPointerDown={inspect} onPointerMove={inspect}
-        onPointerLeave={event => { if (event.pointerType === "mouse") setActive(undefined); }}
-        onBlur={() => setActive(undefined)}
-        onFocus={() => setActive(prev => prev ?? count - 1)}
-        onKeyDown={event => {
-          const moves: Record<string, number> = { ArrowLeft: index - 1, ArrowDown: index - 1, ArrowRight: index + 1, ArrowUp: index + 1, Home: 0, End: count - 1 };
-          if (!Object.hasOwn(moves, event.key)) return;
-          event.preventDefault();
-          setActive(Math.min(count - 1, Math.max(0, moves[event.key])));
-        }}/>}
+      {breakdown && <p className="mt-4 border-t pt-3 text-xs tabular-nums text-muted-foreground">
+        {active == null ? "Recorded failures" : "Interval failures"} · {breakdown}
+      </p>}
     </div>
   );
 }

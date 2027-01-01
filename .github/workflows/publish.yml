@@ -90,7 +90,7 @@ jobs:
           wheel, = Path("dist").glob("*.whl")
           with ZipFile(wheel) as archive:
               entries = set(archive.namelist())
-          for asset in ("dashboard/index.html", "dashboard/third-party-licenses.md",
+          for asset in ("dashboard/index.html", "dashboard/logo.svg", "dashboard/third-party-licenses.md",
                         "infra/schema/global_schema.sql",
                         "unified_web/maintenance.py", "startup_ui.py", "common/version.py",
                         "orchestration/recipes/engines.yaml"):
@@ -111,6 +111,7 @@ jobs:
           from pathlib import Path
           import os
           core = version("inferiallm")
+          assert Path("dashboard/logo.svg").read_bytes() == Path("inferia_hosted/static/logo.svg").read_bytes()
           license_text = Path(os.environ["GITHUB_WORKSPACE"], "LICENSE").read_bytes()
           for name in ("inferiallm", "inferia-hosted", "inferia-managed-endpoints", "inferia-nosana"):
               package = distribution(name)

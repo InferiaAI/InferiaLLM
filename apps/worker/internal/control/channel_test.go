@@ -74,6 +74,10 @@ type fakeCPServer struct {
 }
 
 func newFakeCPServer(handler func(ctx context.Context, conn *websocket.Conn, server *fakeCPServer)) *fakeCPServer {
+	return fakeCPWithHello(HelloBody{ChannelID: "chan-1"}, handler)
+}
+
+func fakeCPWithHello(hello any, handler func(ctx context.Context, conn *websocket.Conn, server *fakeCPServer)) *fakeCPServer {
 	cp := &fakeCPServer{}
 	cp.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cp.mu.Lock()
@@ -90,7 +94,7 @@ func newFakeCPServer(handler func(ctx context.Context, conn *websocket.Conn, ser
 		defer c.Close(websocket.StatusInternalError, "")
 		ctx := r.Context()
 		// Send Hello.
-		_ = writeJSON(ctx, c, Envelope{Type: MsgHello, ID: "hello-1", Body: HelloBody{ChannelID: "chan-1"}})
+		_ = writeJSON(ctx, c, Envelope{Type: MsgHello, ID: "hello-1", Body: hello})
 		handler(ctx, c, cp)
 	}))
 	return cp
@@ -340,5 +344,44 @@ func TestHello_OmitsCloudEnvWhenLocal(t *testing.T) {
 	// server_time must also be omitted — nil *time.Time satisfies omitempty.
 	if strings.Contains(s, `"server_time"`) {
 		t.Errorf("server_time should be omitted on zero HelloBody, got %s", s)
+	}
+}
+
+func TestHelloAssignmentSnapshotOnlyOncePerConnection(t *testing.T) {
+	for _, tt := range []struct {
+		name, hello string
+		want        int32
+	}{
+		{"legacy", `{"channel_id":"a"}`, 0},
+		{"stop", `{"channel_id":"b","deployment_states":{}}`, 1},
+		{"assigned", `{"channel_id":"c","deployment_states":{"dep":"RUNNING"}}`, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls atomic.Int32
+			cp := fakeCPWithHello(json.RawMessage(tt.hello), func(ctx context.Context, c *websocket.Conn, s *fakeCPServer) {
+				for range 2 {
+					_ = writeJSON(ctx, c, Envelope{Type: MsgHello, Body: json.RawMessage(tt.hello)})
+				}
+				_ = c.Close(websocket.StatusNormalClosure, "")
+			})
+			defer cp.srv.Close()
+			ch := &Channel{
+				ChannelURL: wsURL(cp.srv.URL) + "/v1/workers/channel",
+				Token:      func() string { return "token" },
+				Dispatcher: newFakeDispatcher(),
+				Reconcile: func(ctx context.Context, desired map[string]string) {
+					if desired == nil || (tt.name == "assigned" && desired["dep"] != "RUNNING") {
+						t.Errorf("bad snapshot: %#v", desired)
+					}
+					calls.Add(1)
+				},
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			_ = ch.connectOnce(ctx)
+			if calls.Load() != tt.want {
+				t.Fatalf("got %d snapshots, want %d", calls.Load(), tt.want)
+			}
+		})
 	}
 }

@@ -1,0 +1,23 @@
+# Optional, applied separately by a cluster administrator. Node objects are
+# cluster-wide. Kubernetes RBAC cannot restrict list to matching fleet labels.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: inferia-node-discovery
+rules:
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: inferia-node-discovery
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: inferia-node-discovery
+subjects:
+  - kind: ServiceAccount
+    name: inferia-orchestration
+    namespace: inferia-system

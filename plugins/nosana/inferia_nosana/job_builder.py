@@ -14,6 +14,8 @@ import shlex
 _OLLAMA_IMAGE = "docker.io/ollama/ollama:0.40.26@sha256:668c3d617fb5909328accbb74eb435e2fde5573a6b8227636c6d90fa0abf52b5"
 _INFINITY_IMAGE = "docker.io/michaelf34/infinity:0.0.80@sha256:65bb78e332654e02b35997d1a044dd11a164965228801e4ec6809693e23e9426"
 
+_VLLM_IMAGE = "docker.io/vllm/vllm-openai:v0.22.1@sha256:953d3a06d5e64ab582985cd7401289d3abf2a2c14ef2158e9a84313daeec77d7"
+
 # CUDA forward-compat fix for the vllm/vllm-openai (and vllm-omni) images.
 #
 # Those images bake a CUDA forward-compat libcuda (e.g.
@@ -82,7 +84,7 @@ def _sanitize_op_id(raw: str, *, fallback: str = "service") -> str:
 
 def create_vllm_job(
     model_id: str,
-    image: str = "docker.io/vllm/vllm-openai:v0.22.1",
+    image: str = _VLLM_IMAGE,
     hf_token: Optional[str] = None,
     api_key: Optional[str] = None,
     # Stability & Hardware
@@ -1002,7 +1004,7 @@ def build_job_definition(
     if engine == "vllm":
         job = create_vllm_job(
             model_id=model_id,
-            image=image or "docker.io/vllm/vllm-openai:v0.22.1",
+            image=image or _VLLM_IMAGE,
             hf_token=hf_token,
             api_key=api_key,
             **{

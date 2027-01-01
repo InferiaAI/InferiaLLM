@@ -115,7 +115,6 @@ class ImageHandler:
                 provider_payload[field] = body[field]
 
         status_code = 200
-        error_message = None
         n_images = body.get("n", 1)
 
         try:
@@ -133,15 +132,13 @@ class ImageHandler:
             return echo_requested_model(response_data, ctx.model)
         except HTTPException as e:
             status_code = e.status_code
-            error_message = str(e.detail) if hasattr(e, "detail") else str(e)
             raise
-        except Exception as e:
+        except Exception:
             status_code = 500
-            error_message = str(e)
             raise
         finally:
-            background_tasks.add_task(
-                RequestLogger.log,
+            await RequestLogger.log_response(
+                background_tasks,
                 deployment_id=ctx.deployment_id,
                 user_id=ctx.user_context_id,
                 org_id=ctx.org_id,
@@ -153,6 +150,5 @@ class ImageHandler:
                 log_payloads=ctx.log_payloads,
                 ip_address=ip_address,
                 status_code=status_code,
-                error_message=error_message,
                 n_items=n_images,
             )

@@ -14,7 +14,7 @@ set -euo pipefail
 CLUSTER="${CLUSTER:-inferia}"
 REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
 # Matches the vLLM image in src/orchestration/recipes/engines.yaml.
-ENGINE_IMAGE="${ENGINE_IMAGE:-docker.io/vllm/vllm-openai:v0.22.1}"
+ENGINE_IMAGE="${ENGINE_IMAGE:-docker.io/vllm/vllm-openai:v0.22.1@sha256:953d3a06d5e64ab582985cd7401289d3abf2a2c14ef2158e9a84313daeec77d7}"
 PUBLIC_URL="${PUBLIC_URL:-http://localhost:8000}"
 SUPERADMIN_EMAIL="${SUPERADMIN_EMAIL:-admin@example.com}"
 PULL_ENGINE=1
@@ -175,9 +175,8 @@ ok "Prometheus is up"
 # node pulls it itself: `kind load` fails converting docker's image format.
 if [[ $PULL_ENGINE -eq 1 ]]; then
   step "Pulling $ENGINE_IMAGE onto the node (several minutes)"
-  # crictl prints repository and tag in separate columns.
-  if docker exec "${CLUSTER}-control-plane" crictl images 2>/dev/null \
-      | awk '{print $1":"$2}' | grep -qx "$ENGINE_IMAGE"; then
+  # Verify the requested digest, even when its tag is already present.
+  if docker exec "${CLUSTER}-control-plane" crictl inspecti "$ENGINE_IMAGE" >/dev/null 2>&1; then
     ok "already on the node"
   else
     docker exec "${CLUSTER}-control-plane" crictl pull "$ENGINE_IMAGE" \

@@ -27,6 +27,9 @@ class _DockerStub(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path.removeprefix("/v1.43")
         if path == "/_ping":
             data = b"OK"
+        elif path == "/containers/json":
+            # A fresh host has no owned model containers to recover.
+            data = b"[]"
         elif path == "/networks":
             data = b'[{"Name":"inferia-models"}]'
         else:

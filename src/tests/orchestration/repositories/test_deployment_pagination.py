@@ -24,8 +24,9 @@ async def test_external_pages_are_scoped_counted_and_do_not_read_secrets():
             await conn.execute("""
                 INSERT INTO model_deployments
                     (deployment_id, model_name, org_id, pool_id, model_id, endpoint,
-                     state, replicas, gpu_per_replica, configuration)
-                SELECT gen_random_uuid(), name, org, pool, model, url, state, 1, 0, '{"data":"opaque"}'
+                     state, replicas, gpu_per_replica, configuration, auto_replica_enabled)
+                SELECT gen_random_uuid(), name, org, pool, model, url, state, 1, 0, '{"data":"opaque"}',
+                       name = 'internal'
                 FROM (VALUES
                     ('direct', 'a', NULL, NULL, 'https://example.com/v1', 'RUNNING'),
                     ('provider', 'a', NULL, NULL, NULL, 'STOPPED'),
@@ -41,6 +42,7 @@ async def test_external_pages_are_scoped_counted_and_do_not_read_secrets():
             "direct": True, "provider": True, "internal": False, "registry": False,
         }
         assert all("configuration" not in r for r in rows)
+        assert [r["model_name"] for r in rows if r["auto_replica_enabled"]] == ["internal"]
         first = await repo.list_page("a", limit=1, offset=0, external_only=True)
         last = await repo.list_page("a", limit=2, offset=1, external_only=True)
         assert first["total"] == last["total"] == 2

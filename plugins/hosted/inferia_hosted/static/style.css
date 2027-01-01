@@ -43,8 +43,7 @@ code, td, #email-label { overflow-wrap: anywhere; }
 .bar { justify-content: space-between; }
 header { border-bottom: 1px solid var(--rule); }
 header .wrap { min-height: 64px; }
-.brand { display: flex; align-items: center; gap: 0.625rem; font-size: 1.25rem; font-weight: 600; letter-spacing: -0.055em; }
-.brand span span { font-weight: 400; }
+.brand { display: block; height: auto; }
 nav { font-size: 0.9rem; gap: 1.5rem; }
 nav a { color: var(--ink); }
 main { padding: clamp(2.5rem, 5vw, 5rem) 0 5rem; }
@@ -126,8 +125,7 @@ dialog::backdrop { background: rgb(0 0 0 / 48%); }
   #intro { display: contents; }
   #access { margin-top: 1.5rem; }
   header .wrap { min-height: 64px; }
-  .brand { font-size: 1.15rem; gap: 0.4rem; }
-  .brand svg { width: 26px; }
+  .brand { width: 122px; }
   nav { gap: 0.8rem; }
   #email-label { display: none; }
   .section { margin-top: 2.25rem; padding-top: 1.8rem; }

@@ -166,13 +166,15 @@ func TestFake_CreateConflictsOnDuplicateName(t *testing.T) {
 func TestFake_RemoveByNameFreesNameAndNoOpWhenAbsent(t *testing.T) {
 	c := New()
 	ctx := context.Background()
-	spec := &dockerclient.ContainerSpec{Name: "inferia-vllm-x"}
+	spec := &dockerclient.ContainerSpec{Name: "inferia-vllm-x", Labels: map[string]string{
+		"inferia.managed_by": "inferia-worker", "inferia.worker": "worker", "inferia.deployment_id": "x",
+	}}
 
 	id, err := c.Create(ctx, spec)
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if err := c.RemoveByName(ctx, "inferia-vllm-x"); err != nil {
+	if err := c.RemoveByName(ctx, "inferia-vllm-x", "worker", "x"); err != nil {
 		t.Fatalf("RemoveByName: %v", err)
 	}
 	if len(c.RemovedByName) != 1 || c.RemovedByName[0] != "inferia-vllm-x" {
@@ -185,7 +187,7 @@ func TestFake_RemoveByNameFreesNameAndNoOpWhenAbsent(t *testing.T) {
 		t.Errorf("create after RemoveByName should succeed, got %v", err)
 	}
 	// Removing an absent name is a no-op (mirrors the engine ignoring 404).
-	if err := c.RemoveByName(ctx, "does-not-exist"); err != nil {
+	if err := c.RemoveByName(ctx, "does-not-exist", "worker", "x"); err != nil {
 		t.Errorf("RemoveByName on absent name should be nil, got %v", err)
 	}
 }
@@ -210,7 +212,7 @@ func TestFake_RemoveByIDAlsoFreesName(t *testing.T) {
 func TestFake_RemoveByNameErrorInjection(t *testing.T) {
 	c := New()
 	c.RemoveByNameErr = errors.New("boom")
-	if err := c.RemoveByName(context.Background(), "n"); err == nil {
+	if err := c.RemoveByName(context.Background(), "n", "worker", "x"); err == nil {
 		t.Errorf("expected injected RemoveByName error")
 	}
 }

@@ -30,6 +30,17 @@ func (a *PortAllocator) Next() (int, error) {
 	return 0, errors.New("port range exhausted")
 }
 
+// Reserve excludes an existing Docker binding from new allocations.
+func (a *PortAllocator) Reserve(p int) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.used[p] {
+		return false
+	}
+	a.used[p] = true
+	return true
+}
+
 // Release marks a port available again. Releasing a port that was never
 // allocated is a no-op.
 func (a *PortAllocator) Release(p int) {

@@ -27,6 +27,57 @@ metadata:
     app.kubernetes.io/part-of: inferia
 spec:
   groups:
+    # One series per model and deployment. Aggregate buckets before taking
+    # percentiles, and omit idle histograms instead of writing NaN as latency.
+    - name: inferia.serving
+      interval: 30s
+      rules:
+        - record: inferia_model:time_to_first_token_seconds:p95_5m
+          expr: |
+            histogram_quantile(0.95,
+              sum by (cluster, namespace, inferia_instance, model_name, le) (
+                rate(vllm:time_to_first_token_seconds_bucket{inferia_instance!=""}[5m])
+              )
+            ) >= 0
+        - record: inferia_model:request_queue_time_seconds:p95_5m
+          expr: |
+            histogram_quantile(0.95,
+              sum by (cluster, namespace, inferia_instance, model_name, le) (
+                rate(vllm:request_queue_time_seconds_bucket{inferia_instance!=""}[5m])
+              )
+            ) >= 0
+        - record: inferia_model:request_time_per_output_token_seconds:p95_5m
+          expr: |
+            histogram_quantile(0.95,
+              sum by (cluster, namespace, inferia_instance, model_name, le) (
+                rate(vllm:request_time_per_output_token_seconds_bucket{inferia_instance!=""}[5m])
+              )
+            ) >= 0
+        - record: inferia_model:inter_token_latency_seconds:p95_5m
+          expr: |
+            histogram_quantile(0.95,
+              sum by (cluster, namespace, inferia_instance, model_name, le) (
+                rate(vllm:inter_token_latency_seconds_bucket{inferia_instance!=""}[5m])
+              )
+            ) >= 0
+        - record: inferia_model:generation_tokens:rate5m
+          expr: |
+            sum by (cluster, namespace, inferia_instance, model_name) (
+              rate({__name__=~"vllm:generation_tokens(_total)?",inferia_instance!=""}[5m])
+            )
+        - record: inferia_model:kv_cache_usage_ratio:max
+          expr: |
+            max by (cluster, namespace, inferia_instance, model_name) (
+              vllm:kv_cache_usage_perc{inferia_instance!=""}
+            )
+        - record: inferia_model:prefix_cache_hit_ratio:rate5m
+          expr: |
+            sum by (cluster, namespace, inferia_instance, model_name) (
+              rate({__name__=~"vllm:prefix_cache_hits(_total)?",inferia_instance!=""}[5m])
+            ) /
+            (sum by (cluster, namespace, inferia_instance, model_name) (
+              rate({__name__=~"vllm:prefix_cache_queries(_total)?",inferia_instance!=""}[5m])
+            ) > 0)
     - name: inferia.vllm
       rules:
         - alert: InferiaVllmScrapeFailed
@@ -40,10 +91,10 @@ spec:
         - alert: InferiaVllmDemandMetricsMissing
           expr: |
             (up{inferia_instance!=""} == 1)
-            unless on (namespace, pod, inferia_instance)
+            unless on (cluster, namespace, pod, inferia_instance)
             (
               vllm:num_requests_running{inferia_instance!=""}
-              and on (namespace, pod, inferia_instance, engine)
+              and on (cluster, namespace, pod, inferia_instance, engine)
               vllm:num_requests_waiting{inferia_instance!=""}
             )
           for: 5m
@@ -53,7 +104,7 @@ spec:
             summary: 'Missing KEDA demand gauges on {{ $labels.namespace }}/{{ $labels.pod }}'
             description: 'The scrape succeeded. Verify both vLLM request gauges, metric filtering and label mappings before relying on autoscaling.'
         - alert: InferiaVllmQueueBacklog
-          expr: sum by (namespace, inferia_instance) (vllm:num_requests_waiting{inferia_instance!=""}) > 0
+          expr: sum by (cluster, namespace, inferia_instance) (vllm:num_requests_waiting{inferia_instance!=""}) > 0
           for: 5m
           labels:
             severity: warning
@@ -65,12 +116,12 @@ spec:
         - alert: InferiaVllmSlowFirstToken
           expr: |
             histogram_quantile(0.95,
-              sum by (namespace, inferia_instance, le) (
+              sum by (cluster, namespace, inferia_instance, le) (
                 rate(vllm:time_to_first_token_seconds_bucket{inferia_instance!=""}[5m])
               )
             ) > 2
             and
-            sum by (namespace, inferia_instance) (
+            sum by (cluster, namespace, inferia_instance) (
               increase(vllm:time_to_first_token_seconds_count{inferia_instance!=""}[5m])
             ) >= 20
           for: 5m
@@ -82,12 +133,12 @@ spec:
         - alert: InferiaVllmSlowDecode
           expr: |
             histogram_quantile(0.95,
-              sum by (namespace, inferia_instance, le) (
+              sum by (cluster, namespace, inferia_instance, le) (
                 rate(vllm:inter_token_latency_seconds_bucket{inferia_instance!=""}[5m])
               )
             ) > 0.05
             and
-            sum by (namespace, inferia_instance) (
+            sum by (cluster, namespace, inferia_instance) (
               increase(vllm:inter_token_latency_seconds_count{inferia_instance!=""}[5m])
             ) >= 100
           for: 5m

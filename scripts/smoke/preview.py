@@ -274,7 +274,7 @@ def launch(path, env, cli, opts, *, expected, keep_open):
         wait_for(web, lambda: client.get(origin + "/readyz").status_code == 200)
         for route in ("/", "/config.js", "/api/hosted/", "/api/hosted/catalog"):
             client.get(origin + route).raise_for_status()
-        for name in ("index.html", "style.css", "app.js"):
+        for name in ("index.html", "style.css", "app.js", "logo.svg"):
             source = ROOT / "plugins/hosted/inferia_hosted/static" / name
             route = "/hosted/" + ("" if name == "index.html" else name)
             if client.get(route).content != source.read_bytes():

@@ -38,7 +38,7 @@ duration_seconds = Histogram(
 # Substituting total latency is the bug behind #304.
 ttft_seconds = Histogram(
     "inferia_inference_ttft_seconds",
-    "Time to first token. Streaming requests only.",
+    "Time to first token on successful streams with a measured first token.",
     ["org", "deployment", "model"],
     buckets=_TTFT_BUCKETS,
 )
@@ -91,7 +91,13 @@ def observe_request(
             request_type=request_type,
         ).observe(duration_seconds_value)
 
-        if ttft_ms is not None:
+        # A partial response can produce a token and then fail. Keep the
+        # failure in the request counter, outside the first-token objective.
+        if (
+            200 <= status_code < 400
+            and ttft_ms is not None
+            and 0 <= ttft_ms <= duration_seconds_value * 1000
+        ):
             ttft_seconds.labels(
                 org=org, deployment=deployment, model=model_label,
             ).observe(ttft_ms / 1000.0)

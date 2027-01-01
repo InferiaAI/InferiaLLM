@@ -51,7 +51,7 @@ engines:
   vllm:
     port: 8000
     # Keep in step with the Nosana and AWS worker paths.
-    image: docker.io/vllm/vllm-openai:v0.22.1
+    image: docker.io/vllm/vllm-openai:v0.22.1@sha256:953d3a06d5e64ab582985cd7401289d3abf2a2c14ef2158e9a84313daeec77d7
     model_dir: /root/.cache/huggingface
     image_pull_policy: IfNotPresent
     env:

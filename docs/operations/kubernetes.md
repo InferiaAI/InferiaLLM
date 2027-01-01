@@ -1,5 +1,7 @@
 # Serve vLLM on Kubernetes
 
+For a complete installation using eight GPU servers, follow the [fleet walkthrough](fleet.md). Use this reference for custom deployments.
+
 Use this path when a cluster already manages the GPU fleet. The adapter uses the Kubernetes API in one operator-selected context and namespace. The same configuration works with a private data center or a managed cluster. The provider's API keys and SDK stay outside the application.
 
 The built-in [engine recipe](../../src/orchestration/recipes/engines.yaml) supplies the image, port, cache path and default resources. The optional [cluster profile](../../deploy/k8s/vllm-profile.yaml) controls placement, scaling bounds and CPU cache offload for vLLM. Omit the profile to keep the existing gateway-only autoscaler and engine defaults.
@@ -36,7 +38,7 @@ To bind the [namespace Role](../../deploy/k8s/orchestration-role.yaml) to an exi
 ```bash
 kubectl -n "$K8S_NAMESPACE" apply -f deploy/k8s/orchestration-role.yaml
 kubectl -n "$K8S_NAMESPACE" create rolebinding inferia-orchestration \
-  --role=inferia-orchestration --serviceaccount=inferia-system:orchestration
+  --role=inferia-orchestration --serviceaccount=inferia-system:inferia-orchestration
 ```
 
 Dashboard node discovery additionally requires cluster-level `list` on `nodes`. The namespace Role grants no cluster-wide permissions. Restrict access to pod specs, events and logs, which can contain sensitive runtime information.
@@ -81,7 +83,7 @@ For example, two one-GPU deployments scaling to three replicas each could reques
 | --- | --- |
 | `gpu_resource`, `node_selector` | Select an advertised extended resource and eligible nodes. Use a selector when accelerator types differ. Discovery reports allocatable capacity before usage by other pods. Kubernetes chooses the node. |
 | `image` | Optional digest-pinned image, for example an internally built vLLM image mirrored into the data center. A conflicting deployment image is rejected. Check the runtime, drivers, model and architecture together. |
-| `storage_class` | Defaults to the cluster's default class. Each replica has a ReadWriteOnce claim. The approved launch path uses the adapter default of 50Gi. Confirm the weights and temporary files fit that claim before approval. Claims survive scale-in and are removed on deprovision. |
+| `storage_class`, `model_cache_gib` | Each replica gets its own ReadWriteOnce claim using the default storage class unless specified. Set the size in GiB to fit weights and temporary files. It takes precedence over deployment metadata. The default for approved launches is 50 GiB. Claims survive scale-in and are removed on deprovision. |
 | `min_replicas`, `max_replicas` | Bounds per autoscaled StatefulSet. The example uses 1–3. Set a floor of at least two with capacity on separate nodes for redundancy. Host spreading is a scheduling preference. A fixed deployment starts one pod. |
 | `scale_down_seconds` | Stabilization interval for scale-in. The example uses 300 seconds. Choose a window that covers cold model loads and traffic variation. |
 | `lmcache_cpu_gb` | Defaults to zero. A positive value enables per-GPU CPU offload with a digest-pinned LMCache image. |
@@ -133,7 +135,7 @@ Under **Deployments → New deployment → Deploy a recipe**, select the pool, r
 
 The profile requires KEDA to accept the ScaledObject on creation. A failed create or Service lookup triggers workload cleanup. A successful create alone does not verify that metrics are arriving. The HPA uses the higher recommendation from two triggers.
 
-- The engine trigger counts [running and waiting requests](https://docs.vllm.ai/en/v0.22.1/usage/metrics/) across pods of this StatefulSet. Two running and five queued with a target of three requests per replica call for three replicas before HPA stabilization, tolerance and capacity limits. Empty telemetry reports a KEDA error.
+- The engine trigger counts [running and waiting requests](https://docs.vllm.ai/en/v0.22.1/usage/metrics/) across pods of this StatefulSet. Two running and five queued with a target of three requests per replica call for three replicas before HPA stabilization, tolerance and capacity limits. If either gauge is missing for an observed engine, the query returns no value and KEDA reports a scaler error. An entirely undiscovered pod can escape both gauges. Compare scrape targets with the pod inventory. Use a Prometheus source scoped to the serving cluster.
 - The gateway trigger uses in-flight requests when p95 completion time and sample count exceed their thresholds in the last two minutes. With the example settings this requires p95 over 10 seconds and more than two estimated completions. These guards apply only to this trigger.
 
 Targets are applied when provisioning a workload. Editing the profile or catalog leaves existing ScaledObjects unchanged. Approve a revised recipe and perform a controlled redeployment to change targets. Kubernetes may leave pods Pending if no GPU or suitable volume is available. Node autoscaling is configured independently by the cluster operator.

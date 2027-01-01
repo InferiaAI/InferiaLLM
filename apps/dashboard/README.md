@@ -32,7 +32,7 @@ Use the [shadcn configuration](components.json) and the local [button](src/compo
 ## Connect compute
 
 1. The operator installs adapters and sets `INFERIA_COMPUTE_PROVIDERS` on the server. The default is `worker`. Restart the backend after a change.
-2. Open **Administration → Integrations → Compute providers** to check enabled adapters. For dashboard-managed credentials, only the superadmin can update the account. Operator-managed plugins keep their credentials outside the dashboard.
+2. Open **Internal → Integrations → Compute providers** to check enabled adapters. For dashboard-managed credentials, only the superadmin can update the account. Operator-managed plugins keep their credentials outside the dashboard.
 3. Choose **New pool** on the provider. For a self-hosted pool, open **Workers** and issue one registration token per host. For **Managed endpoints**, enter the **Resource ID** from the operator’s catalog and give the pool a name. Other plugins can discover resources or ask for their own identifiers.
 4. Open **Deployments → New Deployment**. Select a pool and an [approved recipe](../../docs/operations/recipes.md), review its settings, name it and deploy. Use **Connect endpoint** for an existing model service.
 
