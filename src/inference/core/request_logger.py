@@ -126,9 +126,9 @@ class RequestLogger:
             request_type=request_type,
             input_count=input_count or n_items,
         )
-        # Failed standard requests delivered no output. A failed stream can
-        # still have delivered tokens, so preserve its existing accounting.
-        if status_code >= 400 and not is_streaming:
+        # A local admission refusal is observable but consumes no tokens.
+        # Keep accounting for partial streams that reached an engine.
+        if status_code >= 400 and (not is_streaming or total_tokens == 0):
             await record
             return
 

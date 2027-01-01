@@ -57,6 +57,8 @@ Include `model` with every request. For [OCR and ranking](../../docs/operations/
 
 Other text requests allow 4,096 characters and 32 KiB of JSON. For transcription, send 16-bit PCM WAV at 8–48 kHz, mono or stereo, up to 60 seconds and 8 MiB including the request envelope. Image and video sides are capped at 2,048 pixels. Videos run 4–20 seconds. The gateway accepts inline results only. Response limits including encoding are 16 MiB for video, 8 MiB for image or speech, 1 MiB for embeddings and 256 KiB for transcription. Verify actual sizes with representative inputs.
 
+For chat, you can [set a backup](../../docs/operations/rollouts.md#set-a-backup-for-chat) for customers, distributors or both. Leave this off until the second deployment has passed the same checks.
+
 ## Publish and verify
 
 Follow the [distribution guide](../../docs/operations/distribution.md#prepare-the-service) to install the plugin, configure the catalog and credentials, run migrations and restart the service. For a first installation with standard Linux Compose, copy the reviewed catalog so the container user can read it. From your deployment directory run

@@ -78,3 +78,86 @@ describe("Capacity planner", () => {
     expect(screen.queryByText(/Active users in the peak minute/)).toBeNull();
   });
 });
+
+describe("Daily costs and revenue", () => {
+  function openExample() {
+    render(<Capacity />);
+    load();
+    const toggle = screen.getByText("Daily costs and revenue");
+    expect(toggle.closest("details")).not.toHaveAttribute("open");
+    fireEvent.click(toggle);
+    return screen.getByRole("region", { name: "24-hour estimate" });
+  }
+
+  it("estimates a day of paid traffic and clears both the price and capacity assumptions", () => {
+    const daily = openExample();
+    expect(daily).toHaveTextContent("GPU-hours19,200");
+    expect(daily).toHaveTextContent("Paid requests/s served192");
+    expect(daily).toHaveTextContent("Fleet cost$34,560.00");
+    expect(daily).toHaveTextContent("Revenue$41,472.00");
+    expect(daily).toHaveTextContent("Revenue less cost$6,912.00");
+    expect(daily).toHaveTextContent("Cost per 1M total tokens$1.6667");
+    expect(daily).toHaveTextContent("Break-even share of peak50%");
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(field(/Cost per GPU-hour/)).toHaveValue("");
+    expect(daily).toHaveTextContent("Complete the peak estimate");
+    expect(daily).not.toHaveTextContent("Revenue");
+  });
+
+  it("caps sales at planned throughput and includes reserved and stranded devices in cost", () => {
+    const daily = openExample();
+    change(/GPUs per replica/, "3");
+    change(/Gateway requests/, "200");
+    expect(screen.getByRole("status")).toHaveTextContent("40 reserved · 190 stranded");
+    expect(daily).toHaveTextContent("Demand exceeds");
+    expect(daily).toHaveTextContent("Paid requests/s served160");
+    expect(daily).toHaveTextContent("Fleet cost$34,560.00");
+    expect(daily).toHaveTextContent("Revenue less cost$0.00");
+    expect(daily).toHaveTextContent("Break-even share of peak100%");
+    change(/Gateway requests/, "199.999999");
+    expect(daily).toHaveTextContent("Paid requests/s served159.9999992");
+    expect(daily).toHaveTextContent("Loss under $0.01");
+    expect(daily).toHaveTextContent("Out of reach");
+    expect(daily).toHaveTextContent("cannot cover");
+  });
+
+  it("preserves fleet costs and distinguishes zero demand from zero pricing", () => {
+    const daily = openExample();
+    change(/Average paid/, "0");
+    change(/Cost per GPU-hour/, "2");
+    expect(daily).toHaveTextContent("Revenue less cost−$38,400.00");
+    expect(daily).toHaveTextContent("No sales");
+    expect(daily).toHaveTextContent("Break-even share of peak55.56%");
+    change(/Average paid/, "192");
+    change(/Price per 1M input/, "0");
+    change(/Price per 1M output/, "0");
+    expect(daily).toHaveTextContent("Revenue$0.00");
+    expect(daily).toHaveTextContent("Out of reach");
+    expect(daily).not.toHaveTextContent("No sales");
+    change(/Gateway requests/, "");
+    expect(daily).toHaveTextContent("Gateway capacity is unknown");
+  });
+
+  it("rounds combined input and output charges up once per request like hosted chat", () => {
+    const daily = openExample();
+    change(/Price per 1M input/, ".000001");
+    change(/Price per 1M output/, ".000001");
+    // 192 × 86,400 requests at one microdollar each.
+    expect(daily).toHaveTextContent("Revenue$16.59");
+  });
+
+  it.each([
+    [/Average paid/, "-1"], [/Cost per GPU-hour/, "0"], [/Input tokens per/, "2.7"],
+    [/Input tokens per/, "10000001"], [/Output tokens per/, "1000001"],
+    [/Output tokens per/, "0"], [/Price per 1M input/, ".0000001"], [/Price per 1M output/, "10000.01"],
+  ] as const)("rejects invalid %s without affecting the peak estimate", (label, value) => {
+    const daily = openExample();
+    change(label, value);
+    expect(field(label)).toHaveAttribute("aria-invalid", "true");
+    expect(field(label)).toHaveAccessibleDescription(/.+/);
+    expect(daily).not.toHaveTextContent("Revenue less cost");
+    expect(screen.getByText("320")).toBeInTheDocument();
+    change(label, "");
+    expect(daily).toHaveTextContent("Enter all six values");
+  });
+});

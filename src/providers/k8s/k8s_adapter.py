@@ -16,6 +16,7 @@ from dataclasses import replace
 import asyncio
 import functools
 import json
+import math
 import os
 import queue
 import re
@@ -98,7 +99,7 @@ def _ollama_startup(model_id: str, keep_alive: str):
 
 
 def _validate_event_publisher(
-    model: str, port: int, env: Optional[Dict], image: str, expected_image: str, recipe_env: Dict,
+    model: str, port: int, image: str, expected_image: str, recipe_env: Dict,
 ) -> None:
     if not 1 <= port <= 65535 or port == _KV_EVENTS_PORT:
         raise ValueError("Choose a valid HTTP port other than the llm-d event port 5556")
@@ -108,19 +109,21 @@ def _validate_event_publisher(
         raise ValueError("llm-d events require a plain model ID or organization/model")
     if image != expected_image:
         raise ValueError("llm-d events require the operator's vLLM image")
+    if "POD_IP" in recipe_env:
+        raise ValueError("llm-d events reserve POD_IP for the downward API")
+
+
+def _validate_model_env(env: Optional[Dict]) -> None:
+    """Keep selection of runtime libraries, visible devices and mirror with the site."""
     supplied = env if env is not None else {}
-    if (
-        not isinstance(supplied, dict)
-        or set(supplied) - {"HF_TOKEN", "HF_ENDPOINT"}
-        or "POD_IP" in recipe_env
-    ):
-        raise ValueError("llm-d events reserve the runtime environment for the operator")
+    if not isinstance(supplied, dict) or set(supplied) - {"HF_TOKEN", "HF_ENDPOINT"}:
+        raise ValueError("The cluster profile reserves the runtime environment for the operator")
     if "HF_ENDPOINT" in supplied:
         from orchestration.config import settings as site
 
         mirror = (site.model_mirror_base or "").rstrip("/")
         if not mirror or supplied["HF_ENDPOINT"] != mirror + "/hf":
-            raise ValueError("llm-d events require the configured site mirror")
+            raise ValueError("The cluster profile requires the configured site mirror")
 
 
 def _vllm_args(model_id: str, port: int, settings: Optional[Dict] = None):
@@ -329,12 +332,12 @@ def _probes(
     return startup, readiness, liveness
 
 
-def _engine_port(metadata: Optional[Dict]) -> int:
+def _engine_port(metadata: Optional[Dict], recipe: Optional[recipes.ResolvedRecipe] = None) -> int:
     """The port to expose, with deployment configuration winning."""
     md = metadata or {}
     if md.get("port"):
         return int(md["port"])
-    return _recipe_for(md).port
+    return (recipe or _recipe_for(md)).port
 
 
 def _namespace() -> str:
@@ -487,12 +490,20 @@ class KubernetesAdapter(ProviderAdapter):
         },
     )
 
-    @classmethod
-    def get_capabilities(cls) -> ProviderCapabilities:
+    @staticmethod
+    def _model_load_timeout() -> int:
         raw = os.environ.get("K8S_MODEL_LOAD_TIMEOUT_SECONDS") or str(_MODEL_LOAD_SECONDS)
         if not raw.isdecimal() or len(raw) > 5 or not 60 <= int(raw) <= 21600 or int(raw) % _STARTUP_PERIOD:
             raise ValueError("K8S_MODEL_LOAD_TIMEOUT_SECONDS must be a multiple of 10 from 60 to 21600")
-        return replace(cls.CAPABILITIES, readiness_timeout_seconds=int(raw))
+        return int(raw)
+
+    @classmethod
+    def get_capabilities(cls) -> ProviderCapabilities:
+        features = cls.CAPABILITIES.features
+        profile = load_profile()
+        if profile and profile.uses_rocm:
+            features = {**features, "recipe_engines": ["vllm"]}
+        return replace(cls.CAPABILITIES, readiness_timeout_seconds=cls._model_load_timeout(), features=features)
 
     def __init__(self):
         # An explicit cluster selection must fail closed if invalid. Never
@@ -527,16 +538,20 @@ class KubernetesAdapter(ProviderAdapter):
             resources = []
 
             for node in nodes:
-                if node.spec and node.spec.unschedulable:
+                if not node.status or (node.spec and node.spec.unschedulable):
+                    continue
+                if profile and not any(
+                    condition.type == "Ready" and condition.status == "True"
+                    for condition in node.status.conditions or ()
+                ):
                     continue
                 if profile and not profile.node_selector.items() <= (node.metadata.labels or {}).items():
                     continue
-                capacity = node.status.allocatable or node.status.capacity
+                capacity = node.status.allocatable or ({} if profile else node.status.capacity or {})
                 cpu = int(parse_quantity(capacity.get("cpu", "0")))
                 memory = int(parse_quantity(capacity.get("memory", "0")) / (1024 ** 3))
-                resource = profile.gpu_resource if profile else next(
-                    (k for k in capacity if "gpu" in k.lower()), "",
-                )
+                # Match provisioning even on a mixed cluster with no site profile.
+                resource = profile.gpu_resource if profile else "nvidia.com/gpu"
                 gpu = int(capacity.get(resource, 0))
                 gpu_type = resource.split(".", 1)[0] if gpu else None
                 if profile and not gpu:
@@ -587,7 +602,11 @@ class KubernetesAdapter(ProviderAdapter):
         md = metadata or {}
         _engine = str(md.get("engine") or "").lower()
         _model = md.get("model_id")
-        profile = load_profile() if _engine == "vllm" else None
+        profile = load_profile()
+        if _engine != "vllm":
+            if profile and profile.uses_rocm and md.get("gpu_allocated"):
+                raise ValueError("The AMD GPU profile supports vLLM only")
+            profile = None
         runtime = md.get("config")
         if profile and isinstance(runtime, dict) and runtime.get("model_type") in NON_CHAT_TASKS:
             # Keep placement and scaling policy. Pooling and speech encoders
@@ -627,12 +646,14 @@ class KubernetesAdapter(ProviderAdapter):
                 raise ValueError("the vLLM profile requires a model ID")
             if args is not None or command is not None:
                 raise ValueError("the vLLM profile requires the standard entrypoint")
-        recipe = _recipe_for(metadata)
+        rocm = profile is not None and profile.uses_rocm
+        recipe = recipes.resolve("vllm", "rocm") if rocm else _recipe_for(metadata)
         image = md.get("image")
-        if profile and profile.image:
-            if image and image != profile.image:
+        if profile and (profile.image or rocm):
+            selected = profile.image or recipe.image
+            if image and image != selected:
                 raise ValueError("the deployment image differs from the vLLM profile")
-            image = profile.image
+            image = selected
         elif image:
             _check_image(str(image), recipe.image)
         if profile and not (image or recipe.image):
@@ -640,6 +661,8 @@ class KubernetesAdapter(ProviderAdapter):
         image = image or recipe.image
         if not image:
             raise ValueError("Choose a recipe with an engine image for this cluster")
+        if profile:
+            profile.check_image(image)
         # A broad image allowance must not convey permission to receive a
         # named HF credential or custom recipe secrets. Only the exact
         # operator-selected image may receive these values.
@@ -658,11 +681,9 @@ class KubernetesAdapter(ProviderAdapter):
             # Each rank can allocate its own offload buffer.
             ram_gb_allocated = int(ram_gb_allocated) + profile.lmcache_cpu_gb * gpu_allocated
 
-        # Two values, deliberately. Kubernetes takes a quantity string, which
-        # can be fractional ("500m"); compute_inventory.vcpu_total is a whole
-        # number of cores. Conflating them writes "500m" into an int column.
-        vcpu_allocated = md.get("vcpu_allocated") or 1
+        # Preserve the recipe's CPU request. Inventory records whole cores only.
         cpu_request = str(md.get("vcpu_allocated") or recipe.cpu_request or "500m")
+        vcpu_allocated = math.ceil(parse_quantity(cpu_request))
         memory = f"{ram_gb_allocated}Gi"
 
         resource_requests = {"cpu": cpu_request, "memory": memory}
@@ -680,11 +701,13 @@ class KubernetesAdapter(ProviderAdapter):
             # new replicas created directly by the StatefulSet controller.
             resource_requests[accelerator] = resource_limits[accelerator] = str(gpu_allocated)
 
-        port = _engine_port(metadata)
+        port = _engine_port(metadata, recipe)
         kv_events = profile is not None and profile.llm_d_kv_events
+        if kv_events or rocm:
+            _validate_model_env(md.get("env"))
         if kv_events:
             _validate_event_publisher(
-                _model, port, md.get("env"), image, profile.image or recipe.image, recipe.env,
+                _model, port, image, profile.image or recipe.image, recipe.env,
             )
         labels = {
             "inferia": "worker",
@@ -725,7 +748,7 @@ class KubernetesAdapter(ProviderAdapter):
             # Limit the flag to the verified upstream image and entrypoint.
             # Older engines, custom commands and private images may reject it.
             drain_vllm = (
-                _repository(image) == "vllm/vllm-openai"
+                _repository(image) == ("vllm/vllm-openai-rocm" if rocm else "vllm/vllm-openai")
                 and image.partition("@")[0].endswith(":v0.22.1")
                 and ("@" not in image or image == recipe.image)
             )
@@ -787,7 +810,7 @@ class KubernetesAdapter(ProviderAdapter):
 
         startup, readiness, liveness = _probes(
             _engine, port, _model, recipe.health_path or ("/health" if profile else None),
-            self.get_capabilities().readiness_timeout_seconds,
+            self._model_load_timeout(),
         )
 
         container = client.V1Container(
@@ -853,6 +876,10 @@ class KubernetesAdapter(ProviderAdapter):
             )
         if profile:
             pod.node_selector = profile.node_selector or None
+            if profile.device_group_ids:
+                pod.security_context = client.V1PodSecurityContext(
+                    supplemental_groups=profile.device_group_ids,
+                )
             pod.topology_spread_constraints = [client.V1TopologySpreadConstraint(
                 max_skew=1,
                 topology_key="kubernetes.io/hostname",
@@ -863,7 +890,7 @@ class KubernetesAdapter(ProviderAdapter):
                 allow_privilege_escalation=False,
                 capabilities=client.V1Capabilities(drop=["ALL"]),
             )
-            # NCCL workers share memory within the pod. The tmpfs counts
+            # Parallel ranks share memory within the pod. The tmpfs counts
             # towards the pod memory limit. Avoid host IPC.
             if gpu_allocated > 1:
                 pod.volumes = [client.V1Volume(
@@ -1115,11 +1142,10 @@ class KubernetesAdapter(ProviderAdapter):
         """
         import asyncio
 
-        capabilities = self.get_capabilities()
         if timeout is None:
-            timeout = capabilities.readiness_timeout_seconds
+            timeout = self._model_load_timeout()
         start = time.time()
-        poll_interval = capabilities.polling_interval_seconds
+        poll_interval = self.CAPABILITIES.polling_interval_seconds
         namespace = _namespace()
         pulling_seconds = 0.0
         last_poll = start

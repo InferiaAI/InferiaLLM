@@ -25,6 +25,9 @@ def main(argv=None):
     add("--candidate-key-env", help="variable holding the candidate deployment's serving key")
     add("--candidate-percent", type=int, help="percentage of accounts to route to the candidate")
     add("--candidate-channel", choices=("public", "distributor", "both"))
+    add("--fallback", help="verified chat deployment for requests that could not be dispatched")
+    add("--fallback-key-env", help="variable holding the fallback deployment's serving key")
+    add("--fallback-channel", choices=("public", "distributor", "both"))
     add("--async-jobs", action="store_true", help="enable resumable jobs on a video service")
     add("--name", required=True, help="customer-facing name")
     add("--key-env", required=True, help="variable name beginning INFERIA_SERVING_ (never the key)")
@@ -55,7 +58,8 @@ def main(argv=None):
 
     chat = (args.context, args.max_output, args.input_usd, args.output_usd)
     rollout = (args.candidate, args.candidate_key_env, args.candidate_percent, args.candidate_channel)
-    candidate = None
+    backup = (args.fallback, args.fallback_key_env, args.fallback_channel)
+    candidate = fallback = None
     if args.async_jobs and args.task != "video":
         parser.error("use --async-jobs only with video")
     if args.task == "chat":
@@ -64,14 +68,19 @@ def main(argv=None):
                 parser.error("set --candidate, --candidate-key-env, --candidate-percent and --candidate-channel together")
             candidate = dict(deployment=args.candidate, service_key_env=args.candidate_key_env,
                              percent=args.candidate_percent, channel=args.candidate_channel)
+        if any(value is not None for value in backup):
+            if None in backup:
+                parser.error("set --fallback, --fallback-key-env and --fallback-channel together")
+            fallback = dict(deployment=args.fallback, service_key_env=args.fallback_key_env,
+                            channel=args.fallback_channel)
         if None in chat or not 1 <= args.max_output < args.context:
             parser.error("set --context, --max-output below context, --input-usd and --output-usd")
         if any(value is not None for value in
                (args.request_usd, args.max_characters, args.voice, args.size, args.seconds,
                 args.max_page_tokens, args.max_documents)):
             parser.error("use only token limits and prices for chat")
-    elif args.public_id is not None or any(value is not None for value in rollout):
-        parser.error("use a public alias and candidate only for chat")
+    elif args.public_id is not None or any(value is not None for value in rollout + backup):
+        parser.error("only chat supports a public alias, candidate or fallback")
     elif args.request_usd is None or any(value is not None for value in chat):
         parser.error("use --request-usd without chat prices or token limits")
     if any(not text.strip() or not text.isprintable() for text in (args.name, args.region)):
@@ -89,7 +98,7 @@ def main(argv=None):
             offer = Offer(
                 **common, max_input_tokens=args.context, max_output_tokens=args.max_output,
                 deployment=args.deployment if args.public_id is not None else None,
-                candidate=candidate,
+                candidate=candidate, fallback=fallback,
                 shared_context=True, input_micros_per_million=args.input_usd,
                 output_micros_per_million=args.output_usd,
             )

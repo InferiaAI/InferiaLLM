@@ -6,9 +6,11 @@ then routes to the actual model provider.
 
 import json
 import os
+import re
 from typing import Optional
 import jwt
 
+from common.admission import CACHE_SCOPE
 from common.inference_privacy import client_ip_logging_enabled
 from common.jwks_verifier import JWKSVerifier, JWKSVerifyError
 from inference.client import api_gateway_client
@@ -203,7 +205,11 @@ async def create_completion(
     body = await _media_json(request)
     client_ip = extract_client_ip(request)
 
+    cache_scope = request.headers.get(CACHE_SCOPE)
+    if cache_scope is not None and not re.fullmatch("[0-9a-f]{64}", cache_scope):
+        raise HTTPException(400, "Invalid cache scope")
     return await OrchestrationService.handle_completion(
+        cache_scope=cache_scope,
         api_key=api_key,
         body=body,
         background_tasks=background_tasks,

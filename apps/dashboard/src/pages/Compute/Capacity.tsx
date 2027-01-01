@@ -2,75 +2,24 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { InfoHint } from "@/components/ui/info-hint";
 import { Input } from "@/components/ui/input";
+import { empty, estimate, example, format, isDecimal, projectSales, type Field } from "./capacityPlan";
 
-const empty = {
-  hosts: "", devices: "", width: "", reserve: "",
-  rate: "", utilization: "", demand: "", gateway: "",
-};
-const example = {
-  hosts: "100", devices: "8", width: "4", reserve: "5",
-  rate: "2.5", utilization: "80", demand: "3", gateway: "400",
-};
-type Field = keyof typeof empty;
-const isRate = (key: Field) => key === "rate" || key === "demand" || key === "gateway";
-
-// Integer millionths keep user estimates exact at whole-user boundaries.
-function rate(text: string) {
-  const [integer, fraction = ""] = text.split(".");
-  return BigInt(integer + fraction.padEnd(6, "0"));
-}
-
-function format(value: bigint, decimals = 0) {
-  const scale = 10n ** BigInt(decimals);
-  const fraction = (value % scale).toString().padStart(decimals, "0").replace(/0+$/, "");
-  return (value / scale).toLocaleString("en-US") + (fraction ? "." + fraction : "");
-}
-
-function estimate(values: typeof empty) {
-  const errors: Partial<Record<Field, string>> = {};
-  function read(key: Field) {
-    const text = values[key].trim();
-    if (!text) return null;
-    if (text.length > 16) {
-      errors[key] = "Enter up to 16 characters.";
-    } else if (isRate(key)) {
-      const value = /^(?:\d+(?:\.\d{0,6})?|\.\d{1,6})$/.test(text) ? rate(text) : 0n;
-      if (value > 0n) return value;
-      errors[key] = "Use a positive rate with up to six decimal places.";
-    } else if (key === "utilization") {
-      if (/^\d+$/.test(text) && BigInt(text) > 0n && BigInt(text) <= 100n) return BigInt(text);
-      errors[key] = "Enter a whole percentage from 1 to 100.";
-    } else {
-      if (/^\d+$/.test(text) && (key === "reserve" || BigInt(text) > 0n)) return BigInt(text);
-      errors[key] = key === "reserve" ? "Enter zero or more whole hosts." : "Enter a positive whole number.";
-    }
-    return null;
-  }
-  const hosts = read("hosts"), devices = read("devices"), width = read("width"), reserve = read("reserve");
-  const speed = read("rate"), utilization = read("utilization"), demand = read("demand"), gateway = read("gateway");
-  if (hosts && reserve !== null && reserve >= hosts) errors.reserve = "Leave at least one host in service.";
-  if (devices && width && width > devices) errors.width = "Each copy must fit on a single host.";
-  if (!hosts || !devices || !width || reserve === null || errors.reserve || errors.width) return { errors };
-
-  const serving = hosts - reserve;
-  const replicas = serving * (devices / width);
-  const layout = {
-    replicas, total: hosts * devices, usable: replicas * width,
-    reserved: reserve * devices, stranded: serving * (devices % width),
-  };
-  if (!speed || !utilization || errors.gateway) return { errors, layout };
-  const model = replicas * speed;
-  const limit = gateway && gateway < model ? gateway : model;
-  const throughput = limit * utilization; // millionths times a whole percentage
-  const users = demand ? throughput * 60n / (100n * demand) : null;
-  return { errors, layout, result: { model, gateway, throughput, users } };
+function line(label: string, value: string) {
+  return (
+    <div className="flex flex-wrap justify-between gap-x-3">
+      <dt className="text-muted-foreground">{label}</dt>
+      <dd className="font-medium tabular-nums">{value}</dd>
+    </div>
+  );
 }
 
 export default function Capacity() {
   const [values, setValues] = useState(empty);
   const [illustrative, setIllustrative] = useState(false);
-  const { errors, layout, result } = estimate(values);
-  const hasErrors = Object.keys(errors).length > 0;
+  const { errors: planErrors, layout, result } = estimate(values);
+  const { errors: priceErrors, daily } = projectSales(values, layout?.total, result?.throughput);
+  const errors = { ...planErrors, ...priceErrors };
+  const hasErrors = Object.keys(planErrors).length > 0;
 
   function field(key: Field, label: string, hint?: string) {
     const id = "capacity-" + key;
@@ -80,7 +29,7 @@ export default function Capacity() {
           <label className="font-medium" htmlFor={id}>{label}</label>
           {hint && <InfoHint label={label}>{hint}</InfoHint>}
         </div>
-        <Input id={id} inputMode={isRate(key) ? "decimal" : "numeric"}
+        <Input id={id} inputMode={isDecimal(key) ? "decimal" : "numeric"}
           value={values[key]} onChange={event => setValues({ ...values, [key]: event.target.value })}
           required={key !== "gateway"} autoComplete="off" aria-invalid={!!errors[key]}
           aria-describedby={errors[key] ? id + "-error" : undefined} className="h-10 tabular-nums aria-invalid:border-foreground" />
@@ -164,6 +113,51 @@ export default function Capacity() {
           <p className="mt-4 text-muted-foreground">Assumes balanced traffic. Verify latency and failure recovery under load. Active users can make several requests in a minute.</p>
         </section>
       </div>
+
+      <details className="border-t">
+        <summary className="cursor-pointer py-4 text-base font-semibold">Daily costs and revenue</summary>
+        <div className="grid items-start gap-8 lg:grid-cols-[1.4fr_1fr]">
+          <fieldset className="min-w-0">
+            <legend className="mb-1 font-semibold">Chat pricing in USD</legend>
+            <p className="mb-3 text-muted-foreground">Use the same request mix as your benchmark. Include idle and reserved GPUs in your costs. These estimates stay in this browser.</p>
+            <div className="grid gap-4 sm:grid-cols-2">
+              {field("gpuCost", "Cost per GPU-hour", "Include rent or depreciation, power, networking and any other costs spread across the fleet.")}
+              {field("sales", "Average paid requests/s", "Average over the full day, including quiet hours. Only completed, billable requests count.")}
+              {field("inputTokens", "Input tokens per request", "Use a whole number for a typical paid prompt, including any billable context.")}
+              {field("outputTokens", "Output tokens per request", "Use a typical billed reply length.")}
+              {field("inputPrice", "Price per 1M input tokens")}
+              {field("outputPrice", "Price per 1M output tokens")}
+            </div>
+          </fieldset>
+          <section aria-labelledby="daily-results" className="min-w-0 space-y-3 border-t pt-5 lg:border-l lg:border-t-0 lg:pl-7 lg:pt-0">
+            <h2 id="daily-results" className="font-semibold">24-hour estimate</h2>
+            {illustrative && <p>Hypothetical traffic, costs and prices.</p>}
+            <div aria-live="polite" aria-atomic="true" className="space-y-3 [overflow-wrap:anywhere]">
+              {daily ? (
+                <>
+                  <dl className="space-y-2">
+                    {line("GPU-hours", daily.gpuHours)}
+                    {line("Paid requests/s served", daily.sold)}
+                    {line("Fleet cost", daily.cost)}
+                    {line("Revenue", daily.revenue)}
+                    {line("Revenue less cost", daily.balance)}
+                  </dl>
+                  <dl className="space-y-2 border-t pt-3">
+                    {line("Cost per 1M total tokens", daily.costPerMillion ?? "No sales")}
+                    {line("Break-even share of peak", daily.breakEven ?? "Out of reach")}
+                  </dl>
+                  {daily.capped && <p className="font-medium">Demand exceeds the peak estimate. Revenue is capped at the planned rate.</p>}
+                  {!result?.gateway && <p>Gateway capacity is unknown. It may limit sales.</p>}
+                  {!daily.breakEven && <p className="font-medium">Even at peak all day, these prices cannot cover the fleet cost.</p>}
+                  <p className="text-muted-foreground">Total tokens include input and output. Break-even is the average share of planned requests/s needed to cover the costs you entered.</p>
+                </>
+              ) : <p>{!result ? "Complete the peak estimate above first."
+                : Object.keys(priceErrors).length ? "Check the pricing inputs marked with errors."
+                : "Enter all six values to estimate daily revenue and break-even traffic."}</p>}
+            </div>
+          </section>
+        </div>
+      </details>
     </div>
   );
 }

@@ -260,7 +260,7 @@ def test_named_credentials_cannot_fall_back_to_site_token(site, monkeypatch):
 
 def test_adapter_must_support_the_reviewed_pin(site, monkeypatch):
     adapter = SimpleNamespace(
-        CAPABILITIES=SimpleNamespace(features={}), POOL_MODE="direct"
+        get_capabilities=lambda: SimpleNamespace(features={}), POOL_MODE="direct"
     )
     monkeypatch.setattr(ds, "adapter_class", lambda _: adapter)
     assert site.client.get("/deployment/recipes", params=site.query).json() == {

@@ -50,22 +50,23 @@ engines:
 
   vllm:
     port: 8000
-    # Keep in step with the Nosana and AWS worker paths.
-    image: docker.io/vllm/vllm-openai:v0.22.1@sha256:953d3a06d5e64ab582985cd7401289d3abf2a2c14ef2158e9a84313daeec77d7
     model_dir: /root/.cache/huggingface
     image_pull_policy: IfNotPresent
-    env:
-      # Use the machine's own libcuda; the image's copy crashes (CUDA Error 803)
-      # on newer drivers. Same fix as the Nosana job builder.
-      LD_LIBRARY_PATH: "/usr/lib/x86_64-linux-gnu:/usr/lib64:/usr/lib:/lib/x86_64-linux-gnu:/lib64:/lib:/usr/local/nvidia/lib64:/usr/local/cuda/lib64"
+    cpu_request: "2"
+    cpu_burstable: true
+    # This is also the pod memory limit. Increase it for larger models.
+    memory_gb: 8
     profiles:
       # No cpu profile: vLLM's CPU backend is a different image.
       gpu:
-        cpu_request: "2"
-        cpu_burstable: true
-        # The memory limit, not only the request: at 1 GiB vLLM is killed
-        # while starting. Deployment configuration can raise it.
-        memory_gb: 8
+        image: docker.io/vllm/vllm-openai:v0.22.1@sha256:953d3a06d5e64ab582985cd7401289d3abf2a2c14ef2158e9a84313daeec77d7
+        env:
+          # Prefer host libcuda to prevent CUDA Error 803 on newer drivers.
+          LD_LIBRARY_PATH: "/usr/lib/x86_64-linux-gnu:/usr/lib64:/usr/lib:/lib/x86_64-linux-gnu:/lib64:/lib:/usr/local/nvidia/lib64:/usr/local/cuda/lib64"
+      rocm:
+        # Use the ROCm library path provided by the image.
+        image: docker.io/vllm/vllm-openai-rocm:v0.22.1@sha256:368b2992c776ad653e40e9e00d38aa51cf1e9a16558b05d07c42818abd9ec031
+        memory_gb: 32
 
   vllm-omni:
     port: 8000

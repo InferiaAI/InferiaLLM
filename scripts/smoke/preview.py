@@ -248,6 +248,14 @@ def launch(path, env, cli, opts, *, expected, keep_open, services=()):
     catalog = path / "offers.yaml"
     candidate = "INFERIA_SERVING_LAB_CANDIDATE" in env
     if candidate:
+        # Some kernels time out rather than refuse a reserved port.
+        env["UPSTREAM_HTTP_CONNECT_TIMEOUT_SECONDS"] = "1"
+        offers[0].update(
+            deployment="lab-offline",
+            service_key_env="INFERIA_SERVING_LAB_OFFLINE",
+            fallback={"deployment": "lab-model", "service_key_env": "INFERIA_SERVING_LAB_KEY",
+                      "channel": "distributor"},
+        )
         offers[0]["candidate"] = {
             "deployment": "lab-candidate", "service_key_env": "INFERIA_SERVING_LAB_CANDIDATE",
             "channel": "public", "percent": 100,
@@ -313,6 +321,20 @@ def launch(path, env, cli, opts, *, expected, keep_open, services=()):
         from scripts.smoke.distribution import verify_channels, verify_invitations
 
         verify_channels(client)
+        if candidate:
+            metrics = client.get(origin + "/inf/metrics")
+            metrics.raise_for_status()
+            from prometheus_client.parser import text_string_to_metric_families
+
+            routed = [
+                sample.value for family in text_string_to_metric_families(metrics.text)
+                for sample in family.samples
+                if sample.name == "inferia_hosted_chat_failovers_total"
+                and sample.labels == {"audience": "distributor", "model": "lab-model", "reason": "connect"}
+            ]
+            if routed != [1]:
+                raise SystemExit("Expected exactly one failover before the distributor stream")
+            print("Verified distributor failover after connection failure and one charge.")
         if not keep_open:
             verify_invitations(client)
         marker = Path(env["INFERIA_MAINTENANCE_FILE"])

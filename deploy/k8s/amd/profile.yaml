@@ -1,0 +1,12 @@
+# For the fleet overlay. Label only validated Linux hosts with whole Instinct GPUs.
+version: 1
+gpu_resource: amd.com/gpu
+# Add device_group_ids only if needed. Check video and render group IDs on each host.
+node_selector:
+  kubernetes.io/arch: amd64
+  kubernetes.io/os: linux
+  inferia.ai/fleet: instinct
+model_cache_gib: 50
+min_replicas: 4
+max_replicas: 24
+scale_down_seconds: 600

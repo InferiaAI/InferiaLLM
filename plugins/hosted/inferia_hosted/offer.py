@@ -83,16 +83,24 @@ class ServiceOffer(Deployment):
         }
 
 
-class Candidate(Strict):
+class Fallback(Strict):
     deployment: ModelId
     service_key_env: KeyVariable
-    percent: int = Field(ge=1, le=100)
     channel: Literal["public", "distributor", "both"]
+
+    def allows(self, kind: str) -> bool:
+        channel = {"customer": "public", "distributor": "distributor"}.get(kind)
+        return channel is not None and self.channel in (channel, "both")
+
+
+class Candidate(Fallback):
+    percent: int = Field(ge=1, le=100)
 
 
 class Offer(Deployment):
     deployment: ModelId | None = None
     candidate: Candidate | None = None
+    fallback: Fallback | None = None
     max_input_tokens: int = Field(ge=1, le=10_000_000)
     max_output_tokens: int = Field(ge=1, le=1_000_000)
     # Older catalogs specify independent limits. Most chat engines enforce a
@@ -102,21 +110,25 @@ class Offer(Deployment):
     output_micros_per_million: int = Field(ge=0, le=10**10)
 
     @model_validator(mode="after")
-    def validate_candidate(self):
-        other = self.candidate
-        if other:
-            if other.deployment == (self.deployment or self.id) or other.service_key_env == self.service_key_env:
-                raise ValueError("Use a separate deployment and scoped credential for the candidate")
-            if ((other.channel != "distributor" and not self.public)
-                    or (other.channel != "public" and not self.distributor)):
-                raise ValueError("Publish the model to the selected candidate channel first")
+    def validate_routes(self):
+        deployments = {self.deployment or self.id}
+        keys = {self.service_key_env}
+        for name, other in (("candidate", self.candidate), ("fallback", self.fallback)):
+            if other is None:
+                continue
+            if other.deployment in deployments or other.service_key_env in keys:
+                raise ValueError(f"Use a separate deployment and scoped credential for the {name}")
+            if ((other.allows("customer") and not self.public)
+                    or (other.allows("distributor") and not self.distributor)):
+                raise ValueError(f"Publish the model to the selected {name} channel first")
+            deployments.add(other.deployment)
+            keys.add(other.service_key_env)
         return self
 
     def route(self, account: UUID, kind: str) -> tuple[str, str]:
         """Assign accounts consistently across replicas, retries and key rotations."""
         other = self.candidate
-        channel = "public" if kind == "customer" else "distributor"
-        if other and other.channel in (channel, "both"):
+        if other and other.allows(kind):
             # Neither the caller's request ID nor the percentage changes the bucket.
             digest = blake2b(account.bytes + self.id.encode(), digest_size=8).digest()
             if int.from_bytes(digest, "big") % 100 < other.percent:

@@ -36,36 +36,25 @@ class TestCallUpstreamErrorSanitization:
         mock_client.post = AsyncMock(side_effect=error)
 
         with patch(
-            "inference.core.service.http_client.get_client",
-            return_value=mock_client,
+            "inference.core.service.http_client.get_client", return_value=mock_client,
         ), patch(
-            "inference.core.service.upstream_concurrency_limiter.limit",
-            return_value=AsyncMock().__aenter__(),
+            "inference.core.service.upstream_concurrency_limiter.limit", return_value=MagicMock(),
         ):
-            # Use a context manager mock for the concurrency limiter
-            limiter_cm = MagicMock()
-            limiter_cm.__aenter__ = AsyncMock(return_value=None)
-            limiter_cm.__aexit__ = AsyncMock(return_value=False)
+            from fastapi import HTTPException
 
-            with patch(
-                "inference.core.service.upstream_concurrency_limiter.limit",
-                return_value=limiter_cm,
-            ):
-                from fastapi import HTTPException
+            with pytest.raises(HTTPException) as exc_info:
+                await GatewayService.call_upstream(
+                    endpoint_url="http://provider:8000",
+                    payload={"model": "test", "messages": []},
+                    headers={},
+                    engine="vllm",
+                )
 
-                with pytest.raises(HTTPException) as exc_info:
-                    await GatewayService.call_upstream(
-                        endpoint_url="http://provider:8000",
-                        payload={"model": "test", "messages": []},
-                        headers={},
-                        engine="vllm",
-                    )
-
-                # The detail must NOT contain the sensitive provider text
-                assert "sk-abc123" not in str(exc_info.value.detail)
-                assert "internal.provider.com" not in str(exc_info.value.detail)
-                assert exc_info.value.detail == "Upstream provider returned an error"
-                assert exc_info.value.status_code == 500
+            # The detail must NOT contain the sensitive provider text
+            assert "sk-abc123" not in str(exc_info.value.detail)
+            assert "internal.provider.com" not in str(exc_info.value.detail)
+            assert exc_info.value.detail == "Upstream provider returned an error"
+            assert exc_info.value.status_code == 500
 
     @pytest.mark.asyncio
     async def test_generic_exception_does_not_expose_details(self):

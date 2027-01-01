@@ -1,4 +1,26 @@
-# Measure streaming load against a simulator
+# Measure streaming load
+
+## Check a private chat deployment
+
+Run the [site check](site.md) first. Reserve a staging deployment exclusively for the test. Agree on the rate, duration and limits with the site owner. Use synchronized clocks, include quota for every scheduled request and wait for prior usage to settle. This command sends real inference requests.
+
+Set `INFERIA_API_KEY` to a temporary key scoped to the deployment and `INFERIA_REPORT_TOKEN` to a short-lived operator access token with `deployment:list` in the same organization. Both must stay valid until reporting finishes. Use the trusted private origin for both APIs. Supply synthetic prompts, one per line, in representative proportions. The test repeats them in order, which can increase cache hits.
+
+```sh
+python -m scripts.smoke.site_load --authorize-load \
+  --origin https://inference.example.internal --deployment-id "$DEPLOYMENT_ID" \
+  --model support-chat --prompts prompts.txt --max-tokens 256 \
+  --rps 5 --seconds 300 --concurrency 32 --min-success-pct 99.9 \
+  --p99-ms 500 --p99-latency-ms 8000 --p95-tpot-ms 40 > result.json
+```
+
+These example limits schedule 1,500 streams. Exit code 0 requires **every arrival sent**, at least 100 successful replies, the requested success rate (default 100%) and all timing and usage checks. Inspect `checks` and `errors` in the JSON. The report excludes keys, prompts and replies. Revoke test credentials afterwards.
+
+- First text and completion deadlines run from scheduled arrival. Time per output token is measured from first text through stream close, divided by completion tokens minus one. A p95 limit of 40 ms requires at least 95% of measured replies to reach 25 tokens/s. `output_tokens_per_second` counts all successful output tokens over the entire run including drain.
+- Use plain streaming chat with a final `stop`, exact usage and at least two output tokens. Increase `--min-output-tokens` for longer workloads. Truncation, reported reasoning tokens, malformed streams and missing usage fail the check. Raise `--timeout` for long replies and use `--ca-file` for private TLS.
+- The gateway's successful request, timing sample and token totals must match the client. Requests rejected before logging still reduce the client success rate. Allow for reporting lag with `--settle-seconds` (default 5). Separately verify output quality, customer charges and [recovery under failure](acceptance.md).
+
+## Measure an echo simulator
 
 Use the [GPU-free serving lab](simulation.md) to create an isolated echo deployment and a scoped test key. The [probe](../../scripts/smoke/inference_load.py) checks each unique reply, stream termination and timing. It cannot measure GPU capacity, generated tokens per second or model quality.
 

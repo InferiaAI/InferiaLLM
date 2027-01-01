@@ -9,8 +9,8 @@ from typing import AsyncGenerator, Optional
 from weakref import WeakValueDictionary
 
 from cachetools import TTLCache
-from fastapi import HTTPException
 
+from common.admission import NotDispatched
 from inference.config import settings
 from inference.core import metrics
 
@@ -67,25 +67,28 @@ class UpstreamConcurrencyLimiter:
         remaining = deadline - asyncio.get_running_loop().time()
         if (remaining <= 0 or self._queued >= self._max_queued
                 or self._waiting[key] >= self._max_queued_per_deployment):
-            raise self._overloaded()
+            raise self._overloaded(semaphore)
         self._queued += 1
         self._waiting[key] += 1
         try:
             await asyncio.wait_for(semaphore.acquire(), timeout=remaining)
         except asyncio.TimeoutError as e:
-            raise self._overloaded() from e
+            raise self._overloaded(semaphore) from e
         finally:
             self._queued -= 1
             self._waiting[key] -= 1
             if not self._waiting[key]:
                 del self._waiting[key]
 
-    @staticmethod
-    def _overloaded() -> HTTPException:
-        return HTTPException(
-            status_code=429,
-            detail="Server is handling too many concurrent requests. Please retry.",
-            headers={"Retry-After": "1"},
+    def _overloaded(self, semaphore) -> NotDispatched:
+        shared = (
+            semaphore is self._global_semaphore
+            or (self._global_semaphore is not None and self._global_semaphore.locked())
+            or (self._max_queued > 0 and self._queued >= self._max_queued)
+        )
+        return NotDispatched(
+            "gateway-busy" if shared else "capacity",
+            "Server is handling too many concurrent requests. Please retry.",
         )
 
     @asynccontextmanager
