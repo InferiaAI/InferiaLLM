@@ -43,7 +43,8 @@ This uses the real control channel, registration, heartbeat and removal. A local
 1. Open the private `sign-in.txt` file in the printed temporary directory. It contains disposable accounts and keys. Keep it out of screenshots and logs. Use the operator credentials at [the dashboard](http://127.0.0.1:8000/dashboard). Run the command in that file to get the current six-digit verification code.
 2. Open **Deployments → New deployment → Deploy a recipe** and select the lab pool. Review the `echo` recipe for `lab-model`. The lab already deployed it. Return to **Overview → Try model**. Send a short message to `lab-model`. The reply should repeat it. Refresh **Overview** and verify the request count increased.
 3. Open [the customer portal](http://127.0.0.1:8000/api/hosted/) and sign in with the temporary customer account to see its balance and first request. New signups start with zero credit. The two funded lab accounts use simulated funds.
-4. Stop the lab with Ctrl+C. This removes the temporary installation, including its database, credentials and local authenticator. Stop the simulator separately. Never expose this installation or reuse its test keys.
+4. Optionally run `node scripts/smoke/portal.mjs /path/to/sign-in.txt` while the preview is active. This requires Chrome and the Playwright Node package available locally or via `NODE_PATH`. It signs up a new customer, replaces the key, checks mobile and desktop layouts and reconciles a simulated paid request against the funded account.
+5. Stop the lab with Ctrl+C. This removes the temporary installation, including its database, credentials and local authenticator. Stop the simulator separately. Never expose this installation or reuse its test keys.
 
 ### Disposable lab
 

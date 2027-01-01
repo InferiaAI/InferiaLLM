@@ -11,63 +11,17 @@ from uuid import UUID, uuid4, uuid5
 import anyio
 import httpx
 import yaml
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import Field, ValidationError
 
 from . import ledger
+from .accounts import no_store
+from .offer import Offer, Strict
 
-router = APIRouter(prefix="/hosted")
+router = APIRouter(prefix="/hosted", dependencies=[Depends(no_store)])
 log = logging.getLogger(__name__)
 MAX_BODY_BYTES = 256 * 1024
-
-
-class Strict(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
-
-
-class Offer(Strict):
-    id: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$")
-    name: str = Field(min_length=1, max_length=150)
-    service_key_env: str = Field(pattern=r"^INFERIA_SERVING_[A-Z0-9_]+$")
-    max_input_tokens: int = Field(ge=1, le=10_000_000)
-    max_output_tokens: int = Field(ge=1, le=1_000_000)
-    input_micros_per_million: int = Field(ge=0, le=10**10)
-    output_micros_per_million: int = Field(ge=0, le=10**10)
-    country_code: str = Field(pattern=r"^[A-Z]{2}$")
-    region: str = Field(min_length=1, max_length=64)
-    distributor: bool
-    public: bool
-
-    def charge(self, prompt: int, completion: int) -> int:
-        # Round once per request, to the next whole millionth of a dollar.
-        return (prompt * self.input_micros_per_million +
-                completion * self.output_micros_per_million + 999_999) // 1_000_000
-
-    def price(self, kind: str) -> dict:
-        micros = (self.input_micros_per_million if kind == "prompt"
-                  else self.output_micros_per_million)
-        return {"type": kind, "unit": "token", "cost_usd": f"0.{micros:012d}"}
-
-    def feed(self):
-        return {
-            "schema_version": "2.4", "id": self.id, "name": self.name,
-            "input_modalities": [{
-                "type": "text",
-                "supported_inputs": {"max_context_length": {"value": self.max_input_tokens, "unit": "token"}},
-                "pricing": [self.price("prompt")],
-            }],
-            "output_modalities": [{
-                "type": "text", "streaming": True,
-                "max_length": {"value": self.max_output_tokens, "unit": "token"},
-                "supported_parameters": {
-                    "temperature": {"type": "range", "min": 0, "max": 2},
-                    "max_tokens": {"type": "integer", "min": 1, "max": self.max_output_tokens, "unit": "token"},
-                },
-                "pricing": [self.price("completion")],
-            }],
-            "datacenters": [{"country_code": self.country_code, "region": self.region}],
-        }
 
 
 def load_models() -> dict[str, Offer]:
@@ -78,7 +32,7 @@ def load_models() -> dict[str, Offer]:
     models = {}
     for row in data:
         offer = Offer.model_validate(row)
-        if offer.id in models or offer.max_output_tokens > offer.max_input_tokens:
+        if offer.id in models or offer.max_output_tokens + int(offer.shared_context) > offer.max_input_tokens:
             raise ValueError("Duplicate model or output limit exceeds context length")
         if not os.environ.get(offer.service_key_env, "").strip():
             raise ValueError(f"Missing serving credential for {offer.id}")
@@ -118,13 +72,27 @@ async def _access(request: Request):
 
 
 @router.get("/catalog")
-async def catalog(request: Request, response: Response):
-    response.headers["Cache-Control"] = "no-store"
-    return {"signup_mode": await ledger.signup_mode(ledger.pool()), "data": [{
-        "id": m.id, "max_input_tokens": m.max_input_tokens, "max_output_tokens": m.max_output_tokens,
-        "input_usd_per_million": m.input_micros_per_million / 1_000_000,
-        "output_usd_per_million": m.output_micros_per_million / 1_000_000,
-    } for m in request.app.state.hosted_models.values() if m.public]}
+async def catalog(request: Request):
+    return {
+        "signup_mode": await ledger.signup_mode(ledger.pool()),
+        "support_email": request.app.state.hosted_support_email,
+        "data": [
+            {
+                "id": m.id,
+                "name": m.name,
+                "region": m.region,
+                "max_input_tokens": m.max_input_tokens,
+                "max_output_tokens": m.max_output_tokens,
+                "shared_context": m.shared_context,
+                "input_micros_per_million": m.input_micros_per_million,
+                "output_micros_per_million": m.output_micros_per_million,
+                "input_usd_per_million": m.input_micros_per_million / 1_000_000,
+                "output_usd_per_million": m.output_micros_per_million / 1_000_000,
+            }
+            for m in request.app.state.hosted_models.values()
+            if m.public
+        ],
+    }
 
 
 @router.get("/v1/models")
@@ -139,10 +107,13 @@ async def _settle(operation: UUID, offer: Offer, usage: object, limit: int):
     prompt = usage.get("prompt_tokens")
     completion = usage.get("completion_tokens")
     if (type(prompt) is not int or type(completion) is not int or
-            not 0 <= prompt <= offer.max_input_tokens or not 0 <= completion <= limit):
+            not 0 <= prompt <= offer.max_input_tokens or not 0 <= completion <= limit or
+            (offer.shared_context and prompt + completion > offer.max_input_tokens)):
         raise ValueError("Invalid engine usage")
+    charge = offer.charge(prompt, completion)
     with anyio.CancelScope(shield=True):
-        await ledger.settle(operation, offer.charge(prompt, completion), prompt, completion)
+        await ledger.settle(operation, charge, prompt, completion)
+    return charge
 
 
 async def _stream(response, operation, offer, limit):
@@ -172,7 +143,7 @@ async def _stream(response, operation, offer, limit):
 
 
 @router.post("/v1/chat/completions")
-async def chat(request: Request):
+async def chat(request: Request, http_response: Response):
     account, offers = await _access(request)
     data = bytearray()
     async for chunk in request.stream():
@@ -224,8 +195,10 @@ async def chat(request: Request):
                                  headers={"X-Hosted-Request-ID": str(operation), "Cache-Control": "no-store"})
     try:
         result = response.json()
-        await _settle(operation, offer, result.get("usage"), limit)
+        charge = await _settle(operation, offer, result.get("usage"), limit)
     except (AttributeError, ValueError):
         raise HTTPException(502, f"Invalid usage. Check reservation {operation}") from None
     result["model"] = offer.id
+    http_response.headers["X-Hosted-Request-ID"] = str(operation)
+    http_response.headers["X-Hosted-Charge-Micros"] = str(charge)
     return result

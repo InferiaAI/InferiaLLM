@@ -26,6 +26,7 @@ class HostedExtension:
         async def lifespan(application):
             async with original(application) as state:
                 application.state.hosted_public_origin = reporting.public_origin()
+                application.state.hosted_support_email = config.support_email()
                 try:
                     application.state.hosted_models = proxy.load_models()
                 except Exception:

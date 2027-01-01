@@ -16,12 +16,14 @@ Sign in as the local superadmin and open **Workspace → Distribution**. The ope
 
 1. Create a dedicated serving organization. Deploy each approved model and verify that the engine enforces the configured context and output limits and reports final token counts for both ordinary and streamed requests.
 2. With `api_key:create`, call `POST /api/management/api-keys` with `name` and `deployment_id` for each serving deployment. Inject each returned `secret_key` through a server-side secret manager into the variable named by `service_key_env`. Restrict these keys to serving traffic. Check every existing unbound key before upgrade, since older deployment deletions could leave keys with organization-wide access. Rotate or revoke ambiguous keys. Verify denials across replicas after authorization caches expire.
-3. In the same environment as InferiaLLM, run `pip install ./plugins/hosted`. Copy [models.example.yaml](../../plugins/hosted/models.example.yaml) to a private configuration file. Replace the example model ID with its deployment name and set both `public` and `distributor` explicitly per offer. Check the region, costs and supported features. The example expects `INFERIA_SERVING_LAB_KEY`.
+3. In the same environment as InferiaLLM, run `pip install ./plugins/hosted`. [Generate a catalog](../../plugins/hosted/README.md) with the deployment name, region, prices and audience. The generator uses a shared prompt and reply limit. For an engine with separate limits, see [models.example.yaml](../../plugins/hosted/models.example.yaml). Set `INFERIA_HOSTED_SUPPORT_EMAIL` to a public billing mailbox so customers can request credit.
 4. For both migration and runtime, set `INFERIA_HOSTED_ENABLED=true` and point `INFERIA_HOSTED_MODELS_FILE` at the absolute catalog path. Set `INFERIA_EXTENSIONS=hosted` or include `hosted` in an existing comma-separated list of required extensions. Explicit selection makes a missing plugin or failed migration stop startup. Set `INFERIA_HOSTED_PUBLIC_ORIGIN` to an HTTPS origin without a path, such as `https://inference.example.com`. This is used to build links for the operator. It does not configure DNS, TLS or ingress. Run `inferiallm migrate` and restart the unified server. Its gateway connects to the inference service over loopback on `APP_PORT`. Check `GET /api/hosted/catalog` and verify that anonymous access to `/api/hosted/v1/models` returns 401. Roll out the same catalog to every replica.
 
-For Compose, include `hosted` in `INFERIA_BUILD_PLUGINS` and rebuild. Put the deployment catalog in a locally managed file under the mounted `deploy/recipes` directory and set `INFERIA_HOSTED_MODELS_FILE=/etc/inferia/recipes/hosted.yaml`. Keep the serving keys in runtime secrets. Never put secrets in the catalog. The first reporting migration reads previous reservations and blocks new writes while building totals. Drain traffic, back up the ledger and time the upgrade on a restore before scheduling production.
+For Compose, include `hosted` in `INFERIA_BUILD_PLUGINS` and rebuild. [Install the catalog for the container user](../../plugins/hosted/README.md#publish-and-verify) and set `INFERIA_HOSTED_MODELS_FILE=/etc/inferia/recipes/hosted.yaml`. Keep serving keys in runtime secrets. The first reporting migration reads previous reservations and blocks new writes while building totals. Drain traffic, back up the ledger and time the upgrade on a restore before scheduling production.
 
-Use a dedicated HTTPS origin. Allow only the methods and paths listed below on the public ingress, relative to `/api/hosted`. Keep the dashboard, `/inf`, worker routes, management API and all `/admin` paths private. Disable response caching and stream buffering. Strip untrusted forwarding headers and set shared IP, account and concurrency limits at the edge. The signup and login limits are per process. Redact credentials and submitted content from logs.
+Use a dedicated HTTPS origin. Allow only the methods and paths listed below on the public ingress, relative to `/api/hosted`. Keep the dashboard, `/inf`, worker routes, management API and all `/admin` paths private. Disable response caching and stream buffering. Redact credentials and submitted content from logs.
+
+Replace incoming forwarding headers at the edge. Set `FORWARDED_ALLOW_IPS` to the trusted proxy addresses as seen by the application. Avoid `*`. Verify two client addresses get separate login limits. Signup and login share a per-process limit of ten attempts per minute per address and per email. Apply shared limits across replicas at the edge.
 
 | Method | Paths | Credential |
 | --- | --- | --- |
@@ -42,9 +44,15 @@ Each new installation starts with registration **closed** unless the initial mig
 
 Changing registration leaves existing accounts active. Before switching a public portal to employees only, review the customer list, suspend unauthorized accounts and verify denials. Suspension is one-way through this interface. Use a separate installation when isolation from previous customers is required.
 
-Open `/api/hosted/` and register with an email and a password of 12–72 UTF-8 bytes. Save the returned key in a secret manager. Customers start at zero credit. Signup creates no management user. A new login replaces the previous 12-hour session. The portal shows spendable credit, outstanding holds and the last ten requests. Rotation replaces the single active API key. Signing out ends the session and leaves the API key active.
+### Verify the first customer charge
 
-Set the OpenAI client base URL to `https://<public-host>/api/hosted/v1`. Use the hosted key, a published model ID and text messages. Include a distinct `Idempotency-Key` header for each logical request. Reusing an admitted key on the same account returns 409, even after a refund. Check the account before retrying an interrupted request.
+1. Register at `https://<public-host>/api/hosted/`. Use a password of at least 12 characters and at most 72 UTF-8 bytes. Save the one-time API key in a secret manager. The customer starts with $0 and has no management access.
+2. Choose **Add credit**. Send the provider the account ID and amount. After confirming payment separately, the operator records the credit in **Distribution → Access** using a unique order reference. Refresh the portal and match the credit to the amount received.
+3. Select a model under **Estimate a request**. Compare its estimated cost with the temporary hold. Choose **Test a request**, enter the key and confirm the call. Check the token counts, charge and request ID in the activity table. Verify the remaining balance and release of unused credit. Repeat with streaming through the API before inviting a wider audience.
+
+A new login replaces the previous 12-hour session. Replacing the key invalidates the old key for new calls. Signing out ends the session and leaves the key active.
+
+Set the OpenAI client base URL to `https://<public-host>/api/hosted/v1`. Use the hosted key, a published model ID and text messages. The JSON body limit is 256 KiB. Include a distinct `Idempotency-Key` header for each logical request. Reusing an admitted key on the same account returns 409, even after a refund. Disable automatic retries and check activity after an interrupted request. Match `X-Hosted-Request-ID` to the ledger. Successful non-streamed replies also include `X-Hosted-Charge-Micros` in millionths of a US dollar.
 
 ## Operator grants and distributors
 
@@ -70,6 +78,8 @@ The distributor key sees only offers marked `distributor: true` and uses the sam
 Statements group requests by admission month in UTC. A late settlement updates that month. Pending work has no reported charge. Released rows had no charge and zero recorded usage. Charged amounts are integer millionths of a dollar. They exclude refunds outside this ledger, payment fees and hardware costs. Reports exclude rejected requests that never reserved funds. Use independent gateway monitoring for attempted traffic.
 
 ## Metering and recovery
+
+Test the engine with a prompt just beyond its limit, including formatting. It must reject excess input before generation. With `shared_context: true`, the prompt and reply together must fit `max_input_tokens`. Otherwise the prompt alone must stay within that ceiling even for a one-token reply. In both modes the reply must respect the requested limit.
 
 Rates are integer millionths of a US dollar per million tokens. The gateway reserves the full configured input ceiling plus the requested output limit. It rounds the combined charge up once to a whole microdollar. At $0.50 input and $1.50 output per million, a 4,096 input ceiling and 128 output limit hold 2,240 microdollars. Actual usage of 1,200 input and 100 output costs 750 and releases 1,490.
 

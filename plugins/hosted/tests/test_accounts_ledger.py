@@ -25,6 +25,19 @@ def test_signup_defaults_to_closed(monkeypatch):
         config.initial_signup_mode()
 
 
+@pytest.mark.parametrize("address", [
+    "missing-at-sign", "help@localhost", "help@bad..domain.net", "a..b@example.com",
+    "Support <help@example.org>", "help@example.org\r\nBcc:other@example.org",
+    "help@example.org?bcc=secret@example.org", "help%0a@example.org",
+    "help@example.org,other@example.org", "help@example.org ",
+])
+def test_public_contact_rejects_ambiguous_or_unsafe_addresses(monkeypatch, address):
+    monkeypatch.setenv("INFERIA_HOSTED_SUPPORT_EMAIL", address)
+    with pytest.raises(ValueError, match="INFERIA_HOSTED_SUPPORT_EMAIL") as error:
+        config.support_email()
+    assert address not in str(error.value)
+
+
 def test_ignores_installed_extension_by_default(monkeypatch):
     monkeypatch.delenv("INFERIA_HOSTED_ENABLED", raising=False)
     app = FastAPI()
@@ -56,6 +69,7 @@ async def client(monkeypatch, gateway):
     assert urlparse(dsn).path.startswith("/inferia_hosted_test")
     monkeypatch.setenv("INFERIA_HOSTED_ENABLED", "true")
     monkeypatch.setenv("INFERIA_HOSTED_SIGNUP_MODE", "public")
+    monkeypatch.delenv("INFERIA_HOSTED_SUPPORT_EMAIL", raising=False)
     monkeypatch.setenv("INFERIA_HOSTED_MODELS_FILE", str(Path(__file__).parents[1] / "models.example.yaml"))
     monkeypatch.setenv("INFERIA_SERVING_LAB_KEY", "test-service-key")
     monkeypatch.setattr(config, "database_url", lambda: dsn)
@@ -114,14 +128,20 @@ async def test_signup_login_rotation_logout_and_suspension(client):
     assert (await client.get("account", headers=key)).status_code == 401
     assert (await client.get("v1/models", headers=session)).status_code == 401
     assert (await client.get("v1/models", headers=key)).status_code == 200
-    assert (await client.get("account", headers=session)).json()["recent_requests"] == []
+    account_response = await client.get("account", headers=session)
+    assert account_response.headers["cache-control"] == "no-store"
+    assert account_response.json()["recent_requests"] == account_response.json()["credit_grants"] == []
     assert (await client.post("signup", json=creds)).status_code == 409
     assert (await client.post("login", json={**creds, "password": "wrong-test-password"})).status_code == 401
-    logged = (await client.post("login", json=creds)).json()
+    login = await client.post("login", json=creds)
+    assert login.headers["cache-control"] == "no-store"
+    logged = login.json()
     assert "api_key" not in logged
     assert (await client.get("account", headers=session)).status_code == 401
     session = auth(logged["session_token"])
-    rotated = (await client.post("keys/rotate", headers=session)).json()
+    rotation = await client.post("keys/rotate", headers=session)
+    assert rotation.headers["cache-control"] == "no-store"
+    rotated = rotation.json()
     assert (await client.get("v1/models", headers=key)).status_code == 401
     new_key = auth(rotated["api_key"])
     assert (await client.get("v1/models", headers=new_key)).status_code == 200
@@ -135,6 +155,44 @@ async def test_signup_login_rotation_logout_and_suspension(client):
     )
     assert account["key_digest"] == ledger.digest(rotated["api_key"])
     assert account["password_hash"] != creds["password"].encode()
+
+
+@pytest.mark.asyncio
+async def test_customer_history_is_bounded_private_and_distinguishes_holds(client):
+    async def signup():
+        response = await client.post("signup", json={**identity(), "password": "consumer-test-passphrase"})
+        return response.json()
+
+    customer, other = await signup(), await signup()
+    account_id = UUID(customer["account_id"])
+    requests = [uuid4() for _ in range(12)]
+    for amount, request_id in enumerate(requests, 1):
+        await ledger.grant(account_id, amount, f"internal-{uuid4()}", "private-operator")
+        await ledger.reserve(account_id, request_id, "lab-model", 1)
+        if request_id != requests[-1]:
+            await ledger.settle(request_id, 1, 3, 5, operator_id="private-operator", reason="private-note")
+    other_id = UUID(other["account_id"])
+    await ledger.grant(other_id, 9999, f"internal-{uuid4()}", "private-operator")
+    await ledger.reserve(other_id, uuid4(), "private-model", 2)
+
+    response = await client.get("account", headers=auth(customer["session_token"]))
+    assert response.status_code == 200
+    for secret in ("private-", "internal-", "operator_id", "reference", "settled_by",
+                   "settlement_reason", "digest", "password", customer["session_token"], customer["api_key"]):
+        assert secret not in response.text
+    summary = response.json()
+    grants = summary["credit_grants"]
+    assert all(set(row) == {"created_at", "amount_micros"} for row in grants)
+    assert [row["amount_micros"] for row in grants] == list(range(12, 2, -1))
+    recent = summary["recent_requests"]
+    assert [row["request_id"] for row in recent] == [str(rid) for rid in requests[-1:1:-1]]
+    pending, settled = recent[:2]
+    assert pending["reserved_micros"] == summary["held_micros"] == 1
+    assert pending["charge_micros"] is pending["settled_at"] is None
+    assert pending["input_tokens"] is pending["output_tokens"] is None
+    assert settled["settled_at"] and settled["created_at"]
+    assert settled["charge_micros"] == 1
+    assert (settled["input_tokens"], settled["output_tokens"]) == (3, 5)
 
 
 @pytest.mark.asyncio
@@ -211,7 +269,7 @@ async def test_racing_spends_and_retry_settlement_preserve_balance(client):
 
 
 @pytest.mark.asyncio
-async def test_portal_and_model_channel_isolation(client, gateway):
+async def test_portal_and_model_channel_isolation(client, gateway, monkeypatch):
     portal = await client.get("")
     assert portal.status_code == 200
     assert "frame-ancestors 'none'" in portal.headers["Content-Security-Policy"]
@@ -226,15 +284,52 @@ async def test_portal_and_model_channel_isolation(client, gateway):
     }
     customer = (await client.post("signup", json={**identity(), "password": "consumer-test-passphrase"})).json()
     partner = (await client.post("admin/distributors", json=identity(), headers=auth("operator"))).json()
-    assert [m["id"] for m in (await client.get("catalog")).json()["data"]] == ["retail"]
+    catalog = await client.get("catalog")
+    assert catalog.headers["cache-control"] == "no-store"
+    assert catalog.json()["support_email"] is None
+    assert "owner@example.com" not in catalog.text and "test-service-key" not in catalog.text
+    assert catalog.json()["data"] == [{
+        "id": "retail", "name": "Lab echo", "region": "lab",
+        "max_input_tokens": 4096, "max_output_tokens": 128, "shared_context": False,
+        "input_micros_per_million": 500000, "output_micros_per_million": 1500000,
+        "input_usd_per_million": 0.5, "output_usd_per_million": 1.5,
+    }]
+    monkeypatch.setenv("INFERIA_HOSTED_SUPPORT_EMAIL", "help+credit@Example.com")
+    gateway.state.hosted_support_email = config.support_email()
+    assert (await client.get("catalog")).json()["support_email"] == "help+credit@example.com"
     for user, allowed, denied in ((customer, "retail", "private"), (partner, "private", "retail")):
         headers = auth(user["api_key"])
-        models = (await client.get("v1/models", headers=headers)).json()["data"]
+        response = await client.get("v1/models", headers=headers)
+        assert response.headers["cache-control"] == "no-store"
+        models = response.json()["data"]
         assert [m["id"] for m in models] == [allowed]
         assert "test-service-key" not in str(models)
         payload = {"model": denied, "messages": [{"role": "user", "content": "hello"}]}
         assert (await client.post("v1/chat/completions", headers=headers, json=payload)).status_code == 404
     assert (await client.post("admin/credits", headers=auth(partner["api_key"]), json={})).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_shared_context_bills_long_prompts_and_rejects_impossible_usage(client, gateway, monkeypatch):
+    customer = (await client.post("signup", json={**identity(), "password": "consumer-test-passphrase"})).json()
+    await ledger.grant(UUID(customer["account_id"]), 10_000, uuid4().hex, "operator")
+    gateway.state.hosted_models["lab-model"].shared_context = True
+    usage = {"prompt_tokens": 4032, "completion_tokens": 64}
+
+    async def engine(request):
+        return httpx.Response(200, json={"usage": usage, "choices": []})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(engine)) as upstream:
+        monkeypatch.setattr(gateway.state, "hosted_client", upstream)
+        headers = auth(customer["api_key"])
+        payload = {"model": "lab-model", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 64}
+        response = await client.post("v1/chat/completions", headers=headers, json=payload)
+        assert response.status_code == 200 and response.headers["X-Hosted-Charge-Micros"] == "2112"
+        usage["prompt_tokens"] += 1
+        assert (await client.post("v1/chat/completions", headers=headers, json=payload)).status_code == 502
+        account = (await client.get("account", headers=auth(customer["session_token"]))).json()
+        assert account["total_spent_micros"] == 2112
+        assert account["held_micros"] == 2144
 
 
 @pytest.mark.asyncio
@@ -291,6 +386,9 @@ async def test_prepaid_chat_failure_and_stream_accounting(client, gateway, monke
         await ledger.grant(account_id, 20_000, uuid4().hex, "operator")
         result = await chat("regular")
         assert result.status_code == 200
+        assert result.headers["cache-control"] == "no-store"
+        assert result.headers["X-Hosted-Request-ID"] == calls[-1].headers["X-Request-ID"]
+        assert result.headers["X-Hosted-Charge-Micros"] == "750"
         assert result.json()["model"] == "lab-model"
         assert (await chat("regular")).status_code == 409
         assert len(calls) == 1

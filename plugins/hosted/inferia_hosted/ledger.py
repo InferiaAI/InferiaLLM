@@ -21,7 +21,12 @@ async def migrate(dsn: str) -> None:
     try:
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock(88559238)")
-            for name in ("001_accounts.sql", "002_signup.sql", "003_reporting.sql"):
+            for name in (
+                "001_accounts.sql",
+                "002_signup.sql",
+                "003_reporting.sql",
+                "004_credit_history.sql",
+            ):
                 await conn.execute(migrations.joinpath(name).read_text(encoding="utf-8"))
             await conn.execute(
                 """INSERT INTO inferia_hosted.signup_settings(mode) VALUES ($1)

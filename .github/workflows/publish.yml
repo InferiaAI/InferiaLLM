@@ -76,6 +76,21 @@ jobs:
 
       - name: Build package
         run: |
+          # PyPI has no repository-relative links. Keep the package description
+          # pinned to the same revision as the code, including the two images.
+          uv run --no-sync python - <<'PY'
+          import os, re
+          from pathlib import Path
+          repo, sha = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"]
+          raw = f"https://raw.githubusercontent.com/{repo}/{sha}/"
+          blob = f"https://github.com/{repo}/blob/{sha}/"
+          def absolute(match):
+              path = match["path"].removeprefix("./")
+              return match["lead"] + (raw if path.endswith(".svg") else blob) + path
+          readme = Path("README.md")
+          links = r'(?P<lead>\]\(|(?:href|src)=")(?P<path>(?![a-z]+:|#|/)[^)"\s]+)'
+          readme.write_text(re.sub(links, absolute, readme.read_text()))
+          PY
           uv run --no-sync python -m build --no-isolation
           for plugin in hosted managed-endpoints nosana; do
             uv run --no-sync python -m build --no-isolation --wheel \
@@ -112,6 +127,8 @@ jobs:
           import os
           core = version("inferiallm")
           assert Path("dashboard/logo.svg").read_bytes() == Path("inferia_hosted/static/logo.svg").read_bytes()
+          assert Path("inferia_hosted/offer.py").is_file()
+          assert Path("inferia_hosted/migrations/004_credit_history.sql").is_file()
           license_text = Path(os.environ["GITHUB_WORKSPACE"], "LICENSE").read_bytes()
           for name in ("inferiallm", "inferia-hosted", "inferia-managed-endpoints", "inferia-nosana"):
               package = distribution(name)

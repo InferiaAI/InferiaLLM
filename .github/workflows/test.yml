@@ -196,7 +196,7 @@ jobs:
               await conn.execute('CREATE DATABASE inferia_hosted_test')
               await conn.close()
           asyncio.run(create())"
-          uv run --no-sync python -m pytest plugins/hosted/tests plugins/managed-endpoints/tests
+          uv run --no-sync python -m pytest plugins/hosted/tests plugins/managed-endpoints/tests scripts/test_hosted_offer.py
 
       - name: Upload test results
         if: always()
