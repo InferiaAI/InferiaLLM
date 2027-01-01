@@ -187,6 +187,76 @@ async def test_requires_idle_deployment(flags, fixture):
     assert fixture.reports == fixture.streams == 1
 
 
+def plan_args(flags, rates, *extra):
+    index = flags.index("--rps")
+    return site.parse_args(
+        [*flags[:index], "--rates", rates, *flags[index + 2 :], *extra]
+    )
+
+
+@pytest.mark.parametrize("rates", ["", "9,10", "10,10", "12,11", "10,NaN", "10,10001"])
+def test_plan_rejects_unsafe_rates(flags, rates):
+    with pytest.raises(SystemExit):
+        plan_args(flags, rates)
+
+
+def test_plan_bounds_and_conflicts(flags):
+    for other in (["--rates", "10"], ["--repeats", "2"]):
+        with pytest.raises(SystemExit):
+            site.parse_args(flags + other)
+    for extra in (["--repeats", "0"], ["--repeats", "17"], ["--seconds", "43201"]):
+        with pytest.raises(SystemExit):
+            plan_args(flags, "10,11", *extra)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("miss", [None, 0, 1, 3])
+async def test_plan_stops_on_first_miss_and_requires_all_repeats(
+    flags, monkeypatch, miss
+):
+    args = plan_args(flags, "10,11,12", "--repeats", "2")
+    seen, pauses = [], []
+
+    async def measure(trial, *, prompts, transport, offset):
+        assert offset == sum(seen) * args.seconds
+        assert prompts == ["Synthetic prompt", "Second prompt"]
+        args.prompts.write_text("Changed during test")
+        index = len(seen)
+        seen.append(trial.rps)
+        return {"passed": index != miss, "on_time_rps": trial.rps - index / 10}
+
+    async def pause(seconds):
+        pauses.append(seconds)
+
+    monkeypatch.setattr(site, "check", measure)
+    monkeypatch.setattr(site.asyncio, "sleep", pause)
+    report = await site.run_plan(args)
+    assert report["planned_requests"] == 726
+    assert report["prompt_lines"] == 2
+    assert seen == [10, 10, 11, 11, 12, 12][: 6 if miss is None else miss + 1]
+    assert pauses == [6] * (len(seen) - 1)
+    assert args.rps is None
+    assert report["passed"] is (miss is None)
+    assert report["highest_passed_rps"] == {None: 12, 0: None, 1: None, 3: 10}[miss]
+    assert report["on_time_rps_floor"] == {None: 11.5, 0: None, 1: None, 3: 9.9}[miss]
+
+
+@pytest.mark.asyncio
+async def test_on_time_counts_only_replies_meeting_all_three_limits(flags, fixture):
+    def handle(req):
+        fixture.first = 0.035 if fixture.streams == 0 else 0.01
+        fixture.tail = 0.035 if fixture.streams == 1 else 0.02
+        return fixture.handle(req)
+
+    report = await site.check(
+        site.parse_args(flags), transport=httpx.MockTransport(handle)
+    )
+    assert report["passed"]
+    assert report["success"] == 110
+    assert report["on_time"] == 108
+    assert report["on_time_rps"] == 9.818181
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "finish,usage,error",

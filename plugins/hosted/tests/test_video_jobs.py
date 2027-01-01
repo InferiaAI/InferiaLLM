@@ -214,6 +214,84 @@ async def test_offer_opt_in_account_channel_and_body_restrictions(client, gatewa
 
 
 @pytest.mark.asyncio
+async def test_video_access_follows_current_distributor_selection(client, gateway, video, monkeypatch):
+    admin = auth("operator")
+    account = (await client.post("admin/distributors", headers=admin,
+                                 json={**identity(), "model_ids": ["clip"]})).json()
+    owner = UUID(account["account_id"])
+    await ledger.grant(owner, 500, uuid4().hex, "operator")
+    headers = {**auth(account["api_key"]), "Idempotency-Key": "video-once"}
+    path = f"admin/distributors/{owner}/models"
+    calls = []
+
+    def provider(request):
+        calls.append(request.method)
+        if request.method == "POST":
+            return httpx.Response(202, json={"id": HANDLE, "status": "queued"})
+        return httpx.Response(200, json=COMPLETE)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as fake:
+        monkeypatch.setattr(gateway.state, "hosted_client", fake)
+        job = (await client.post(PATH, headers=headers, json=BODY)).json()
+        url = f"{PATH}?id={job['id']}"
+
+        # An idempotent POST may also return an existing job. Change access
+        # after authentication, while the retry body is still arriving.
+        async def delayed_upload():
+            change = await client.put(path, headers=admin, json={"model_ids": ["lab-model"]})
+            assert change.status_code == 200
+            yield json.dumps(BODY).encode()
+
+        retry = await client.post(PATH, headers={**headers, "Content-Type": "application/json"},
+                                  content=delayed_upload())
+        assert retry.status_code == 404
+        assert (await client.get(url, headers=headers)).status_code == 404
+        assert (await client.post(PATH, headers=headers, json=BODY)).status_code == 404
+        assert (await client.post("v1/videos/generations", headers=headers, json=BODY)).status_code == 404
+        assert calls == ["POST"] and await _balance(owner) == (500, 100, 0)
+        await client.put(path, headers=admin, json={"model_ids": ["clip"]})
+        assert (await client.get(url, headers=headers)).json()["status"] == "completed"
+        assert calls == ["POST", "GET"] and await _balance(owner) == (400, 0, 100)
+
+
+@pytest.mark.asyncio
+async def test_open_video_uses_account_slot_and_remains_retrievable_at_limit(client, gateway, video, monkeypatch):
+    owner, headers = video
+    offer = gateway.state.hosted_models["lab-model"]
+    offer.input_micros_per_million = offer.output_micros_per_million = 0
+    calls = []
+
+    def provider(request):
+        calls.append(request.method)
+        if request.method == "POST":
+            return httpx.Response(202, json={"id": HANDLE, "status": "queued"})
+        return httpx.Response(200, json=COMPLETE)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as fake:
+        monkeypatch.setattr(gateway.state, "hosted_client", fake)
+        job = (await client.post(PATH, headers=headers, json=BODY)).json()
+        # Enable the cap after submission to exercise existing reservations.
+        result = await client.put(f"admin/accounts/{owner}/limit", headers=auth("operator"),
+                                  json={"pending_limit": 1})
+        assert result.status_code == 200
+        retry = {**headers, "Idempotency-Key": "next-video"}
+        assert (await client.post(PATH, headers=retry, json=BODY)).status_code == 429
+        chat = await client.post("v1/chat/completions", headers={**headers, "Idempotency-Key": "chat"},
+                                 json={"model": "lab-model", "messages": [{"role": "user", "content": "Test"}]})
+        assert chat.status_code == 429 and chat.headers["Retry-After"] == "2"
+        assert calls == ["POST"] and await _balance(owner) == (500, 100, 0)
+        response = await client.get(PATH, headers=headers, params={"id": job["id"]})
+        assert response.json()["status"] == "completed"
+        assert (await client.post(PATH, headers=retry, json=BODY)).status_code == 202
+        assert calls == ["POST", "GET", "POST"] and await _balance(owner) == (400, 100, 100)
+        await ledger.pool().execute(
+            "UPDATE inferia_hosted.video_jobs SET expires_at=now() WHERE account_id=$1", owner,
+        )
+        await video_jobs.expire_jobs()
+        assert await _balance(owner) == (400, 0, 100)
+
+
+@pytest.mark.asyncio
 async def test_cross_account_admission_caps_and_abandoned_job_cleanup(client, gateway, video, monkeypatch):
     owner, headers = video
     other, foreign = await _customer(client)

@@ -16,10 +16,7 @@ const rc = (window as unknown as { __RUNTIME_CONFIG__?: Record<string, string> }
 // URLs - All through API Gateway
 export const API_GATEWAY_URL = rc.API_GATEWAY_URL || import.meta.env.VITE_API_GATEWAY_URL || "/api";
 
-// Service URLs for health checks and direct access
-// API Gateway (replaces MANAGEMENT_URL)
 export const MANAGEMENT_URL = API_GATEWAY_URL;
-// Orchestration now accessed through API Gateway proxy
 export const COMPUTE_URL = `${API_GATEWAY_URL}/v1`;
 // Inference gateway mount or an explicit URL for a split deployment.
 export const INFERENCE_URL = rc.INFERENCE_URL || import.meta.env.VITE_INFERENCE_URL || "/inf";
@@ -150,23 +147,8 @@ const createApiClient = (baseURL: string): AxiosInstance => {
     return instance;
 };
 
-// Single unified API client - all requests go through API Gateway
 export const api = createApiClient(API_GATEWAY_URL);
-
-// Convenience exports for different API domains (all proxied through gateway)
-export const authApi = createApiClient(`${API_GATEWAY_URL}/auth`);
 export const managementApi = createApiClient(`${API_GATEWAY_URL}/management`);
-export const adminApi = createApiClient(`${API_GATEWAY_URL}/admin`);
-export const auditApi = createApiClient(`${API_GATEWAY_URL}/audit`);
+export const computeApi = createApiClient(COMPUTE_URL);
 
-// Compute API - uses gateway proxy routes to orchestration service
-// This replaces direct orchestration calls with gateway-proxied requests
-export const computeApi = createApiClient(`${API_GATEWAY_URL}/v1`);
-
-// Deployment API - uses gateway proxy routes to orchestration service
-export const deploymentApi = createApiClient(`${API_GATEWAY_URL}/v1/deployments`);
-export const poolApi = createApiClient(`${API_GATEWAY_URL}/v1/pools`);
-export const insightApi = createApiClient(`${API_GATEWAY_URL}/v1/insights`);
-
-// Default export alias for backward compatibility
 export default api;

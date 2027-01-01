@@ -28,6 +28,6 @@ The [release workflow](../../.github/workflows/publish.yml) runs the suite once 
 
 ## Interpreting the scale tests
 
-The [million-event check](simulation.md#measure-the-daily-usage-writer-independently) isolated one counter writer on a temporary table. The [billion-request example](capacity.md) is a sizing calculation. Neither measures a million or billion end-to-end inferences. The [shared-host runs](simulation.md#earlier-gateway-measurements) document missed targets and lost connections. During overload, some operational usage records were incomplete. Use the separate ledger for paid usage.
+The [million-event check](simulation.md#measure-the-daily-usage-writer-independently) isolated one counter writer on a temporary table. The [billion-request example](capacity.md) is a sizing calculation. Neither measures a million or billion end-to-end inferences. Run the [gateway test](simulation.md#test-the-gateway-under-load) and record missed sends, dropped streams and recovery. Operational usage records can be incomplete under overload. Reconcile paid requests against the ledger.
 
 Use [the setup guide](../../README.md#quick-start), [contributor checks](../../CONTRIBUTING.md), [security policy](../../SECURITY.md) and [GPU-free lab](simulation.md) to repeat the checks. Before external release, attach the actual image digests and test evidence to the deployed version and verify the [operating controls](security.md).

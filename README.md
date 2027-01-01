@@ -51,8 +51,8 @@ In **Overview**, select the model to compare time to first token, output speed a
 
 ## Go live
 
-[Set up HTTPS](docs/operations/containers.md), [check your workload](docs/operations/load-testing.md#check-a-private-chat-deployment), [estimate costs](docs/operations/capacity.md) and [test recovery](docs/operations/acceptance.md). Keep the console private.
+[Check answers](docs/operations/quality.md), [measure capacity](docs/operations/load-testing.md#find-a-rate-for-the-capacity-planner) and [test recovery](docs/operations/acceptance.md) before promising a service level. [Set up HTTPS](docs/operations/containers.md) and keep the console private.
 
-[Set a price](plugins/hosted/README.md) and [enable the customer portal](docs/operations/distribution.md). In **Distribution**, invite employees, open registration at `/api/hosted/` or issue a separate key to each distributor.
+[Set prices](plugins/hosted/README.md) and [enable the customer portal](docs/operations/distribution.md). In **Distribution**, invite employees, open registration at `/api/hosted/` or [choose models and request limits for each distributor](docs/operations/distribution.md#set-access-and-limits).
 
 [Apache 2.0](LICENSE) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Upgrades](docs/operations/platform.md#upgrade-and-rollback)

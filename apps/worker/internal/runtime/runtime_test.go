@@ -185,15 +185,16 @@ func TestLoadModel_ClearsStaleSameNameContainer(t *testing.T) {
 // every subsequent re-drive conflicts — the original stuck-DEPLOYING bug.
 func TestLoadModel_CleanupSurvivesCancelledRequestCtx(t *testing.T) {
 	fc := fake.New()
-	fc.StartErr = errors.New("docker start boom") // fail AFTER create
-	rt := newRT(t, fc, okProbe)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel() // request ctx already dead
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	rt := newRT(t, fc, func(string) bool {
+		cancel() // disconnect after container start
+		return false
+	})
 
 	plan := samplePlan("dep-1")
-	if _, err := rt.LoadModel(ctx, "dep-1", plan); err == nil {
-		t.Fatalf("expected a start failure")
+	if _, err := rt.LoadModel(ctx, "dep-1", plan); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
 	}
 	if len(fc.Removed) != 1 {
 		t.Fatalf("container not cleaned up on cancelled ctx (name would leak); Removed=%v", fc.Removed)
@@ -201,6 +202,94 @@ func TestLoadModel_CleanupSurvivesCancelledRequestCtx(t *testing.T) {
 	// Name freed → recreating with the same name must not conflict.
 	if _, err := fc.Create(context.Background(), &dockerclient.ContainerSpec{Name: plan.ContainerName}); err != nil {
 		t.Errorf("name should be free after cleanup, got %v", err)
+	}
+}
+
+type stalledPull struct {
+	*fake.Client
+	entered chan struct{}
+}
+
+func (c *stalledPull) Pull(ctx context.Context, image string, progress func(string)) error {
+	close(c.entered)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestWithdrawDuringInitialLoad(t *testing.T) {
+	for _, phase := range []string{"pull", "readiness", "failed removal"} {
+		t.Run(phase, func(t *testing.T) {
+			fc := fake.New()
+			entered := make(chan struct{})
+			r := recoveryRuntime(fc, okProbe)
+			if phase == "pull" {
+				r.cfg.Docker = &stalledPull{fc, entered}
+			} else {
+				if phase == "failed removal" {
+					fc.RemoveErr = errors.New("docker unavailable")
+				}
+				var once sync.Once
+				r.cfg.ReadinessProbe = func(string) bool {
+					once.Do(func() { close(entered) })
+					return false
+				}
+				r.cfg.ReadinessPollInterval = time.Hour
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := r.LoadModel(ctx, "dep", samplePlan("dep"))
+				done <- err
+			}()
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("load did not reach the expected phase")
+			}
+
+			stopped := make(chan error, 1)
+			if phase == "readiness" {
+				r.Reconcile(ctx, map[string]string{})
+				stopped <- nil
+			} else {
+				go func() { stopped <- r.UnloadModel(ctx, "dep") }()
+			}
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("load returned %v, want cancellation", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("withdrawal did not interrupt %s", phase)
+			}
+			select {
+			case err := <-stopped:
+				if phase == "failed removal" {
+					if !errors.Is(err, fc.RemoveErr) || r.StatusOf("dep") != StateStopping || r.ports.Reserve(19000) {
+						t.Fatalf("unload must report removal failure and retain the port, got %v", err)
+					}
+					fc.RemoveErr = nil
+					if err := r.UnloadModel(ctx, "dep"); err != nil {
+						t.Fatal(err)
+					}
+				} else if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("unload did not complete")
+			}
+			waitState(t, r, "dep", StateAbsent)
+			if ctx.Err() != nil || r.EndpointURL("dep") != "" || !r.ports.Reserve(19000) {
+				t.Fatal("withdrawal affected the controller or leaked a route or port")
+			}
+			if phase == "pull" && len(fc.Created) != 0 {
+				t.Fatal("created a container after the assignment ended")
+			}
+			if phase == "readiness" && (len(fc.Stopped) != 1 || len(fc.Removed) != 1) {
+				t.Fatal("expected one teardown of the unready container")
+			}
+		})
 	}
 }
 

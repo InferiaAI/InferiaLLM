@@ -34,12 +34,7 @@ from unified_web.spa import SPAStaticFiles
 
 
 def _dashboard_dir() -> str:
-    """Resolve the built dashboard directory (``<repo>/src/dashboard``).
-
-    Mirrors ``run_dashboard`` but WITHOUT ``os.chdir`` — the unified app must
-    not change the process working directory. Overridable via
-    ``INFERIA_DASHBOARD_DIR`` (used by tests + custom deployments).
-    """
+    """Serve the bundled dashboard unless INFERIA_DASHBOARD_DIR overrides it."""
     base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # -> src/
     return os.environ.get("INFERIA_DASHBOARD_DIR", os.path.join(base, "dashboard"))
 

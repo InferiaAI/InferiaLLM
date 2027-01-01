@@ -20,6 +20,25 @@ These example limits schedule 1,500 streams. Exit code 0 requires **every arriva
 - Use plain streaming chat with a final `stop`, exact usage and at least two output tokens. Increase `--min-output-tokens` for longer workloads. Truncation, reported reasoning tokens, malformed streams and missing usage fail the check. Raise `--timeout` for long replies and use `--ca-file` for private TLS.
 - The gateway's successful request, timing sample and token totals must match the client. Requests rejected before logging still reduce the client success rate. Allow for reporting lag with `--settle-seconds` (default 5). Separately verify output quality, customer charges and [recovery under failure](acceptance.md).
 
+### Find a rate for the capacity planner
+
+First [check answers](quality.md) on the same model. Reserve one replica, hold scaling fixed and use the same credentials as above. Confirm the total request budget before starting. This example schedules up to 6,000 requests across six runs.
+
+```sh
+python -m scripts.smoke.site_load --authorize-load \
+  --origin https://inference.example.internal --deployment-id "$DEPLOYMENT_ID" \
+  --model support-chat --prompts prompts.txt --max-tokens 256 \
+  --rates 5,10,15 --seconds 100 --repeats 2 --concurrency 64 \
+  --p99-ms 500 --p99-latency-ms 8000 --p95-tpot-ms 40 > rates.json
+```
+
+- Each rate runs twice before the next increase. The first miss stops the test with a nonzero exit code. `highest_passed_rps` is the highest rate that passed every repeat. A reporting or setup error can invalidate the whole test.
+- Each scheduled request takes the next prompt in the file across all runs, wrapping at the end. To avoid artificially high cache reuse, supply 6,000 distinct prompts for this example. For a shared customer prefix, preserve the actual mix. Use at least 100 requests per run, up to 32 runs and one day of scheduled traffic.
+- `on_time` counts replies meeting the first text, completion and per-token limits **together**. Divide by elapsed time including the final streams to get `on_time_rps`. The report uses the lowest of those measurements at the highest passing rate.
+- In **Capacity planner → Use a load test**, open `rates.json`. Check the site, model and limits before applying the result. The browser reads your local file and cannot verify where it came from. Only use it for the same hardware, workload and recipe. A whole fleet's result would overstate the speed of one replica.
+
+Keep spare capacity. Recheck the full service at peak traffic and with a host offline before committing to a customer.
+
 ### If the site misses a target
 
 Start with `scheduled`, `attempted` and `success`. If the client sends 57 of 104 requests and all 57 finish, the run still fails. Only 55% of the planned workload completed.

@@ -2,8 +2,10 @@
 
 import argparse
 import asyncio
+from copy import copy
 from datetime import datetime, timedelta, timezone
 import json
+import math
 import os
 from pathlib import Path
 import ssl
@@ -30,7 +32,10 @@ def parse_args(argv=None):
     add("--deployment-id", type=UUID, required=True)
     add("--model", required=True, help="deployment name")
     add("--prompts", type=Path, required=True, help="one synthetic prompt per line")
-    add("--rps", type=int, required=True)
+    rates = parser.add_mutually_exclusive_group(required=True)
+    rates.add_argument("--rps", type=int, help="one test at a fixed rate")
+    rates.add_argument("--rates", help="increasing requests/s, e.g. 2,3,4")
+    add("--repeats", type=int, default=1, help="checks at each rate with --rates")
     add("--seconds", type=int, required=True)
     add("--concurrency", type=int, required=True)
     add("--max-tokens", type=int, required=True)
@@ -47,13 +52,26 @@ def parse_args(argv=None):
     add("--timeout", type=int, default=60, help="deadline per request, in seconds")
     add("--settle-seconds", type=int, default=5, help="wait for usage records")
     args = parser.parse_args(argv)
+    if args.rates is not None:
+        try:
+            args.rates = [int(value) for value in args.rates.split(",")]
+        except ValueError:
+            parser.error("use comma-separated whole rates, e.g. 2,3,4")
+        if args.rates != sorted(set(args.rates)):
+            parser.error("rates must increase without duplicates")
+    elif args.repeats != 1:
+        parser.error("use --rates to repeat a measurement")
+    plan = args.rates or [args.rps]
+    runs = len(plan) * args.repeats
     if not (
-        1 <= args.seconds <= 86400
-        and 1 <= args.rps <= 10000
-        and args.rps * args.seconds >= 100
+        1 <= runs <= 32
+        and 1 <= args.seconds * runs <= 86400
+        and 1 <= plan[0] <= plan[-1] <= 10000
+        and plan[0] * args.seconds >= 100
     ):
         parser.error(
-            "use 1–10000 requests/s for up to one day with at least 100 requests"
+            "use 1–10000 requests/s, at least 100 requests per run, "
+            "up to 32 runs and one day of scheduled load"
         )
     if (
         not 1 <= args.concurrency <= 10000
@@ -111,24 +129,30 @@ async def totals(client, deployment_id, start):
     return counts
 
 
-async def check(args, *, transport=None):
-    origin = _origin(args.origin)
+def read_prompts(args, scheduled):
     prompts = [
         s.strip()
         for s in args.prompts.read_text(encoding="utf-8").splitlines()
         if s.strip()
     ]
-    scheduled = args.seconds * args.rps
     if not args.model.strip() or not 1 <= len(prompts) <= scheduled:
         raise SiteError(
             f"Provide a deployment name and 1 to {scheduled} nonempty prompts"
         )
+    return prompts
+
+
+async def check(args, *, transport=None, prompts=None, offset=0):
+    origin = _origin(args.origin)
+    scheduled = args.seconds * args.rps
+    if prompts is None:
+        prompts = read_prompts(args, scheduled)
     headers = credential("INFERIA_API_KEY")
-    prompt = output = 0
+    prompt = output = on_time = 0
     tpot = load.Histogram()
 
-    def measure(first, usage):
-        nonlocal prompt, output
+    def measure(due, first, usage):
+        nonlocal prompt, output, on_time
         if not isinstance(usage, dict):
             raise load.StreamError("missing_usage")
         sent, received, total = (
@@ -144,17 +168,25 @@ async def check(args, *, transport=None):
             raise load.StreamError("short_output")
         if (usage.get("completion_tokens_details") or {}).get("reasoning_tokens"):
             raise load.StreamError("reasoning_unsupported")
-        tpot.record((time.monotonic() - first) / (received - 1), args.p95_tpot_ms)
+        end = time.monotonic()
+        per_token = (end - first) / (received - 1)
+        tpot.record(per_token, args.p95_tpot_ms)
+        if (
+            (first - due) * 1000 <= args.p99_ms
+            and (end - due) * 1000 <= args.p99_latency_ms
+            and per_token * 1000 <= args.p95_tpot_ms
+        ):
+            on_time += 1
         prompt += sent
         output += received
 
-    async def stream(index):
+    async def stream(index, due):
         return await load.attempt(
             client,
             args.model,
-            prompts[index % len(prompts)],
+            prompts[(offset + index) % len(prompts)],
             max_tokens=args.max_tokens,
-            measure=measure,
+            measure=lambda first, usage: measure(due, first, usage),
             timeout=args.timeout,
         )
 
@@ -246,6 +278,9 @@ async def check(args, *, transport=None):
         "max_tokens": args.max_tokens,
         "timeout_seconds": args.timeout,
         "tpot_ms": tpot.percentiles(),
+        "on_time": on_time,
+        "on_time_rps": math.floor(on_time * 1_000_000 / row["elapsed_seconds"])
+        / 1_000_000,
         "output_tokens_per_second": round(output / row["elapsed_seconds"], 2),
         "prompt_tokens": prompt,
         "completion_tokens": output,
@@ -256,10 +291,51 @@ async def check(args, *, transport=None):
     }
 
 
+async def run_plan(args, *, transport=None):
+    """Keep the workload fixed and stop increasing load on the first miss."""
+    if args.rates is None:
+        return await check(args, transport=transport)
+    trial = copy(args)
+    total = sum(args.rates) * args.seconds * args.repeats
+    prompts = read_prompts(args, total)
+    offset = 0
+    runs = []
+    report = {
+        "format": "inferia.load.v1",
+        "deployment_id": str(args.deployment_id),
+        "rates": args.rates,
+        "repeats": args.repeats,
+        "planned_requests": total,
+        "prompt_lines": len(prompts),
+        "runs": runs,
+        "highest_passed_rps": None,
+        "on_time_rps_floor": None,
+        "passed": False,
+    }
+    for rate in args.rates:
+        trial.rps = rate
+        for _ in range(args.repeats):
+            if runs:
+                # The idle check looks back five seconds. Leave the previous
+                # run outside that interval, even with a short reporting delay.
+                await asyncio.sleep(max(0, 6 - args.settle_seconds))
+            row = await check(trial, transport=transport, prompts=prompts, offset=offset)
+            runs.append(row)
+            if not row["passed"]:
+                return report
+            offset += rate * args.seconds
+        report["highest_passed_rps"] = rate
+        report["on_time_rps_floor"] = min(
+            row["on_time_rps"] for row in runs[-args.repeats :]
+        )
+    report["passed"] = True
+    return report
+
+
 def main(argv=None):
     args = parse_args(argv)
     try:
-        report = asyncio.run(check(args))
+        report = asyncio.run(run_plan(args))
     except SiteError as exc:
         report = {"passed": False, "error": str(exc)}
     except (

@@ -64,7 +64,17 @@ Use the customer or partner key with `GET /api/hosted/v1/services`. The response
 
 Direct requests allow 30 seconds for upload and 120 seconds for generation, including video polling. For longer videos, enable [resumable jobs](video-jobs.md). The customer can reconnect and retrieve the file within one hour of submission. Verify that a repeated download settles the price only once.
 
-Set edge timeouts accordingly. Each web process admits eight active service calls by default. Set `INFERIA_HOSTED_SERVICE_CONCURRENCY` from 1 to 64 based on measured memory and upstream capacity. At the limit a new request receives 429 before billing. Size and enforce shared account limits at the edge across all replicas.
+Set edge timeouts accordingly. Each web process admits eight active service calls by default. Set `INFERIA_HOSTED_SERVICE_CONCURRENCY` from 1 to 64 based on measured memory and upstream capacity. At the limit a new request receives 429 before billing.
+
+### Set access and limits
+
+In **Distribution → Distributors**, enter a partner email and select the models in the contract. **All distributor models** includes future listings. Use **Manage → Edit access** to change a key's selection. Rotation keeps the same selection. Removing access blocks new calls and video retrieval. Finish pending jobs first if delivery is required. Never reuse a published ID for a different product.
+
+For a customer or distributor, open **Manage → Open request limit**. Choose a limit based on a [load test](load-testing.md) and the share of capacity you can spare. It applies across all gateways using the same database. A limit of 8 allows eight outstanding requests across all models. The ninth gets HTTP 429 and a retry delay without a charge. Reducing a limit lets existing work finish.
+
+Free calls, unfinished videos and unresolved charges count until settlement or release. Investigate [pending charges](#metering-and-recovery) if slots stay occupied. Keep separate edge limits on requests per minute, upload size and sign-in attempts.
+
+**Upgrade.** Drain traffic, back up the database and run `inferiallm migrate` with the hosted plugin enabled. The new pending-request index scans the request history. Time the migration on a restored copy first. Replace every serving replica before relying on these controls. Older versions ignore them. Existing accounts start without a limit and existing distributors retain all distributor listings. Review both before reopening traffic.
 
 ## Operator grants and distributors
 
@@ -72,7 +82,9 @@ On the private origin, sign in as the configured **local superadmin** at `POST /
 
 | Operation | Method and path | Input or effect |
 | --- | --- | --- |
-| Issue a distributor key | `POST /distributors` | JSON `{"email":"partner@example.com"}`. Store the returned account ID and deliver the one-time key securely. |
+| Issue a distributor key | `POST /distributors` | `{"email":"partner@example.com","model_ids":["support"]}`. Omit `model_ids` for all current and future distributor offers. Store the returned account ID and deliver the one-time key securely. |
+| Change partner access | `PUT /distributors/{account_id}/models` | `{"model_ids":["support","search"]}`. Choose 1–256 distinct published distributor IDs. Send `{"model_ids":null}` for all. Suspend the account to stop access. |
+| Limit simultaneous work | `PUT /accounts/{account_id}/limit` | `{"pending_limit":8}`. Use 1–100,000 or `null` to remove the limit. |
 | Rotate a distributor key | `POST /distributors/{account_id}/keys/rotate` | Immediately replaces the old key for new requests. |
 | Inspect an account | `GET /accounts/{account_id}` | Check the ID, account type, status and balance before applying a grant. |
 | Credit either account type | `POST /credits` | JSON `{"account_id":"<uuid>","amount_micros":25000000,"reference":"order-372"}` grants $25. Reuse the same unique reference on retry. An exact replay returns `credited: false`. Conflicting terms return 409. |
@@ -82,7 +94,7 @@ The distributor key sees only offers marked `distributor: true` and uses the sam
 
 ### OpenRouter handoff
 
-1. Select a funded distributor account. Check its allowed model IDs in the versioned site catalog. All distributors share the distributor offers. Use separate installations for partners with incompatible catalogs.
+1. Select a funded distributor account. Match the approved model IDs and request limit to its contract. Check that a model outside its selection is absent from discovery and returns 404 without a charge. Prices and regions belong to each listing. Use distinct listings when the terms differ.
 2. Confirm that the public gateway permits only the required routes. Using that account’s key, test `GET /api/hosted/v1/models` and both modes of `POST /api/hosted/v1/chat/completions`. Verify pricing per token, regions, supported parameters and final usage. Submit the feed to the [provider schema validator](https://openrouter.ai/docs/guides/providers/integration).
 3. Apply through the [provider program](https://openrouter.ai/providers/apply), arrange monthly invoicing, agree on region and privacy terms, and complete joint testing. Share the dedicated key securely only after agreeing on scope. The platform does not submit an application, send invoices or collect payment.
 4. Download the UTC statement and reconcile each model against the partner’s records. Check pending requests, discounts and rounding before invoicing. The prepaid balance is the internal spending limit for the key. A manual grant increases that limit. It is neither a payment nor revenue.

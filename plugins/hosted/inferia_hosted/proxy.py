@@ -96,12 +96,14 @@ class Catalog:
     """Check one requested model in constant time. Only discovery lists all offers."""
 
     models: dict[str, Offer | ServiceOffer]
-    kind: str
+    key: ledger.AuthorizedKey
 
     def get(self, name: str):
+        if self.key.model_ids is not None and name not in self.key.model_ids:
+            return None
         offer = self.models.get(name)
-        if offer and ((self.kind == "distributor" and offer.distributor)
-                      or (self.kind == "customer" and offer.public)):
+        if offer and ((self.key.kind == "distributor" and offer.distributor)
+                      or (self.key.kind == "customer" and offer.public)):
             return offer
         return None
 
@@ -109,12 +111,11 @@ class Catalog:
         return (offer for name in self.models if (offer := self.get(name)) is not None)
 
 
-async def access(request: Request) -> tuple[UUID, Catalog]:
+async def access(request: Request) -> Catalog:
     auth = request.headers.get("authorization", "").split()
     if len(auth) != 2 or auth[0].lower() != "bearer":
         raise HTTPException(401, "A hosted API key is required")
-    account, kind = await ledger.authorize(auth[1])
-    return account, Catalog(request.app.state.hosted_models, kind)
+    return Catalog(request.app.state.hosted_models, await ledger.authorize(auth[1]))
 
 
 @router.get("/catalog")
@@ -145,13 +146,13 @@ async def catalog(request: Request):
 
 @router.get("/v1/models")
 async def models(request: Request):
-    _, offers = await access(request)
+    offers = await access(request)
     return {"data": [offer.feed() for offer in offers.values() if isinstance(offer, Offer)]}
 
 
 @router.get("/v1/services")
 async def services(request: Request):
-    _, offers = await access(request)
+    offers = await access(request)
     return {"data": [offer.listing() for offer in offers.values() if isinstance(offer, ServiceOffer)]}
 
 
@@ -224,16 +225,17 @@ async def _refund(operation: UUID):
         await ledger.settle(operation, 0, 0, 0)
 
 
-async def _dispatch(client, offer: Offer, kind: str, account: UUID, operation: UUID, payload: dict):
+async def _dispatch(client, offer: Offer, caller: ledger.AuthorizedKey, operation: UUID, payload: dict):
     """One hold and at most one backup, only on a proven local refusal."""
     url = f'http://127.0.0.1:{int(os.getenv("APP_PORT", "8000"))}/inf/v1/chat/completions'
+    account, kind = caller.account_id, caller.kind
     routes = [offer.route(account, kind)]
     backup = offer.fallback
     if backup and backup.allows(kind):
         routes.append((backup.deployment, backup.service_key_env))
 
     limit = offer.charge(offer.max_input_tokens, payload["max_tokens"])
-    await ledger.reserve(account, operation, offer.id, limit)
+    await ledger.reserve(caller, operation, offer.id, limit)
     for index, (deployment, key_env) in enumerate(routes):
         key = os.environ[key_env]
         upstream = client.build_request("POST", url, json={**payload, "model": deployment}, headers={
@@ -270,7 +272,7 @@ async def _dispatch(client, offer: Offer, kind: str, account: UUID, operation: U
 
 @router.post("/v1/chat/completions")
 async def chat(request: Request, http_response: Response):
-    account, offers = await access(request)
+    offers = await access(request)
     data = bytearray()
     async for chunk in request.stream():
         if len(data) + len(chunk) > MAX_BODY_BYTES:
@@ -286,13 +288,13 @@ async def chat(request: Request, http_response: Response):
     limit = body.max_tokens or offer.max_output_tokens
     if limit > offer.max_output_tokens:
         raise HTTPException(400, "Output limit exceeds model allowance")
-    operation = operation_id(request, account)
+    operation = operation_id(request, offers.key.account_id)
     payload = body.model_dump(exclude_none=True, exclude={"stream_options"})
     payload["max_tokens"] = limit
     if body.stream:
         payload["stream_options"] = {"include_usage": True}
     response = await _dispatch(
-        request.app.state.hosted_client, offer, offers.kind, account, operation, payload,
+        request.app.state.hosted_client, offer, offers.key, operation, payload,
     )
     if body.stream:
         return _HostedStream(response, operation, offer, limit)

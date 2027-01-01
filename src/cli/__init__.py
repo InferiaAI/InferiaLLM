@@ -148,9 +148,7 @@ def _set_unified_loopback_env(port: int) -> None:
 
 
 def run_unified_web(queue=None):
-    """Serve the entire web surface (/api gateway, /inf inference, root /v2 OCI
-    mirror, / dashboard SPA) from ONE uvicorn on APP_PORT. Replaces the separate
-    api-gateway(:8000) + inference(:8001) + dashboard(:3001) processes."""
+    """Serve the dashboard, gateway, inference API and OCI mirror on APP_PORT."""
     port = int(os.environ.get("APP_PORT", "8000"))
     # Set inter-service loopback URLs BEFORE importing the configs (read at import).
     _set_unified_loopback_env(port)
@@ -229,79 +227,6 @@ def _orchestration_process_specs(env="production", *, web=False):
 def _unified_process_specs(env="production"):
     return [("unified-web", run_unified_web), *_orchestration_process_specs(env, web=True)]
 
-
-def run_dashboard(queue=None):
-    """
-    Runs the Dashboard on a separate HTTP server (port 3001).
-    """
-    from startup_events import ServiceStarting, ServiceStarted, ServiceFailed
-    import http.server
-    import socketserver
-
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    dashboard_dir = os.path.join(base_dir, "dashboard")
-    port = 3001
-
-    if not os.path.isdir(dashboard_dir):
-        print(f"[Dashboard] Error: Dashboard directory not found at {dashboard_dir}")
-        if queue:
-            queue.put(
-                ServiceFailed("Dashboard", f"Directory not found: {dashboard_dir}")
-            )
-        return
-
-    try:
-        if queue:
-            queue.put(ServiceStarting("Dashboard"))
-        os.chdir(dashboard_dir)
-
-        class SPAHandler(http.server.SimpleHTTPRequestHandler):
-            extensions_map = {
-                **http.server.SimpleHTTPRequestHandler.extensions_map,
-                ".js": "application/javascript",
-                ".mjs": "application/javascript",
-                ".css": "text/css",
-                ".json": "application/json",
-                ".svg": "image/svg+xml",
-                ".woff": "font/woff",
-                ".woff2": "font/woff2",
-            }
-
-            def do_GET(self):
-                """Override to handle SPA routing."""
-                # Get the physical path for the request
-                path = self.translate_path(self.path)
-                
-                # If path doesn't exist, check if we should serve index.html
-                if not os.path.exists(path):
-                    # Only fallback if it's not a request for a static asset (no extension or .html)
-                    _, ext = os.path.splitext(self.path)
-                    if not ext or ext.lower() in [".html", ".htm"]:
-                        self.path = "/index.html"
-                
-                return super().do_GET()
-
-            def log_message(self, format, *args):
-                pass
-
-        with socketserver.TCPServer(("", port), SPAHandler) as httpd:
-            print(f"[Dashboard] Serving at http://localhost:{port}/")
-            if queue:
-                queue.put(ServiceStarted("Dashboard", f"http://localhost:{port}/"))
-            httpd.serve_forever()
-
-    except OSError as e:
-        if "Address already in use" in str(e):
-            print(f"[Dashboard] Port {port} already in use")
-            if queue:
-                queue.put(ServiceFailed("Dashboard", f"Port {port} already in use"))
-        else:
-            if queue:
-                queue.put(ServiceFailed("Dashboard", str(e)))
-    except Exception as e:
-        print(f"[Dashboard] Error: {e}")
-        if queue:
-            queue.put(ServiceFailed("Dashboard", str(e)))
 
 def build_dashboard():
     """Build from the source checkout. Only replace assets after a successful build."""

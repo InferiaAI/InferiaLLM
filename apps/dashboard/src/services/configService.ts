@@ -35,12 +35,6 @@ export interface ProviderConfigResponse {
     hf_token_from_env: boolean;
 }
 
-// Initial state helper
-export const initialProviderConfig: ProvidersConfig = {
-    cloud: { aws: {} },
-    huggingface: { token: "", tokens: [] }
-};
-
 export interface ProviderCredentialResponse {
     provider: string;
     name: string;
@@ -105,14 +99,6 @@ export const ConfigService = {
         return data;
     },
 
-    async updateProviderCredential(
-        provider: string,
-        name: string,
-        updates: { credential_type?: string; value?: string; is_active?: boolean }
-    ): Promise<void> {
-        await api.put(`/management/config/providers/${provider}/credentials/${encodePathName(name)}`, updates);
-    },
-
     async deleteProviderCredential(provider: string, name: string): Promise<void> {
         await api.delete(`/management/config/providers/${provider}/credentials/${encodePathName(name)}`);
     },
@@ -159,10 +145,5 @@ export const ConfigService = {
     async listAwsInstanceTypes(region: string): Promise<AwsInstanceTypesResponse> {
         const { data } = await computeApi.get<AwsInstanceTypesResponse>('/admin/aws/instance-types', { params: { region } });
         return data;
-    },
-
-    async listHfTokenNames(): Promise<string[]> {
-        const { data } = await api.get<{ names: string[] }>('/management/config/providers/huggingface/token-names');
-        return data.names;
     },
 };

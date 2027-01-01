@@ -4,6 +4,7 @@ ComputePoolRepository.ensure_default_pool."""
 from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock
+from uuid import UUID
 
 import pytest
 
@@ -89,6 +90,22 @@ class TestListNodes:
         repo = InventoryRepository(pool)
         rows = await repo.list_nodes(org_id=ORG)
         assert rows == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("selector", [None, {"gpu": "h100"}])
+    async def test_pool_filter_keeps_org_and_lifecycle_scope(self, selector):
+        db, conn = make_db()
+        rows = await InventoryRepository(db).list_nodes(
+            org_id=ORG, pool_id=UUID(POOL), selector=selector
+        )
+        assert rows == []
+        sql, *args = conn.fetch.await_args.args
+        assert "WHERE (p.owner_id = $1 OR p.org_id = $1)" in sql
+        assert "AND i.state IS DISTINCT FROM 'terminated'" in sql
+        assert "AND i.pool_id = $" + ("3" if selector else "2") in sql
+        assert args[0] == ORG and args[-1] == UUID(POOL)
+        if selector:
+            assert "i.labels @> $2::jsonb" in sql
 
     @pytest.mark.asyncio
     async def test_no_selector_excludes_terminated(self):

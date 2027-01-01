@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef, type ReactNode } from "react";
+import { useState, useEffect, useCallback, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { InfoHint } from "@/components/ui/info-hint";
@@ -139,8 +139,6 @@ function PoolDetailContent() {
   const isWorkerPool = usesWorkerRegistration(adapter);
   const existingService = adapter?.capabilities?.features?.existing_endpoint === true;
   const showHardware = !!adapter && !existingService;
-  const [nodes, setNodes] = useState<NodeView[]>([]);
-  const [nodesLoaded, setNodesLoaded] = useState(false);
   const [offset, setOffset] = useState(0);
   const page = usePoolDeployments(user?.org_id, id, offset);
   const deployments = page.isSuccess ? page.data.deployments : [];
@@ -148,9 +146,20 @@ function PoolDetailContent() {
   const [loading, setLoading] = useState(true);
   const [deleting, setDeleting] = useState(false);
 
-  // Tracks whether the last fetchNodes call errored, so we only toast on an
-  // error transition (not on every 15s poll while the backend stays down).
-  const nodesErroredRef = useRef(false);
+  const inventory = useQuery({
+    queryKey: ["pool-nodes", user?.org_id, id],
+    enabled: !!id,
+    queryFn: ({ signal }) => listNodes(id!, signal),
+    retry: false,
+    gcTime: 0,
+    refetchInterval: 15_000,
+  });
+  const nodesLoaded = inventory.isSuccess;
+  const nodes = inventory.data ?? [];
+  useEffect(() => {
+    if (inventory.isError) toast.error("Failed to load nodes");
+  }, [inventory.isError]);
+
   const workerList = useQuery({
     queryKey: ["pool-workers", user?.org_id, id],
     enabled: !!id && isWorkerPool,
@@ -202,30 +211,11 @@ function PoolDetailContent() {
     [id, navigate],
   );
 
-  const fetchNodes = useCallback(() => {
-    if (!id) return;
-    return listNodes().then(allNodes => {
-      setNodes(allNodes.filter((n) => n.pool_id === id));
-      setNodesLoaded(true);
-      nodesErroredRef.current = false;
-    }).catch(() => {
-      setNodesLoaded(false);
-      if (!nodesErroredRef.current) {
-        nodesErroredRef.current = true;
-        toast.error("Failed to load nodes");
-      }
-    });
-  }, [id]);
-
   useEffect(() => {
     void fetchPool();
-    void fetchNodes();
-    const interval = window.setInterval(() => {
-      void fetchPool(true);
-      void fetchNodes();
-    }, 15_000);
+    const interval = window.setInterval(() => void fetchPool(true), 15_000);
     return () => window.clearInterval(interval);
-  }, [fetchPool, fetchNodes]);
+  }, [fetchPool]);
 
   // ---------------------------------------------------------------------------
   // Delete
@@ -379,7 +369,7 @@ function PoolDetailContent() {
           <button
             onClick={() => {
               void fetchPool();
-              void fetchNodes();
+              void inventory.refetch();
               void page.refetch();
               if (isWorkerPool) void workerList.refetch();
               if (catalog.isError) void catalog.refetch();
@@ -476,7 +466,7 @@ function PoolDetailContent() {
               poolId={id ?? ""}
               canDelete={canDelete}
               canShell={canShell}
-              onRefetch={fetchNodes}
+              onRefetch={() => void inventory.refetch()}
             />
           </div>
         )}

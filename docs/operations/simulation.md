@@ -14,7 +14,7 @@ docker run --rm -p 127.0.0.1:58180:58180 ghcr.io/llm-d/llm-d-inference-sim:v1.1.
   --time-to-first-token 20ms --inter-token-latency 5ms
 ```
 
-The measured run used a Go build from [commit ca42870](https://github.com/llm-d/llm-d-inference-sim/tree/ca42870cfe0e0098335f6c809f4dec2f8bce1380) with the HTTP listener restricted to loopback and the same arguments. The container command is an alternative. Confirm `curl --fail http://127.0.0.1:58180/v1/models` lists `lab-model`.
+Confirm `curl --fail http://127.0.0.1:58180/v1/models` lists `lab-model`.
 
 ### Interactive preview
 
@@ -50,7 +50,7 @@ This uses the real control channel, registration, heartbeat and removal. A local
 
 ### Disposable lab
 
-Use Python 3.12 and uv 0.13.8. Put the PostgreSQL server tools (`initdb` and `postgres`) and `redis-server` on your PATH. Run as an unprivileged user in a clean checkout. The measured setup used PostgreSQL 17. In another terminal, from the repository root, run
+Use Python 3.12 and uv 0.13.8. Put the PostgreSQL server tools (`initdb` and `postgres`) and `redis-server` on your PATH. Run as an unprivileged user in a clean checkout. In another terminal, from the repository root, run
 
 ```sh
 uv sync --locked --package inferiallm --package inferia-managed-endpoints
@@ -105,51 +105,22 @@ The standalone `simulator.py --attach` command is for legacy labs without a reci
 
 Use the disposable lab for larger tests. Each phase is requests per second × seconds. The probe schedules arrivals independently of response speed. It measures from scheduled arrival to the first nonempty text token and the last frame. It checks the complete echoed text and `[DONE]`. A missing response, client capacity limit, stream error or missed p99 threshold returns a nonzero exit code. Use `--model` if the deployment name differs. Revoke the key, remove the test deployment and pool, then remove the lab recipe, endpoint entry and test-only loopback permission.
 
-## Current gateway result
+## Test the gateway under load
 
-Two local 0.2.0 development runs used the [llm-d v1.1.0 source](https://github.com/llm-d/llm-d-inference-sim/tree/c94a55a24e1508040f6821ac0d3cd315f1a99b93) with its listener bound to loopback. The simulator, PostgreSQL 17, Redis, gateway and client shared one Mac. Each run used the disposable lab schedule above. The sequence was 20 requests/s for five seconds, 50 for one minute, 100 for two minutes and 50 for 30 seconds.
+With the simulator running and the preview dependencies installed, use a five-second warmup, one minute at 100 requests per second and a five-second recovery.
 
-| Run | Scheduled | Completed | First text p99 at 100/s | End-to-end p99 at 100/s |
-| --- | ---: | ---: | ---: | ---: |
-| Initial | 16,600 | 16,275 | 4,440.06 ms | 4,521.98 ms |
-| Separate process group | 16,600 | 16,600 | 58.50 ms | 107.26 ms |
+```sh
+uv run --no-sync python -u -m scripts.smoke.lab --check-preview \
+  --phases 20x5,100x60,20x5 --p99-ms 1000
+```
 
-The initial run missed 35 sends and reported 290 transport failures. The cause was not isolated. Counts for successful requests matched across logs, daily usage and Redis in both runs. The repeat counted 415,000 tokens. A separate 150-request check passed the native worker handshake against a Docker stub, customer and distributor accounting, controller outage and restore checks.
+Expect 6,200 scheduled requests. Review every phase. A missed send counts as a failure even if all submitted streams complete. Compare scheduled, attempted and successful requests, first text and completion time. Check the recovery phase and the final usage reconciliation. A busy load generator can miss sends. Use a separate client host for a site test.
 
-Use a separate client host and real models for a capacity decision. These short echo responses cannot predict GPU throughput or an uptime guarantee.
-
-### Earlier package checks
-
-Using the installed wheels, run `python -u -m scripts.smoke.lab --preview --phases 20x5,100x60,20x5 --p99-ms 1000` to repeat the distribution build check. The load phase exercises the private gateway. The lab tests customer and distributor calls separately.
-
-| Package run | Scheduled | Completed | First text p99 at 100/s | End-to-end p99 at 100/s |
-| --- | ---: | ---: | ---: | ---: |
-| [Recipe controls](results/recipes.jsonl) | 6,200 | 6,200 | 49.79 ms | 98.18 ms |
-| [Distribution, missed send](results/distribution-missed-slot.jsonl) | 6,200 | 6,199 | 52.74 ms | 102.78 ms |
-| [Distribution, repeat](results/distribution.jsonl) | 6,200 | 6,200 | 50.56 ms | 98.05 ms |
-| [0.2.0b1, missed sends](results/beta-missed-slots.jsonl) | 6,200 | 6,195 | 61.63 ms | 108.93 ms |
-| [0.2.0b1, repeat](results/beta-repeat.jsonl) | 6,200 | 6,200 | 56.19 ms | 103.42 ms |
-
-The generator missed one scheduled send during the distribution test and five during the first beta test. All submitted streams completed. Logs, daily usage and Redis agreed on 6,199 requests and 154,975 tokens for the first miss and 6,195 requests and 154,875 tokens for the second. Both repeats used the original schedule and threshold. Each store recorded 6,200 requests and 155,000 tokens on each repeat.
-
-The beta tests used the wheels built from `ae635e60` and `--check-preview` to stop after the recovery checks. During the first run, the generator fell 23.64 ms behind a 10 ms request interval. Run the load generator on a separate host before making capacity commitments.
-
-### Batched writer baseline
-
-The [batched writer run](results/batched.jsonl) used the locked core, managed endpoint plugin and batched writers. The simulator, one web process, one controller, PostgreSQL 17, Redis and one load generator shared a macOS arm64 host. The probe sent small unique prompts with a maximum of 32 output tokens and checked the full echoed text. It scheduled 8,100 streams with no missing arrivals or failed responses. PostgreSQL logs, daily usage and Redis each recorded 8,100 requests and 202,500 tokens.
-
-| Phase | Offered requests/s | Duration | Successful streams | First text p50 / p95 / p99 | End-to-end p99 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Warmup | 20 | 5 s | 100 / 100 | 23.58 / 44.10 / 228.61 ms | 275.46 ms |
-| Steady | 50 | 30 s | 1,500 / 1,500 | 23.01 / 24.10 / 28.42 ms | 74.50 ms |
-| Burst | 100 | 60 s | 6,000 / 6,000 | 22.46 / 24.93 / 53.06 ms | 102.78 ms |
-| Recovery | 50 | 10 s | 500 / 500 | 23.33 / 25.12 / 28.80 ms | 75.26 ms |
-
-To repeat this exact schedule, use `uv run --no-sync python -u -m scripts.smoke.lab --phases 20x5,50x30,100x60,50x10 --p99-ms 500` after setting up the disposable lab. The [scheduled smoke workflow](../../.github/workflows/simulation.yml) uses a shorter schedule on a shared runner. It checks connectivity and arithmetic. Use dedicated infrastructure for performance measurements.
+Save results with the tested build, model, host configuration and request mix. Short echo responses exercise the gateway. Measure the real model separately before quoting capacity.
 
 ## Measure the daily usage writer independently
 
-The [writer regression test](../../src/tests/api_gateway/test_local_accounting.py) submitted **1,000,000 synthetic events for the same key, date and model** on this host. At 64 events per batch the writer issued 15,625 transactions in 23.905 seconds. PostgreSQL returned exactly one million requests, three billion input tokens and one billion output tokens. The test also verified that different dates, keys and models produce separate rows.
+The [writer regression test](../../src/tests/api_gateway/test_local_accounting.py) checks that repeated usage for one key, date and model totals correctly and that other keys, dates and models stay separate.
 
 To repeat it, use the [test database setup](../../CONTRIBUTING.md#run-database-tests) and run
 
@@ -158,36 +129,7 @@ INFERIA_TEST_USAGE_EVENTS=1000000 python -m pytest -q -s \
   src/tests/api_gateway/test_local_accounting.py::test_usage_batch_roundtrip
 ```
 
-The test uses one connection and a temporary PostgreSQL table. It omits the gateway, authentication, GPU serving, Redis, log storage and credit ledger. Temporary tables also avoid the durability costs of production tables. Use this number to check grouping and arithmetic. It cannot predict the throughput of the installation.
-
-## Earlier gateway measurements
-
-The following runs preceded the batched writer and updated load driver. They show the effect of sharing local resources. The current probe also counts missed scheduling slots as failures and limits memory used for timing samples.
-
-With the updated Python lock and an [isolated process group](results/locked-isolated.jsonl), the gateway completed 16,600 of 16,600 streams including warmup. Usage matched across three stores at 415,000 tokens. At 100 requests/s for two minutes the p99 first text was 42.80 ms. When [the backend regression suite ran on the same machine](results/locked-shared-host.jsonl), the equivalent burst lost 24 of 12,000 connections. The p99 scheduling delay on the client alone was 2,177 ms. The next 1,500 streams completed. These runs used different disposable databases and the same simulator.
-
-### Initial baseline
-
-One macOS arm64 host ran the load generator, Python 3.12 unified app, PostgreSQL 17, Redis and simulator. The test used one deployment, one private key, short unique prompts, a maximum of 32 output tokens and up to 256 outstanding requests. The simulator used 128 sequence slots, a target first-token delay of 20 ms and 5 ms between tokens. The 500 ms p99 limit was a lab check.
-
-| Phase | Offered requests/s | Duration | Successful streams | First text p50 / p95 / p99 | End-to-end p99 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Steady | 50 | 60 s | 3,000 / 3,000 | 22.75 / 24.36 / 33.13 ms | 81.09 ms |
-| Burst | 100 | 120 s | 12,000 / 12,000 | 22.13 / 23.99 / 46.65 ms | 91.73 ms |
-| Recovery | 50 | 30 s | 1,500 / 1,500 | 22.79 / 24.12 / 30.31 ms | 75.99 ms |
-
-[Raw phase results](results/single-server.jsonl). The busiest phase completed 99.95 requests/s with 30 outstanding at peak. Across all three phases the increments in PostgreSQL request logs, daily usage and Redis counters agreed at **16,500 requests and 412,500 tokens**. These are core usage counters. The hosted ledger was checked separately with engine-reported counts.
-
-### Failure evidence
-
-- With five simulator slots a preliminary run flattened near 76 requests/s. A 150 requests/s four-second burst returned 72 stream errors in 600 attempts. The next 75 requests succeeded. The simulator's own concurrency setting materially changes the result.
-- With 128 slots and multiple test processes sharing PostgreSQL, [a ten-minute phase](results/shared-postgres.jsonl) completed all 30,000 requests. Its p99 first text rose to 1,053 ms. The next 6,000-request burst lost 58 client connections. All 1,000 recovery requests succeeded. Redis usage undercounted by 3,017 requests.
-- [A second shared run](results/shared-postgres-retry.jsonl) used HTTP connection reuse and a bounded wait for Redis. It lost 147 of 15,000 requests. Redis counted all 14,853 completions. PostgreSQL reported connection exhaustion and recorded 14,521 usage increments and 14,291 request logs. Database exhaustion explains the missing writes. The client connection errors were not isolated to a single cause.
-- The passing run above used one installation with a smaller bounded database pool. Both topology and configuration changed. The ten-minute phase and multi-instance failure case still need to be repeated on dedicated infrastructure before setting a capacity claim.
-
-### Commercial and worker checks
-
-Customer and distributor credentials both reached the simulator through the hosted API. Each account received a single credit after an identical grant was submitted twice. Two responses per account, one streamed, cost 18 microdollars in total and left no hold. Repeated request IDs returned 409. An empty balance returned 402. Rotating the customer key invalidated the old key. The worker protocol exercise registered a simulated host after submitting a deployment, received a load command over WebSocket, acknowledged it and observed `RUNNING`. The second host hit the one-node limit. This exercise did not launch a GPU container.
+The test uses one connection and a temporary PostgreSQL table. It omits the gateway, authentication, GPU serving, Redis, log storage and credit ledger. Temporary tables also avoid the durability costs of production tables. Measure customer traffic through the gateway separately.
 
 ## Before promising capacity
 

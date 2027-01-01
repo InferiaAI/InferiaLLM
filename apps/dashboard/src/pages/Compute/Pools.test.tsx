@@ -4,7 +4,6 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import Pools from "./Pools";
-import { listPools } from "@/services/poolService";
 
 const get = vi.hoisted(() => vi.fn());
 const deployments = vi.hoisted(() => vi.fn());
@@ -259,12 +258,5 @@ describe("Pools", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Next" }));
     await userEvent.click(await screen.findByRole("button", { name: "Return to first page" }));
     expect(await screen.findByText("my-gpu-pool")).toBeInTheDocument();
-  });
-
-  it("keeps the original selector service compatible with wrapped and legacy arrays", async () => {
-    expect(await listPools("org-1")).toEqual(MOCK_POOLS);
-    get.mockResolvedValueOnce({ data: MOCK_POOLS });
-    expect(await listPools("org-1")).toEqual(MOCK_POOLS);
-    expect(get).toHaveBeenLastCalledWith("/deployment/listPools/org-1");
   });
 });

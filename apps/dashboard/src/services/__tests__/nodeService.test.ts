@@ -1,9 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { deleteNode } from "../nodeService";
+import { deleteNode, listNodes } from "../nodeService";
 
+const get = vi.fn();
 const deleteMock = vi.fn();
 vi.mock("@/lib/api", () => ({
   computeApi: {
+    get: (...args: unknown[]) => get(...args),
     delete: (path: string) => deleteMock(path),
   },
 }));
@@ -48,4 +50,16 @@ describe("nodeService.deleteNode", () => {
     );
     await expect(deleteNode("missing")).rejects.toThrow("not found");
   });
+});
+
+it("requests one pool and filters replies from an older controller", async () => {
+  const { signal } = new AbortController();
+  get.mockResolvedValueOnce({ data: { nodes: [{ pool_id: "ours" }, { pool_id: "other" }] } });
+  expect(await listNodes("ours", signal)).toEqual([{ pool_id: "ours" }]);
+  expect(get).toHaveBeenCalledWith("/nodes/", { params: { pool_id: "ours" }, signal });
+});
+
+it("distinguishes a broken inventory response from an empty pool", async () => {
+  get.mockResolvedValueOnce({ data: {} });
+  await expect(listNodes("ours", new AbortController().signal)).rejects.toThrow("Invalid node inventory");
 });

@@ -5,9 +5,8 @@ knows about available worker nodes. Uses STRICT_DNS clusters with embedded
 load_assignment, so all endpoint data is included in CDS.
 
 Subscribes to ``xds:node:state_changed`` Redis events for near-instant
-updates, with a periodic DB refresh as fallback. The primary data source
-is ``InventoryRepository.list_xds_nodes()`` which returns nodes from
-the ``compute_inventory`` table.
+updates, with a periodic DB refresh as fallback. InventoryRepository.get_ready_nodes()
+selects workers with recent heartbeats and active deployments.
 """
 
 from __future__ import annotations
@@ -114,16 +113,6 @@ def _build_cluster(cluster_name: str, members: list[dict], engine: str | None = 
             ],
         },
     }
-
-
-async def _load_nodes() -> list[dict]:
-    """Fetch all active nodes from the inventory repo.
-
-    Returns entries with keys: id, advertise_url, pool_id, engine, healthy.
-    """
-    if _deps.inventory_repo is None:
-        return []
-    return await _deps.inventory_repo.list_xds_nodes()
 
 
 async def load_ready_nodes() -> list[dict]:

@@ -1,6 +1,8 @@
 """Offline checks against actual SDK objects and the shipping manifests."""
+import asyncio
 import json
 from pathlib import Path
+import threading
 from unittest.mock import AsyncMock
 
 import pytest
@@ -323,6 +325,7 @@ async def test_placement_and_parallelism(adapter, monkeypatch, tmp_path):
     spec = _scaled_object_of(adapter)["spec"]
     workload = _workload_of(adapter).spec
     assert workload.replicas == spec["minReplicaCount"] == 2
+    assert workload.pod_management_policy == "Parallel"
     assert spec["maxReplicaCount"] == 5
     behavior = spec["advanced"]["horizontalPodAutoscalerConfig"]["behavior"]
     assert behavior["scaleDown"]["stabilizationWindowSeconds"] == 240
@@ -478,6 +481,73 @@ async def test_incomplete_provisioning_rolls_back_workload_and_volume(adapter, f
     adapter.core.delete_collection_namespaced_persistent_volume_claim.assert_called_once_with(
         namespace="default", label_selector=f"inferia-instance={name}",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", ["workload", "scaler"])
+async def test_cancelled_create_can_finish_after_the_service_is_gone(adapter, step):
+    """Cancel the controller while its Kubernetes SDK thread is still creating."""
+    submitted, completed = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    accepted = []
+
+    def slow_create(**kwargs):
+        loop.call_soon_threadsafe(submitted.set)
+        if release.wait(5):
+            accepted.append(kwargs["body"])
+        loop.call_soon_threadsafe(completed.set)
+
+    create = (
+        adapter.apps.create_namespaced_stateful_set
+        if step == "workload" else adapter.custom.create_namespaced_custom_object
+    )
+    create.side_effect = slow_create
+    task = asyncio.create_task(deploy(adapter))
+    try:
+        await asyncio.wait_for(submitted.wait(), 3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        name = _workload_of(adapter).metadata.name
+        adapter.core.delete_namespaced_service.assert_called_once_with(name=name, namespace="default")
+        assert not accepted
+    finally:
+        release.set()
+    await asyncio.wait_for(completed.wait(), 3)
+    with client.ApiClient() as sdk:
+        late = sdk.sanitize_for_serialization(accepted[0])
+    # A new Service with the same name must not keep this late object alive.
+    assert late["metadata"]["ownerReferences"] == [{
+        "apiVersion": "v1", "kind": "Service", "name": name, "uid": "service-uid",
+    }]
+
+
+@pytest.mark.asyncio
+async def test_lost_workload_response_retains_caches_only_until_deletion(adapter):
+    adapter.apps.create_namespaced_stateful_set.side_effect = TimeoutError("lost response")
+    with pytest.raises(TimeoutError):
+        await deploy(adapter)
+    workload = _workload_of(adapter)
+    adapter.core.delete_namespaced_service.assert_called_once_with(
+        name=workload.metadata.name, namespace="default",
+    )
+    assert workload.metadata.owner_references[0].uid == "service-uid"
+    assert workload.spec.volume_claim_templates
+    policy = workload.spec.persistent_volume_claim_retention_policy
+    assert policy.when_scaled == "Retain"
+    assert policy.when_deleted == "Delete"
+
+
+@pytest.mark.asyncio
+async def test_missing_service_uid_aborts_before_workload_creation(adapter):
+    adapter.core.create_namespaced_service.return_value.metadata.uid = None
+    with pytest.raises(RuntimeError, match="UID"):
+        await deploy(adapter)
+    adapter.core.delete_namespaced_service.assert_called_once()
+    adapter.core.create_namespaced_secret.assert_not_called()
+    adapter.apps.create_namespaced_stateful_set.assert_not_called()
+    adapter.custom.create_namespaced_custom_object.assert_not_called()
 
 
 @pytest.mark.asyncio

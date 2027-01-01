@@ -184,11 +184,14 @@ def _engine_demand_query(name: str, namespace: str) -> str:
         f"max by (pod, engine) (vllm:num_requests_{state}{{{labels}}})"
         for state in ("running", "waiting")
     )
-    # Summing first masks a missing gauge on one replica. An empty result
-    # signals a scaler error instead of letting partial demand cause scale-in.
+    # A failed scrape can drop both gauges, so compare against discovered
+    # pods as well as checking each engine's pair. One healthy scrape per
+    # pod suffices. KEDA treats empty demand as an error, not an idle fleet.
+    scraped = f"max by (pod) (up{{{labels}}})"
     return (
         f"sum({running} + {waiting}) unless on () "
-        f"(({running} unless {waiting}) or ({waiting} unless {running}))"
+        f"(({running} unless {waiting}) or ({waiting} unless {running}) "
+        f"or ({scraped} == 0) or ({scraped} unless on (pod) {running}))"
     )
 
 
@@ -924,6 +927,13 @@ class KubernetesAdapter(ProviderAdapter):
                     spec=pod,
                 ),
                 volume_claim_templates=claim_templates,
+                # Reuse caches on scale-in. Also collect claims if an
+                # interrupted create races the explicit rollback sweep.
+                persistent_volume_claim_retention_policy=(
+                    client.V1StatefulSetPersistentVolumeClaimRetentionPolicy(
+                        when_scaled="Retain", when_deleted="Delete",
+                    ) if claim_templates else None
+                ),
                 # The default waits for each ordinal in turn, which here
                 # would serialise one model load per replica.
                 pod_management_policy="Parallel",
@@ -963,12 +973,18 @@ class KubernetesAdapter(ProviderAdapter):
 
         secret_created = False
         try:
+            # Cancelling _run_sync cannot stop an in-flight API write. Attach
+            # dependents to this exact Service so Kubernetes can collect even
+            # a late create after rollback, without deleting by name on conflict.
+            if not created.metadata.uid:
+                raise RuntimeError("Kubernetes Service creation returned no UID")
+            owner = client.V1OwnerReference(
+                api_version="v1", kind="Service", name=pod_name, uid=created.metadata.uid,
+            )
+            workload.metadata.owner_references = [owner]
+            if scaled_object:
+                scaled_object["metadata"]["ownerReferences"] = [owner]
             if env_values:
-                # The Service owns the Secret so Kubernetes also garbage
-                # collects it on out-of-band Service deletion.
-                owner = client.V1OwnerReference(
-                    api_version="v1", kind="Service", name=pod_name, uid=created.metadata.uid,
-                )
                 secret = client.V1Secret(
                     metadata=client.V1ObjectMeta(
                         name=secret_name, labels=labels, owner_references=[owner],

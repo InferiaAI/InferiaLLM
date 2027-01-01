@@ -114,15 +114,16 @@ async def test_customer_history_is_bounded_private_and_distinguishes_holds(clien
 
     customer, other = await signup(), await signup()
     account_id = UUID(customer["account_id"])
+    key = await ledger.authorize(customer["api_key"])
     requests = [uuid4() for _ in range(12)]
     for amount, request_id in enumerate(requests, 1):
         await ledger.grant(account_id, amount, f"internal-{uuid4()}", "private-operator")
-        await ledger.reserve(account_id, request_id, "lab-model", 1)
+        await ledger.reserve(key, request_id, "lab-model", 1)
         if request_id != requests[-1]:
             await ledger.settle(request_id, 1, 3, 5, operator_id="private-operator", reason="private-note")
     other_id = UUID(other["account_id"])
     await ledger.grant(other_id, 9999, f"internal-{uuid4()}", "private-operator")
-    await ledger.reserve(other_id, uuid4(), "private-model", 2)
+    await ledger.reserve(await ledger.authorize(other["api_key"]), uuid4(), "private-model", 2)
 
     response = await client.get("account", headers=auth(customer["session_token"]))
     assert response.status_code == 200
@@ -154,7 +155,8 @@ async def test_distributor_admin_boundary_and_idempotent_topups(client):
     account_id = data["account_id"]
     assert data["kind"] == "distributor"
     assert "session_token" not in data
-    assert await ledger.authorize(data["api_key"]) == (UUID(account_id), "distributor")
+    key = await ledger.authorize(data["api_key"])
+    assert (key.account_id, key.kind, key.model_ids) == (UUID(account_id), "distributor", None)
     rotated = await client.post(f"admin/distributors/{account_id}/keys/rotate", headers=admin)
     assert rotated.status_code == 200
     assert (await client.get("v1/models", headers=auth(data["api_key"]))).status_code == 401
@@ -176,9 +178,10 @@ async def test_racing_spends_and_retry_settlement_preserve_balance(client):
     customer = (await client.post("signup", json=creds)).json()
     account = UUID(customer["account_id"])
     await ledger.grant(account, 100, uuid4().hex, "operator")
+    key = await ledger.authorize(customer["api_key"])
     operations = [uuid4() for _ in range(20)]
     results = await asyncio.gather(
-        *(ledger.reserve(account, op, "lab-model", 30) for op in operations),
+        *(ledger.reserve(key, op, "lab-model", 30) for op in operations),
         return_exceptions=True,
     )
     admitted = [op for op, result in zip(operations, results) if result is None]
@@ -186,7 +189,7 @@ async def test_racing_spends_and_retry_settlement_preserve_balance(client):
     assert all(isinstance(exc, HTTPException) and exc.status_code == 402 for exc in results if exc)
     first, second, third = admitted
     with pytest.raises(HTTPException) as duplicate:
-        await ledger.reserve(account, first, "lab-model", 1)
+        await ledger.reserve(key, first, "lab-model", 1)
     assert duplicate.value.status_code == 409
     with pytest.raises(HTTPException) as over:
         await ledger.settle(first, 31, 10, 2)
@@ -510,11 +513,12 @@ async def test_reports_and_statement_count_once_and_never_expose_secrets(client)
 
     before = await summary()
     await ledger.grant(account, 1000, str(uuid4()), "operator")
+    key = await ledger.authorize(partner["api_key"])
     first, second, third = uuid4(), uuid4(), uuid4()
     for rid in [first, second, third]:
-        await ledger.reserve(account, rid, "lab-model", 200)
+        await ledger.reserve(key, rid, "lab-model", 200)
     with pytest.raises(HTTPException):
-        await ledger.reserve(account, uuid4(), "lab-model", 800)
+        await ledger.reserve(key, uuid4(), "lab-model", 800)
     await asyncio.gather(*(ledger.settle(first, 15, 10, 5) for _ in range(4)))
     await ledger.settle(second, 0, 0, 0)
     after = await summary()

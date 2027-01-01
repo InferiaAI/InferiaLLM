@@ -1,19 +1,27 @@
-# InferiaLLM documentation
+# Run InferiaLLM
 
-Start with the [32-GPU walkthrough](operations/fleet.md) if Kubernetes manages your servers. For dedicated Linux machines, [install a worker](../apps/worker/README.md) on each host. If your model already has an API, [connect the endpoint](operations/enterprise.md#3-connect-capacity-once).
+Start with a [local preview](operations/simulation.md#interactive-preview) or the [first site visit](operations/acceptance.md). See [how requests reach a GPU](architecture.md) and [who manages each step](product/requirements.md).
 
-| Task | Read |
+## Connect your hardware
+
+| Your setup | Start here |
 | --- | --- |
-| Evaluate the product | [Requirements and roles](product/requirements.md) · [Release checks](operations/verification.md) |
-| Walk through the product locally | [Preview without a GPU](operations/simulation.md#interactive-preview) |
-| Run a data center fleet | [NVIDIA fleet](operations/fleet.md) · [AMD Instinct fleet](operations/amd.md) |
-| Serve Qwen4 on one H200 | [Start the model, connect it and send a request](operations/qwen4.md) · [Operate the example](operations/containers.md#qwen4-on-a-single-host) |
-| Bring a site online | [First visit](operations/acceptance.md) · [Site check](operations/site.md) · [Enterprise setup](operations/enterprise.md) · [Architecture](architecture.md) · [Scaling](operations/platform.md) · [Access](operations/auth.md) |
-| Install and configure | [Compose](operations/containers.md) · [Kubernetes](operations/control-plane.md) · [Compute adapters](../src/orchestration/ADAPTERS.md) · [Operator API](../src/orchestration/API.md) |
-| Publish a recipe | [Approval and rollout](operations/recipes.md) · [Measure performance](operations/tuning.md) · [Multi-model](operations/multi-model.md) |
-| Serve models | [Model and file support](operations/model-support.md) · [OCR and search](operations/documents.md) · [Workers](../apps/worker/README.md) · [vLLM on Kubernetes](operations/kubernetes.md) · [Routing](operations/gateway-routing.md) |
-| Plan and test capacity | [Capacity and break-even costs](operations/capacity.md) · [Load testing](operations/load-testing.md) |
-| Sell inference | [Customer and distributor accounts](operations/distribution.md) · [Move traffic gradually or set a backup](operations/rollouts.md) · [Resumable video](operations/video-jobs.md) |
-| Manage risk and changes | [Controls and evidence](operations/security.md) · [Upgrade and rollback](operations/platform.md#upgrade-and-rollback) · [Security reports](../SECURITY.md) |
+| Kubernetes | [32 NVIDIA GPUs](operations/fleet.md) · [AMD Instinct](operations/amd.md) · [Cluster settings](operations/kubernetes.md) |
+| Dedicated servers | [Install the worker](../apps/worker/README.md) · [Qwen4 on one H200](operations/qwen4.md) |
+| A model already serving requests | [Connect its private endpoint](operations/enterprise.md#3-connect-capacity-once) |
 
-For background on older installations, see the [archived design notes](https://github.com/InferiaAI/InferiaLLM/tree/2f04b5801a49dd88e1d2488cadadf46b1040a7ab/docs).
+## Launch a service
+
+1. [Install with Compose](operations/containers.md) or [deploy on Kubernetes](operations/control-plane.md). Set up [enterprise access](operations/enterprise.md) and [sign-in](operations/auth.md).
+2. Check [supported models](operations/model-support.md), [approve a recipe](operations/recipes.md) and [test its answers](operations/quality.md). For specialized tasks see [OCR and search](operations/documents.md) or [multi-model inference](operations/multi-model.md).
+3. [Measure throughput](operations/load-testing.md), [tune the model](operations/tuning.md) and [plan capacity and costs](operations/capacity.md).
+4. [Give teams, customers or distributors access](operations/distribution.md). [Move traffic gradually](operations/rollouts.md) and [recover interrupted video jobs](operations/video-jobs.md).
+
+## Operate the site
+
+| Task | Guides |
+| --- | --- |
+| Scale and route requests | [Scaling](operations/platform.md) · [Routing](operations/gateway-routing.md) |
+| Check a release or installation | [Release checks](operations/verification.md) · [Site checks](operations/site.md) · [Upgrades and rollback](operations/platform.md#upgrade-and-rollback) |
+| Protect customer data | [Controls and evidence](operations/security.md) · [Report a security issue](../SECURITY.md) |
+| Automate deployments | [Operator API](../src/orchestration/API.md) · [Compute adapters](../src/orchestration/ADAPTERS.md) |

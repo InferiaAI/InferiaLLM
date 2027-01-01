@@ -5,7 +5,7 @@ Use two running deployments and one published name. Customers keep their model I
 ## Before you move traffic
 
 1. Keep the existing deployment warm. Approve and launch the new one separately. Provision a distinct serving key bound to each deployment. Check that both are in the published location and have the same context limit, pricing terms, privacy controls and streaming behavior.
-2. Test both keys privately. Compare answers on a reviewed set of prompts, including long inputs, refusals and tool boundaries. Verify the engine bills the same token units. [Measure both recipes](tuning.md) against your traffic and latency targets. Reserve enough capacity for rollback.
+2. Test both keys privately. [Check for changed answers](quality.md) with the same cases on both deployments. Review long inputs, refusals and tool boundaries separately. Verify the engine bills the same token units. [Measure both recipes](tuning.md) against your traffic and latency targets. Reserve enough capacity for rollback.
 3. Open **Usage → Compare deployments**. Select two deployments of the same type. Choose the same time window, then check the request count, errors, time to first token, generation speed and missed targets. Missing samples tell you nothing about quality. The report covers all traffic to those deployments, including private tests.
 
 ## Send a small group first

@@ -45,13 +45,13 @@ type Runtime struct {
 }
 
 type deployment struct {
-	cancelRecovery context.CancelFunc
-	pinDigest      string
-	containerID    string
-	hostPort       int
-	endpointURL    string
-	state          State
-	plan           recipes.Plan
+	cancelStartup context.CancelFunc
+	pinDigest     string
+	containerID   string
+	hostPort      int
+	endpointURL   string
+	state         State
+	plan          recipes.Plan
 
 	// prog buffers lifecycle/pull-progress lines surfaced as logs before the
 	// container exists. Always non-nil for a registered deployment.
@@ -211,6 +211,13 @@ func (r *Runtime) LoadModel(ctx context.Context, deploymentID string, plan recip
 		return &LoadResult{EndpointURL: r.EndpointURL(deploymentID)}, nil
 	}
 
+	ctx, finish := r.startupContext(ctx, d)
+	defer finish()
+	if err := ctx.Err(); err != nil {
+		r.drop(deploymentID)
+		return nil, err
+	}
+
 	// Allocate host port. Use the recipe's HostPort if provided; otherwise the allocator.
 	hostPort := plan.HostPort
 	if hostPort == 0 {
@@ -298,13 +305,9 @@ func (r *Runtime) LoadModel(ctx context.Context, deploymentID string, plan recip
 	r.setState(deploymentID, StateStarting)
 	d.prog.append("Starting container…")
 	if err := r.cfg.Docker.Start(ctx, cid); err != nil {
-		cctx, ccancel := cleanupCtx()
-		_ = r.cfg.Docker.Remove(cctx, cid)
-		ccancel()
 		d.prog.append("Failed: start: " + err.Error())
 		d.prog.markFailed()
-		r.setState(deploymentID, StateFailed)
-		r.drop(deploymentID)
+		r.abortStartup(deploymentID, cid, false)
 		return nil, fmt.Errorf("start: %w", err)
 	}
 	// Container is up — hand off log following to real container logs.
@@ -314,22 +317,15 @@ func (r *Runtime) LoadModel(ctx context.Context, deploymentID string, plan recip
 	endpoint := r.modelEndpoint(plan)
 	probeURL := endpoint + plan.ReadyPath
 	if !r.waitReady(ctx, probeURL, r.readinessTimeout(plan)) {
-		cctx, ccancel := cleanupCtx()
-		_ = r.cfg.Docker.Stop(cctx, cid, 5)
-		_ = r.cfg.Docker.Remove(cctx, cid)
-		ccancel()
-		r.setState(deploymentID, StateFailed)
-		r.drop(deploymentID)
+		r.abortStartup(deploymentID, cid, true)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		return nil, errors.New("readiness probe timed out")
 	}
 
 	if err := ollamaPullIfNeeded(ctx, plan, endpoint, r.cfg.PullTimeout); err != nil {
-		cctx, ccancel := cleanupCtx()
-		_ = r.cfg.Docker.Stop(cctx, cid, 5)
-		_ = r.cfg.Docker.Remove(cctx, cid)
-		ccancel()
-		r.setState(deploymentID, StateFailed)
-		r.drop(deploymentID)
+		r.abortStartup(deploymentID, cid, true)
 		return nil, fmt.Errorf("ollama pull-after-ready: %w", err)
 	}
 
@@ -361,12 +357,31 @@ func (r *Runtime) UnloadModel(ctx context.Context, deploymentID string) error {
 	return r.unload(ctx, deploymentID, d)
 }
 
+// Caller holds d.init until finish. Register under r.mu so a withdrawal
+// can interrupt a pull or readiness wait before unload acquires d.init.
+func (r *Runtime) startupContext(parent context.Context, d *deployment) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	r.mu.Lock()
+	if d.state == StateStopping {
+		cancel()
+	} else {
+		d.cancelStartup = cancel
+	}
+	r.mu.Unlock()
+	return ctx, func() {
+		cancel()
+		r.mu.Lock()
+		d.cancelStartup = nil
+		r.mu.Unlock()
+	}
+}
+
 // Caller holds r.mu. Once withdrawn, an old probe or load completion
 // cannot publish this generation again while Docker is stopping it.
 func (d *deployment) beginStop() {
 	d.state = StateStopping
-	if d.cancelRecovery != nil {
-		d.cancelRecovery()
+	if d.cancelStartup != nil {
+		d.cancelStartup()
 	}
 }
 
@@ -394,6 +409,21 @@ func (r *Runtime) unload(ctx context.Context, deploymentID string, d *deployment
 	}
 	r.drop(deploymentID)
 	return nil
+}
+
+func (r *Runtime) abortStartup(id, cid string, started bool) {
+	ctx, cancel := cleanupCtx()
+	defer cancel()
+	if started {
+		_ = r.cfg.Docker.Stop(ctx, cid, 5)
+	}
+	if err := r.cfg.Docker.Remove(ctx, cid); err != nil && r.StatusOf(id) == StateStopping {
+		// Leave the container and port with the waiting unload. It will
+		// retry removal and report any persistent failure to the controller.
+		return
+	}
+	r.setState(id, StateFailed)
+	r.drop(id)
 }
 
 // cleanupCtx returns a short-lived context for best-effort teardown (Stop /

@@ -1,10 +1,4 @@
-"""
-/v1/nodes/* — the node-centric API surface.
-
-The pool concept is hidden from this layer; every node implicitly lives in
-the caller's organization's __default__ pool (resolved lazily via
-ComputePoolRepository.ensure_default_pool).
-"""
+"""Node management and inventory across the caller's compute pools."""
 
 from __future__ import annotations
 
@@ -260,13 +254,16 @@ def _parse_selector(raw: str | None) -> dict[str, str] | None:
 @router.get("/", response_model=ListResponse)
 async def list_nodes(
     labels: str | None = Query(default=None, description="key=value,key=value (AND)"),
+    pool_id: uuid.UUID | None = Query(default=None, description="Limit results to one compute pool"),
     x_organization_id: str | None = Header(default=None, alias="X-Organization-ID"),
     authorization: str | None = Header(default=None),
     _granted: bool = Depends(_need_perm("deployment:list")),
 ):
     org_id = _org_id_from_headers(authorization, x_organization_id)
     selector = _parse_selector(labels)
-    rows = await _deps.inventory_repo.list_nodes(org_id=org_id, selector=selector)
+    rows = await _deps.inventory_repo.list_nodes(
+        org_id=org_id, selector=selector, pool_id=pool_id
+    )
     return ListResponse(nodes=[_to_view(r) for r in rows])
 
 

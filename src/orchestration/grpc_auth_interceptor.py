@@ -62,15 +62,4 @@ def _abort_handler(code, details):
     async def _unary_unary(request, context):
         await context.abort(code, details)
 
-    async def _unary_stream(request, context):
-        await context.abort(code, details)
-
-    async def _stream_unary(request_iterator, context):
-        await context.abort(code, details)
-
-    async def _stream_stream(request_iterator, context):
-        await context.abort(code, details)
-
-    return grpc.unary_unary_rpc_method_handler(
-        _unary_unary,
-    )
+    return grpc.unary_unary_rpc_method_handler(_unary_unary)

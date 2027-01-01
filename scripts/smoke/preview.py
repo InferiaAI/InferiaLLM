@@ -382,8 +382,10 @@ def launch(path, env, cli, opts, *, expected, keep_open, services=()):
             )
             check_voice(client, origin, primary)
             from scripts.smoke.fixed_services import check_services
+            from scripts.smoke.distribution import verify_partner_models
 
             check_services(client, origin, customer, partner)
+            verify_partner_models(client)
             return
         # Only this disposable test account keeps a local software authenticator.
         code = path / "code.py"

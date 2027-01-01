@@ -340,7 +340,7 @@ describe("PoolDetail", () => {
     renderPoolDetail();
     await waitForPoolLoad();
 
-    // Switch to Nodes tab
+    expect(nodeService.listNodes).toHaveBeenCalledWith("pool-123", expect.any(AbortSignal));
     await user.click(screen.getByRole("button", { name: "Nodes" }));
 
     // Node name link should be present

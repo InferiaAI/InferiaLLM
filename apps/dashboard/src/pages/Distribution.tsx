@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Copy, ExternalLink, RefreshCw } from "lucide-react";
 import api from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { AccessSummary, DistributorAccess, type ModelAccess } from "@/components/distribution/DistributorAccess";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
@@ -14,6 +15,7 @@ type Invitations = { invitations: { email: string; token: string; expires_at: st
 type Account = {
   account_id: string; email: string; kind: Kind; active: boolean; key_prefix: string;
   available_micros: string; total_spent_micros: string; total_requests: string;
+  model_ids: ModelAccess; pending_limit: number | null;
 };
 type Report = {
   days: number; public_origin: string | null;
@@ -23,7 +25,7 @@ type Report = {
     refunded: number; prompt_tokens: number; completion_tokens: number;
   }[];
 };
-type IssuedKey = { account_id: string; email: string; api_key: string };
+type IssuedKey = { account_id: string; email: string; api_key: string; model_ids: ModelAccess };
 
 const admin = "/hosted/admin";
 const tabs = ["Access", "Distributors", "Traffic & charges"] as const;
@@ -59,7 +61,7 @@ function useAction() {
   const lock = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  async function run(action: () => Promise<void>, message: string, conflict?: string) {
+  async function run(action: () => Promise<void>, message: string, hints: Record<number, string> = {}) {
     if (lock.current) return;
     lock.current = true;
     setBusy(true);
@@ -68,13 +70,13 @@ function useAction() {
       await action();
     } catch (err) {
       const code = status(err);
-      setError(code === 409 && conflict ? conflict : code === 403 ? "Local superadmin access is required." : message);
+      setError(code === 403 ? "Local superadmin access is required." : hints[code ?? 0] ?? message);
     } finally {
       lock.current = false;
       setBusy(false);
     }
   }
-  return { run, busy, error };
+  return { run, busy, error, clearError: () => setError("") };
 }
 
 function LoadError({ retry }: { retry: () => void }) {
@@ -174,10 +176,10 @@ function Traffic({ report, changeDays, refresh }: { report: Report; changeDays: 
   </section>;
 }
 
-function ListedModels({ report, kind }: { report: Report; kind: Kind }) {
-  const models = report.models.filter(model => kind === "customer" ? model.public : model.distributor);
+function CustomerModels({ report }: { report: Report }) {
+  const models = report.models.filter(model => model.public);
   return <p className="break-words text-sm leading-6">
-    <span className="mr-2 text-muted-foreground">{kind === "customer" ? "Customer models" : "Distributor models"}</span>
+    <span className="mr-2 text-muted-foreground">Customer models</span>
     {models.length ? models.map(m => m.id).join(", ") : "None enabled in the model catalog"}
   </p>;
 }
@@ -187,7 +189,7 @@ function PartnerGuide({ report }: { report: Report }) {
   const base = origin + "/api/hosted/v1";
   return <section className={section}>
     <h2 className={heading}>Connect to OpenRouter</h2>
-    <ListedModels report={report} kind="distributor" />
+    <p className={note}>Use the distributor’s key to check its listings. Only models enabled for that account appear.</p>
     {origin ? <dl>{[
       ["Public origin", origin], ["Base URL", base], ["Models · GET", base + "/models"],
       ["Chat · POST", base + "/chat/completions"], ["Services · GET", base + "/services"],
@@ -236,7 +238,7 @@ function Access({ report }: { report: Report }) {
         {origin ? "Open customer portal" : "Open local portal"} <ExternalLink size={13} />
       </a>}
     </div>
-    <ListedModels report={report} kind="customer" />
+    <CustomerModels report={report} />
     {settings.loading ? <p role="status">Loading signup settings…</p> :
       !current || !["closed", "invite", "public"].includes(current) ? <LoadError retry={settings.refresh} /> :
         <div className="space-y-3">
@@ -293,7 +295,9 @@ function Access({ report }: { report: Report }) {
                   setCodes(data);
                   setText("");
                   settings.refresh();
-                }, "Could not generate codes. Check the email addresses and try again.", "Signup changed. Refresh the page before generating codes.")}>
+                }, "Could not generate codes. Check the email addresses and try again.", {
+                  409: "Signup changed. Refresh the page before generating codes.",
+                })}>
                 Generate codes{emails.length ? " (" + emails.length + ")" : ""}
               </Button>
             </div>
@@ -341,19 +345,73 @@ function Statement({ account }: { account: Account }) {
   </div>;
 }
 
-function ManageAccount({ account, refresh, issued }: {
-  account: Account; refresh: (message: string) => void; issued: (key: IssuedKey) => void;
+function RequestLimit({ account, busy, save }: {
+  account: Account; busy: boolean; save: (limit: number | null) => void;
+}) {
+  const current = account.pending_limit;
+  const [text, setText] = useState(current?.toString() ?? "");
+  const valid = /^[1-9]\d{0,5}$/.test(text) && Number(text) <= 100000;
+  const disabled = busy || !valid || Number(text) === current;
+  return <details className="space-y-2">
+    <summary className="cursor-pointer font-medium">Open request limit · {current?.toLocaleString("en-US") ?? "None"}</summary>
+    <p className={note}>Counts open requests across all gateways, including unfinished videos and pending charges.
+      At the limit, new requests are rejected. Existing work can finish.</p>
+    <form className="flex flex-wrap items-end gap-3" onSubmit={event => {
+      event.preventDefault();
+      if (!disabled) save(Number(text));
+    }}>
+      <label className="grid gap-1">Maximum open requests
+        <Input inputMode="numeric" value={text} disabled={busy} onChange={event => setText(event.target.value)}
+          placeholder="1 to 100,000" aria-invalid={!!text && !valid} />
+      </label>
+      <Button disabled={disabled}>Save limit</Button>
+      {current !== null && <Button type="button" variant="outline" disabled={busy} onClick={() => {
+        if (window.confirm("Remove the open request limit for " + account.email + "?")) save(null);
+      }}>Remove limit</Button>}
+    </form>
+    {text && !valid && <p role="alert">Enter a whole number from 1 to 100,000.</p>}
+  </details>;
+}
+
+function ManageAccount({ account, models, refresh, issued }: {
+  account: Account; models: string[]; refresh: (message: string) => void; issued: (key: IssuedKey) => void;
 }) {
   const [amount, setAmount] = useState("");
   const [reference, setReference] = useState("");
+  const [editing, setEditing] = useState(false);
   const action = useAction();
   const id = encodeURIComponent(account.account_id);
   const partner = account.kind === "distributor";
   const micros = parseAmount(amount);
   const validRef = /^[a-zA-Z0-9_.:/-]{1,128}$/.test(reference);
+  if (editing) return <div className="space-y-3 border-l-2 pl-4">
+    <DistributorAccess models={models} busy={action.busy}
+      edit={{ email: account.email, ids: account.model_ids, cancel: () => { action.clearError(); setEditing(false); } }}
+      submit={(_, model_ids) => void action.run(async () => {
+        await api.put(admin + "/distributors/" + id + "/models", { model_ids });
+        refresh("Model access updated for " + account.email + ".");
+      }, "Could not confirm access. Refresh and check this account.", {
+        422: "Check the selected models. Reload to see the latest list.",
+      })}
+    />
+    {action.error && <p role="alert">{action.error}</p>}
+  </div>;
   return <div className="space-y-4 border-l-2 pl-4">
     <div><span className="text-muted-foreground">Account ID</span><CopyValue label="account ID" value={account.account_id} /></div>
     {account.active && <>
+      {partner && <div className="flex flex-wrap items-center gap-2">
+        <AccessSummary ids={account.model_ids} />
+        {account.model_ids !== undefined && <Button variant="outline" size="sm" disabled={action.busy}
+          onClick={() => { action.clearError(); setEditing(true); }}>Edit access</Button>}
+      </div>}
+      {account.pending_limit !== undefined && <RequestLimit account={account} busy={action.busy}
+        save={pending_limit => void action.run(async () => {
+          await api.put(admin + "/accounts/" + id + "/limit", { pending_limit });
+          refresh((pending_limit === null ? "Limit removed for " : "Limit updated for ") + account.email + ".");
+        }, "Could not confirm the request limit. Refresh and check this account.", {
+          404: "This account is inactive or unavailable. Refresh the page.",
+          422: "Enter a whole number from 1 to 100,000.",
+        })} />}
       <form className="space-y-2" onSubmit={event => {
         event.preventDefault();
         if (!micros || !validRef || !window.confirm("Add " + money(String(micros)) + " in credit to " + account.email + "?")) return;
@@ -362,7 +420,9 @@ function ManageAccount({ account, refresh, issued }: {
             account_id: account.account_id, amount_micros: micros, reference,
           });
           refresh(data.credited ? "Credit added." : "Already credited. No additional credit was applied.");
-        }, "Could not confirm the credit. Retry with the same amount and reference.", "Reference already used with different details.");
+        }, "Could not confirm the credit. Retry with the same amount and reference.", {
+          409: "Reference already used with different details.",
+        });
       }}>
         <div className="flex flex-wrap items-end gap-3">
           <label className="grid gap-1">Amount (USD)
@@ -381,8 +441,8 @@ function ManageAccount({ account, refresh, issued }: {
         {partner && <Button variant="outline" disabled={action.busy} onClick={() => {
           if (!window.confirm("Replace the key for " + account.email + "? The old key will stop working immediately.")) return;
           void action.run(async () => {
-            const { data } = await api.post<{ api_key: string }>(admin + "/distributors/" + id + "/keys/rotate");
-            issued({ email: account.email, account_id: account.account_id, api_key: data.api_key });
+            const { data } = await api.post<Pick<IssuedKey, "api_key" | "model_ids">>(admin + "/distributors/" + id + "/keys/rotate");
+            issued({ email: account.email, account_id: account.account_id, api_key: data.api_key, model_ids: data.model_ids });
           }, "Could not confirm rotation. Check the current key prefix before retrying.");
         }}>Rotate key</Button>}
         <Button variant="outline" disabled={action.busy} onClick={() => {
@@ -399,12 +459,11 @@ function ManageAccount({ account, refresh, issued }: {
   </div>;
 }
 
-function Directory({ kind }: { kind: Kind }) {
+function Directory({ kind, models = [] }: { kind: Kind; models?: string[] }) {
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState({ q: "", offset: 0 });
   const [selected, select] = useState("");
   const [message, setMessage] = useState("");
-  const [email, setEmail] = useState("");
   const [key, setKey] = useState<IssuedKey>();
   const issue = useAction();
   const { offset, q } = filter;
@@ -419,7 +478,6 @@ function Directory({ kind }: { kind: Kind }) {
   }
   function issued(value: IssuedKey) {
     setKey(value);
-    setEmail("");
     refresh("");
   }
   function page(offset: number, query = q) {
@@ -431,29 +489,23 @@ function Directory({ kind }: { kind: Kind }) {
     <h2 className={heading}>{kind === "customer" ? "Customer accounts" : "Distributor accounts"}</h2>
     {kind === "distributor" && (key ? <div className="space-y-2 border p-4">
       <h3 className="break-all font-semibold">Key for {key.email}</h3>
+      <AccessSummary ids={key.model_ids} />
       <p>Save this key now. You cannot retrieve it after leaving this section. Share it privately.</p>
       <CopyValue label="distributor key" value={key.api_key} />
       <span className="text-muted-foreground">Account ID</span><CopyValue label="account ID" value={key.account_id} />
       <Button variant="outline" onClick={() => setKey(undefined)}>Done</Button>
-    </div> : <form className="space-y-2" onSubmit={event => {
-      event.preventDefault();
-      if (!email.trim()) return;
-      void issue.run(async () => {
-        const { data } = await api.post<IssuedKey>(admin + "/distributors", { email: email.trim() });
+    </div> : <div hidden={!!selected}>
+      <DistributorAccess models={models} busy={issue.busy} submit={(email, model_ids) => void issue.run(async () => {
+        const { data } = await api.post<IssuedKey>(admin + "/distributors", model_ids === null ? { email } : { email, model_ids });
         issued(data);
         setSearch("");
         page(0, "");
-      }, "Could not confirm key creation. Check the account list before retrying.", "Email already registered. Find the account below.");
-    }}>
-      <div className="flex flex-wrap items-end gap-3">
-        <label className="grid w-full max-w-sm gap-1">Distributor email
-          <Input type="email" required value={email} autoComplete="off" disabled={issue.busy} onChange={event => setEmail(event.target.value)} />
-        </label>
-        <Button disabled={!email.trim() || issue.busy}>Issue key</Button>
-      </div>
-      <p className={note}>Each distributor gets a separate key and starts with zero credit. No email is sent.</p>
+      }, "Could not confirm key creation. Check the account list before retrying.", {
+        409: "Email already registered. Find the account below.",
+        422: "Check the email and selected models. Reload to see the latest list.",
+      })} />
       {issue.error && <p role="alert">{issue.error}</p>}
-    </form>)}
+    </div>)}
     {message && <p role="status">{message}</p>}
     <form className="flex max-w-sm gap-2" onSubmit={event => {
       event.preventDefault();
@@ -467,18 +519,18 @@ function Directory({ kind }: { kind: Kind }) {
       !Array.isArray(data?.accounts) || !Number.isSafeInteger(data.total) ? <LoadError retry={directory.refresh} /> : <>
         <ul className="divide-y border-y">
           {data.accounts.map(account => <li key={account.account_id} className="space-y-3 py-4">
-            <div className="grid grid-cols-2 items-center gap-3 md:grid-cols-[2fr_1fr_1fr_auto]">
-              <div className="min-w-0 break-all"><p className="font-medium">{account.email}</p>
+            <div className="grid grid-cols-2 items-center gap-3 [overflow-wrap:anywhere] sm:grid-cols-[2fr_1fr_1fr_auto]">
+              <div className="col-span-2 min-w-0 sm:col-span-1"><p className="font-medium">{account.email}</p>
                 <span className="text-xs text-muted-foreground">{account.active ? "Key " + account.key_prefix + "…" : "Suspended"}</span>
               </div>
               <div className="tabular-nums"><p className="text-xs text-muted-foreground">Available</p>{money(account.available_micros)}</div>
               <div className="tabular-nums"><p className="text-xs text-muted-foreground">Total charges</p>{money(account.total_spent_micros)}</div>
-              <Button variant="outline" disabled={!!key || issue.busy} aria-expanded={selected === account.account_id}
+              <Button className="col-span-2 sm:col-span-1" variant="outline" disabled={!!key || issue.busy} aria-expanded={selected === account.account_id}
                 onClick={() => { select(selected === account.account_id ? "" : account.account_id); setMessage(""); }}>
                 {selected === account.account_id ? "Close" : "Manage"}
               </Button>
             </div>
-            {!key && selected === account.account_id && <ManageAccount account={account} refresh={refresh} issued={issued} />}
+            {!key && selected === account.account_id && <ManageAccount account={account} models={models} refresh={refresh} issued={issued} />}
           </li>)}
         </ul>
         {!data.accounts.length && <p className={note}>{q ? "No matching accounts." : "No accounts yet."}</p>}
@@ -512,7 +564,10 @@ export default function Distribution() {
               onClick={() => setTab(item)}>{item}</button>)}
           </div>
           {tab === "Access" && <><Access report={data} /><Directory kind="customer" /></>}
-          {tab === "Distributors" && <><Directory kind="distributor" /><PartnerGuide report={data} /></>}
+          {tab === "Distributors" && <>
+            <Directory kind="distributor" models={data.models.filter(model => model.distributor).map(model => model.id)} />
+            <PartnerGuide report={data} />
+          </>}
           {tab === "Traffic & charges" && <Traffic report={data} changeDays={setDays} refresh={report.refresh} />}
         </div>}
   </div>;
