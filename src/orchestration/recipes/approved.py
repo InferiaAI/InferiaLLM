@@ -101,6 +101,7 @@ class ApprovedRecipe(BaseModel):
     model_type: Literal[
         "inference",
         "embedding",
+        "rerank",
         "image_generation",
         "video_generation",
         "audio_generation",

@@ -2,7 +2,7 @@
   <img src="./apps/dashboard/public/logo.svg" width="246" alt="InferiaLLM">
 </p>
 
-InferiaLLM helps data centers and GPU clouds run inference on their own hardware. Run [chat, speech, image and video models](docs/operations/model-support.md) behind one API. Serve internal teams, sell access to customers or supply third-party routers.
+InferiaLLM helps data centers and GPU clouds run inference on their own hardware. Use one API for [chat, speech, images and video](docs/operations/model-support.md), [document OCR and search](docs/operations/documents.md). Serve internal teams, sell access to customers or supply third-party routers.
 
 <p align="center">
   <a href="./docs/operations/simulation.md#interactive-preview">Try without GPUs</a> &nbsp;·&nbsp;

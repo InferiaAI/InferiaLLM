@@ -652,6 +652,73 @@ async def test_fixed_price_service_admission_scope_and_refunds(client, gateway, 
 
 
 @pytest.mark.asyncio
+async def test_document_services_charge_only_complete_unique_results(client, gateway, monkeypatch):
+    import base64
+
+    from inferia_hosted.offer import ServiceOffer
+    from scripts.smoke.fixed_services import PNG
+
+    scope = dict(region="lab", country_code="US", service_key_env="INFERIA_SERVING_LAB_KEY",
+                 public=True, distributor=False)
+    gateway.state.hosted_models.update(
+        scan=ServiceOffer(id="scan", name="Scan", task="ocr", max_page_tokens=128, request_micros=19, **scope),
+        rank=ServiceOffer(id="rank", name="Rank", task="rerank", max_documents=2,
+                          max_characters=12, request_micros=23, **scope),
+    )
+    customer = (await client.post("signup", json={**identity(), "password": "consumer-test-passphrase"})).json()
+    account = UUID(customer["account_id"])
+    headers = auth(customer["api_key"])
+    partner = (await client.post("admin/distributors", json=identity(), headers=auth("operator"))).json()
+    await ledger.grant(account, 100, uuid4().hex, "operator")
+
+    page = {"data": {"model": "scan"}, "files": {"file": ("page.png", base64.b64decode(PNG), "image/png")}}
+    search = {"model": "rank", "query": "price", "documents": ["first", "second"]}
+    calls = []
+
+    async def engine(request):
+        assert request.url.host == "127.0.0.1" and request.headers["authorization"] == "Bearer test-service-key"
+        data = json.loads(request.content)
+        calls.append(data["model"])
+        first = calls.count(data["model"]) == 1
+        if data["model"] == "scan":
+            assert request.url.path == "/inf/v1/ocr"
+            assert data == {"model": "scan", "image": "data:image/png;base64," + PNG, "max_tokens": 128}
+            result = {"text": "Total 15", "truncated": first}
+        else:
+            assert request.url.path == "/inf/v1/rerank" and data == {**search, "top_n": 2}
+            result = {"results": [{"index": 0, "relevance_score": -1, "document": "private"},
+                                  {"index": 0 if first else 1, "relevance_score": 2}]}
+        return httpx.Response(200, json={**result, "model": "internal", "trace": "private"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(engine)) as fake:
+        monkeypatch.setattr(gateway.state, "hosted_client", fake)
+        corrupt = {**page, "files": {"file": ("page.png", b"broken", "image/png")}}
+        assert (await client.post("v1/ocr", **corrupt, headers=headers)).status_code == 400
+        for invalid in ({"documents": ["a", "b", "c"]}, {"query": "x" * 13}, {"top_n": 3}):
+            assert (await client.post("v1/rerank", json={**search, **invalid}, headers=headers)).status_code == 400
+        assert not calls
+        for path, options, failure, charge, expected in (
+            ("v1/ocr", page, 422, 19, {"model": "scan", "text": "Total 15", "truncated": False}),
+            ("v1/rerank", {"json": search}, 502, 23, {"model": "rank", "results": [
+                {"index": 1, "relevance_score": 2}, {"index": 0, "relevance_score": -1}]}),
+        ):
+            assert (await client.post(path, **options, headers=auth(partner["api_key"]))).status_code == 404
+            rejected = await client.post(path, **options, headers=headers)
+            assert rejected.status_code == failure and "private" not in rejected.text
+            once = {**headers, "Idempotency-Key": path}
+            response = await client.post(path, **options, headers=once)
+            assert response.json() == expected and response.headers["X-Hosted-Charge-Micros"] == str(charge)
+            assert (await client.post(path, **options, headers=once)).status_code == 409
+    assert calls == ["scan", "scan", "rank", "rank"]
+    state = (await client.get("account", headers=auth(customer["session_token"]))).json()
+    assert (state["available_micros"], state["held_micros"], state["total_spent_micros"]) == (58, 0, 42)
+    charges = await ledger.pool().fetch(
+        "SELECT charge_micros FROM inferia_hosted.requests WHERE account_id=$1 ORDER BY charge_micros", account
+    )
+    assert [row["charge_micros"] for row in charges] == [0, 0, 19, 23]
+
+
+@pytest.mark.asyncio
 async def test_video_polls_only_its_own_job_and_accepts_no_remote_urls(client, gateway, monkeypatch):
     from scripts.smoke.fixed_services import MP4
     from inferia_hosted.offer import ServiceOffer

@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from starlette.datastructures import UploadFile
 
+from common.documents import validate_ranking
 from common.media import pcm_wave, validate_image, validate_mp4
 
 from . import ledger
@@ -22,7 +23,8 @@ from .proxy import access, operation_id
 
 router = APIRouter(prefix="/hosted", dependencies=[Depends(no_store)])
 MAX_UPLOAD = 8 * 1024 * 1024
-MAX_RESULT = {"video": 16 << 20, "image": 8 << 20, "speech": 8 << 20,
+MAX_RESULT = {"ocr": 256 << 10, "rerank": 64 << 10,
+              "video": 16 << 20, "image": 8 << 20, "speech": 8 << 20,
               "embedding": 1 << 20, "transcription": 256 << 10}
 
 
@@ -49,7 +51,12 @@ async def _recording(audio, seconds):
         raise HTTPException(400, f"Expected 16-bit PCM WAV up to {seconds} seconds") from None
 
 
-async def _transcription(request, offers):
+def _page(data: bytes) -> str:
+    mime = validate_image(data)
+    return f"data:{mime};base64," + base64.b64encode(data).decode("ascii")
+
+
+async def _upload(request, offers, task):
     # Bound the entire multipart envelope, even when there is no Content-Length.
     raw = await _body(request, MAX_UPLOAD)
 
@@ -60,31 +67,59 @@ async def _transcription(request, offers):
     async with limited.form(max_files=1, max_fields=1, max_part_size=1024) as form:
         upload = form.get("file")
         if set(form) != {"file", "model"} or not isinstance(upload, UploadFile):
-            raise HTTPException(400, "Send a model and a WAV file")
-        offer = _service(offers, form.get("model"), "transcription")
+            raise HTTPException(400, "Send a model and one file")
+        offer = _service(offers, form.get("model"), task)
+        if task == "ocr":
+            try:
+                image = await anyio.to_thread.run_sync(_page, await upload.read())
+            except ValueError:
+                raise HTTPException(400, "Use a PNG or JPEG up to 4096 pixels per side") from None
+            return offer, {"json": {"model": offer.id, "image": image, "max_tokens": offer.max_page_tokens}}
         audio = await _recording(await upload.read(), offer.seconds)
     return offer, {"data": {"model": offer.id}, "files": {"file": ("audio.wav", audio, "audio/wav")}}
 
 
+def _valid_text(value, limit):
+    return (isinstance(value, str) and 0 < len(value) <= limit and value.strip()
+            and not re.search(r"[\ud800-\udfff]", value))
+
+
+def _search(data, offers):
+    if (not isinstance(data, dict) or not {"model", "query", "documents"} <= data.keys()
+            or data.keys() - {"model", "query", "documents", "top_n"}):
+        raise HTTPException(400, "Send model, query, documents and optionally top_n")
+    offer = _service(offers, data["model"], "rerank")
+    documents = data["documents"]
+    if not isinstance(documents, list) or not 1 <= len(documents) <= offer.max_documents:
+        raise HTTPException(400, f"Send 1 to {offer.max_documents} documents")
+    if not all(_valid_text(text, offer.max_characters) for text in [data["query"], *documents]):
+        raise HTTPException(400, f"Each input must have 1 to {offer.max_characters} characters")
+    count = data.setdefault("top_n", len(documents))
+    if type(count) is not int or not 1 <= count <= len(documents):
+        raise HTTPException(400, "Choose top_n between 1 and the document count")
+    return offer, {"json": data}
+
+
 async def _prepare(request, offers, task):
     media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
-    if task == "transcription":
+    if task in ("transcription", "ocr"):
         if media_type != "multipart/form-data":
             raise HTTPException(415, "Use a multipart upload")
-        return await _transcription(request, offers)
+        return await _upload(request, offers, task)
     if media_type != "application/json":
         raise HTTPException(415, "Use application/json")
     try:
-        data = json.loads(await _body(request, 32 << 10))
+        data = json.loads(await _body(request, (1 << 20) if task == "rerank" else (32 << 10)))
     except (ValueError, RecursionError):
         raise HTTPException(400, "Invalid JSON") from None
+    if task == "rerank":
+        return _search(data, offers)
     field = "prompt" if task in {"image", "video"} else "input"
     if not isinstance(data, dict) or set(data) != {"model", field}:
         raise HTTPException(400, f"Send only model and {field}")
     offer = _service(offers, data["model"], task)
     value = data[field]
-    if (not isinstance(value, str) or not value.strip() or len(value) > offer.max_characters
-            or re.search(r"[\ud800-\udfff]", value)):
+    if not _valid_text(value, offer.max_characters):
         raise HTTPException(400, f"Send 1 to {offer.max_characters} characters")
     if task == "speech":
         data.update(voice=offer.voice, response_format="wav")
@@ -117,11 +152,21 @@ async def _read(client, method, url, offer, headers, **options):
         return payload
 
 
-def _output(offer, result):
+def _output(offer, result, options):
     # Construct a new response. Never return provider credentials, metadata,
     # arbitrary links, or a service's untrusted content type to portal clients.
     if offer.task == "speech":
         return result
+    if offer.task == "ocr":
+        if result.get("truncated") is True:
+            raise HTTPException(422, "Page exceeds the output limit. Split it into smaller sections.")
+        if result.get("truncated") is not False or not _valid_text(result.get("text"), 16384):
+            raise ValueError("Incomplete page")
+        return JSONResponse({"model": offer.id, "text": result["text"], "truncated": False})
+    if offer.task == "rerank":
+        sent = options["json"]
+        ranked = validate_ranking(result.get("results"), len(sent["documents"]), sent["top_n"])
+        return JSONResponse({"model": offer.id, "results": ranked})
     if offer.task == "transcription":
         text = result.get("text")
         if not isinstance(text, str):
@@ -175,7 +220,7 @@ async def _generate(client, offer, options, operation):
             await anyio.sleep(2)
             result = await _read(client, "GET", base + "/v1/videos/" + job, offer, headers,
                                  params={"model": offer.id})
-    return await anyio.to_thread.run_sync(_output, offer, result)
+    return await anyio.to_thread.run_sync(_output, offer, result, options)
 
 
 async def _run(request, task):

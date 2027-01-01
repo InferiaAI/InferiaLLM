@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, patch, MagicMock
 from orchestration.models.model_deployment.preflight import (
     check_model_accessibility,
     check_model_format,
+    reranker_error,
     check_ollama_model_exists,
     check_vram_fit,
     check_pipeline_compatibility,
@@ -53,6 +54,12 @@ async def test_model_format_rejects_another_commit():
     ("vllm", "inference", "automatic-speech-recognition", False),
     ("vllm", "embedding", "feature-extraction", True),
     ("vllm", "embedding", "text-generation", False),
+    ("vllm", "rerank", "text-classification", True),
+    ("vllm", "rerank", "text-ranking", True),
+    ("vllm", "rerank", "text-generation", False),
+    ("vllm", "rerank", "feature-extraction", False),
+    ("vllm", "inference", "text-classification", False),
+    ("infinity", "rerank", "text-classification", False),
     ("vllm", "audio_generation", "automatic-speech-recognition", True),
     ("vllm", "audio_generation", "text-to-speech", False),
     ("vllm", "image_generation", "text-to-image", False),
@@ -148,6 +155,53 @@ def _mock_get_client(status_code=200, json_data=None, side_effect=None):
     client_instance.__aenter__ = AsyncMock(return_value=client_instance)
     client_instance.__aexit__ = AsyncMock(return_value=False)
     return client_instance
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changes, allowed", [
+    ({"num_labels": 1}, True),
+    ({"id2label": {"0": "score"}}, True),
+    ({"num_labels": 2}, False),
+    ({"id2label": {"0": "a", "1": "b"}, "num_labels": 1}, False),
+    ({"num_labels": True}, False),
+    ({"architectures": ["Qwen3ForCausalLM"], "num_labels": 1}, False),
+    ({}, False),
+])
+async def test_rerank_requires_one_score_from_a_cross_encoder(changes, allowed):
+    config = {"architectures": ["XLMRobertaForSequenceClassification"], **changes}
+    client = _mock_get_client(json_data=config)
+    pin = "a" * 40
+    with patch("orchestration.models.model_deployment.preflight.httpx.AsyncClient", return_value=client):
+        error = await reranker_error("org/model", "secret", revision=pin)
+    assert (error is None) is allowed
+    client.get.assert_awaited_once_with(
+        f"https://huggingface.co/org/model/resolve/{pin}/config.json",
+        headers={"Authorization": "Bearer secret"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_offline_rerank_checks_the_exact_revision_without_network(tmp_path, monkeypatch):
+    from orchestration.models.model_cache import deps
+    from orchestration.models.model_cache.paths import CachePaths
+    from orchestration.models.model_deployment import deployment_server as ds
+
+    paths = CachePaths(str(tmp_path))
+    monkeypatch.setattr(deps, "egress_allowed", lambda: False)
+    monkeypatch.setattr(deps, "get", {"paths": paths}.get)
+    pin = "a" * 40
+    snapshot = paths.hf_dir("org/model", pin)
+    snapshot.mkdir(parents=True)
+    request = ds.PreflightRequest(model_id="org/model", model_type="rerank", engine="vllm", revision=pin)
+    with patch("orchestration.models.model_deployment.preflight.httpx.AsyncClient") as network:
+        assert not (await ds.deployment_preflight(request)).ready
+        config = snapshot / "config.json"
+        config.write_text('{"architectures":["BertForSequenceClassification"], "num_labels":1}')
+        assert (await ds.deployment_preflight(request)).ready
+        assert await reranker_error("org/model", revision="b" * 40)
+        config.write_text('{"architectures":["BertForSequenceClassification"], "num_labels":3}')
+        assert not (await ds.deployment_preflight(request)).ready
+        network.assert_not_called()
 
 
 class TestCheckModelFormat:

@@ -3,4 +3,5 @@ endpoints:
   rack-1:
     organization: replace-with-organization-id
     model: lab-model
+    model_type: inference  # Match the approved recipe. Also accepts embedding or rerank.
     origin: http://127.0.0.1:58180

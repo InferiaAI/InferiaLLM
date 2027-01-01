@@ -310,6 +310,48 @@ async def _media_json(request: Request, limit: int = MAX_MEDIA_JSON_BYTES) -> di
     return body
 
 
+@app.post("/v1/ocr")
+async def ocr(
+    request: Request,
+    response: Response,
+    background_tasks: BackgroundTasks,
+    authorization: str = Header(None),
+    sandbox: str = Header(None, alias="x-sandbox"),
+):
+    """Read text from one inline PNG or JPEG with a vision chat model."""
+    response.headers["Cache-Control"] = "no-store"
+    is_sandbox = sandbox.lower() == "true" if sandbox else False
+    api_key = extract_api_key(authorization, is_sandbox)
+    return await OrchestrationService.handle_ocr(
+        api_key=api_key,
+        body=await _media_json(request, 12 << 20),
+        background_tasks=background_tasks,
+        ip_address=extract_client_ip(request),
+        sandbox=is_sandbox,
+    )
+
+
+@app.post("/v1/rerank")
+async def rerank(
+    request: Request,
+    response: Response,
+    background_tasks: BackgroundTasks,
+    authorization: str = Header(None),
+    sandbox: str = Header(None, alias="x-sandbox"),
+):
+    """Rank text documents by relevance to a query. Results use zero-based indices."""
+    response.headers["Cache-Control"] = "no-store"
+    is_sandbox = sandbox.lower() == "true" if sandbox else False
+    api_key = extract_api_key(authorization, is_sandbox)
+    return await OrchestrationService.handle_rerank(
+        api_key=api_key,
+        body=await _media_json(request, 2 << 20),
+        background_tasks=background_tasks,
+        ip_address=extract_client_ip(request),
+        sandbox=is_sandbox,
+    )
+
+
 @app.post("/v1/audio/transcriptions")
 async def create_transcription(
     request: Request,

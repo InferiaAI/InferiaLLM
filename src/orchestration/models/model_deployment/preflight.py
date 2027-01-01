@@ -1,5 +1,7 @@
 """Pre-deployment gatekeeping checks."""
 
+import asyncio
+import json
 import logging
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -65,6 +67,11 @@ async def fetch_native_max_len(
     crashes during model load). Returns None on any failure (gated / missing /
     parse error); callers then let the engine derive the context itself.
     """
+    config = await _fetch_model_config(model_id, hf_token, revision=revision)
+    return _native_context_from_config(config)
+
+
+async def _fetch_model_config(model_id: str, hf_token: str | None, *, revision: str | None):
     if not cache_deps.egress_allowed():
         return None
     ref = "main" if revision is None else validate_hf_revision(revision)
@@ -76,9 +83,51 @@ async def fetch_native_max_len(
         async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
             resp = await client.get(url, headers=headers)
             if resp.status_code == 200:
-                return _native_context_from_config(resp.json())
+                config = resp.json()
+                return config if isinstance(config, dict) else None
     except Exception as e:
-        logger.warning("Failed to fetch native context for %s: %s", model_id, e)
+        logger.warning("Failed to fetch model configuration for %s: %s", model_id, e)
+    return None
+
+
+def _cached_model_config(model_id: str, revision: str | None) -> dict | None:
+    paths = cache_deps.get("paths")
+    if paths is None:
+        return None
+    try:
+        path = (paths.hf_dir(model_id, revision or "main") / "config.json").resolve()
+        if not path.is_relative_to(paths.root) or not path.is_file() or path.stat().st_size > 1 << 20:
+            return None
+        config = json.loads(path.read_bytes())
+        return config if isinstance(config, dict) else None
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+async def reranker_error(
+    model_id: str, hf_token: str | None = None, *, revision: str | None = None,
+) -> str | None:
+    """A classification tag alone does not distinguish a reranker from a sentiment model."""
+    if cache_deps.egress_allowed():
+        config = await _fetch_model_config(model_id, hf_token, revision=revision)
+    else:
+        config = await asyncio.to_thread(_cached_model_config, model_id, revision)
+    if not config:
+        return "Cannot verify the reranker. Check access to the model's config.json."
+    architectures = config.get("architectures")
+    if not isinstance(architectures, list) or not any(
+        isinstance(name, str) and name.endswith("ForSequenceClassification")
+        for name in architectures
+    ):
+        return "Choose a cross-encoder with a sequence classification head."
+    labels = config.get("num_labels")
+    mappings = [config[key] for key in ("id2label", "label2id") if key in config]
+    if (
+        (labels is None and not mappings)
+        or (labels is not None and (type(labels) is not int or labels != 1))
+        or any(not isinstance(mapping, dict) or len(mapping) != 1 for mapping in mappings)
+    ):
+        return "Choose a reranker that outputs one relevance score per document."
     return None
 
 # Engines that require config.json (transformers-based)
@@ -466,6 +515,7 @@ def check_pipeline_compatibility(
         "sentence-similarity": "embeddings",
         "automatic-speech-recognition": "speech transcription",
         "text-to-speech": "speech synthesis",
+        "text-classification": "text classification",
     }
     model_purpose = friendly.get(pipeline_tag, pipeline_tag)
     engine_purpose = ", ".join(sorted({friendly.get(t, t) for t in expected_tags}))

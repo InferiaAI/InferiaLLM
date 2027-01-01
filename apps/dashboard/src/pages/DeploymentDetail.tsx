@@ -48,6 +48,16 @@ type DeploymentData = {
   tokens_per_second_threshold?: number | null;
 }
 
+function logTitle(deployment?: DeploymentData) {
+  if (deployment?.workload_type === "training") return "Training Logs"
+  if (deployment?.model_type === "rerank") return "Reranking Logs"
+  if (deployment?.model_type === "audio_generation") return "Audio Logs"
+  if (deployment?.model_type === "embedding" || deployment?.engine === "infinity" || deployment?.engine === "tei") return "Embedding Logs"
+  if (deployment?.model_type === "video_generation" || deployment?.workload_type === "video") return "Video Gen Logs"
+  if (deployment?.model_type === "image_generation" || deployment?.engine === "inferia-diffusion") return "Image Gen Logs"
+  return "Inference Logs"
+}
+
 export default function DeploymentDetail() {
   const { id } = useParams<{ id: string }>()
   if (!id) return <p role="alert">Deployment not found</p>
@@ -102,19 +112,15 @@ function DeploymentPage({ id }: { id: string }) {
 
   const deploymentState = (deployment?.state || deployment?.status || "").toUpperCase()
   const isRunning = !["STOPPED", "TERMINATED", "FAILED", "UNKNOWN"].includes(deploymentState)
-  const isTraining = deployment?.workload_type === "training"
-  const isEmbedding = deployment?.model_type === "embedding" || deployment?.engine === "infinity" || deployment?.engine === "tei"
-  const isVideoGen = deployment?.model_type === "video_generation" || deployment?.workload_type === "video"
-  const isImageGen = deployment?.model_type === "image_generation" || (deployment?.engine === "inferia-diffusion" && !isVideoGen)
+  const logLabel = logTitle(deployment)
 
   const tabs = useMemo(() => {
-    const logLabel = isTraining ? "Training Logs" : isEmbedding ? "Embedding Logs" : isImageGen ? "Image Gen Logs" : isVideoGen ? "Video Gen Logs" : "Inference Logs"
     const list: { id: TabType; label: string }[] = [{ id: "overview", label: "Overview" }, { id: "logs", label: logLabel }, { id: "metrics", label: "Metrics" }, { id: "terminal", label: "Terminal Logs" }, { id: "rate_limit", label: "Rate Limits" }, { id: "config", label: "Configuration" }];
     return list.filter(({ id }) => {
       if (isExternal) return id === "overview" || id === "logs" || id === "rate_limit"
       return id !== "terminal" || supportsTerminal
     })
-  }, [isEmbedding, isTraining, isImageGen, isVideoGen, supportsTerminal, isExternal])
+  }, [logLabel, supportsTerminal, isExternal])
 
   const activeTab: TabType = (tabs.find(t => t.id === searchParams.get("tab"))?.id || "overview") as TabType;
 
@@ -287,15 +293,12 @@ function TabContent({ activeTab, deployment, fetchDeployment }: { activeTab: Tab
   const id = deployment.id || deployment.deployment_id;
   if (!id) return null;
   const isTraining = deployment.workload_type === "training"
-  const isEmbedding = deployment.model_type === "embedding" || deployment.engine === "infinity" || deployment.engine === "tei"
-  const isVideoGen = deployment.model_type === "video_generation" || deployment.workload_type === "video"
-  const isImageGen = deployment.model_type === "image_generation" || (deployment.engine === "inferia-diffusion" && !isVideoGen)
 
   switch (activeTab) {
     case "overview": return <DeploymentOverview deployment={deployment} />;
     case "logs": return (
       <div className="bg-card rounded-xl border shadow-sm p-6">
-        <h3 className="text-lg font-medium mb-6">{isTraining ? "Training Logs" : isEmbedding ? "Embedding Logs" : isImageGen ? "Image Gen Logs" : isVideoGen ? "Video Gen Logs" : "Inference Logs"}</h3>
+        <h3 className="text-lg font-medium mb-6">{logTitle(deployment)}</h3>
         {isTraining ? <TrainingLogs deploymentId={id} /> : <InferenceLogs deploymentId={id} />}
       </div>
     );

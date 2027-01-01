@@ -1884,13 +1884,13 @@ async def _vllm_args_for(monkeypatch, **settings):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("task", ["embedding", "audio_generation"])
+@pytest.mark.parametrize("task", ["embedding", "rerank", "audio_generation"])
 async def test_non_chat_task_reaches_the_pod(monkeypatch, task):
     args = await _vllm_args_for(monkeypatch, config={"model_type": task})
     assert "--no-enable-prefix-caching" in args
     assert "--max-model-len" not in args
-    assert ("--runner" in args) is (task == "embedding")
-    if task == "embedding":
+    assert ("--runner" in args) is (task != "audio_generation")
+    if task != "audio_generation":
         assert args[args.index("--runner") + 1] == "pooling"
 
 

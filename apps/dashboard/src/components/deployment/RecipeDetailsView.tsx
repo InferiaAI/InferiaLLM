@@ -24,7 +24,8 @@ export function RecipeDetails({ recipe }: { recipe: Recipe }) {
   const fields = [
     ["Model", recipe.model],
     ["Revision", recipe.revision],
-    ["Task", recipe.model_type === "inference" ? "Text generation" : humanize(recipe.model_type)],
+    ["Task", recipe.model_type === "inference" ? "Chat" :
+      recipe.model_type === "rerank" ? "Document reranking" : humanize(recipe.model_type)],
     ...(recipe.engine ? [["Runtime", recipe.engine]] : []),
     ...(recipe.source === "endpoint"
       ? [["Capacity", "Existing service"]]

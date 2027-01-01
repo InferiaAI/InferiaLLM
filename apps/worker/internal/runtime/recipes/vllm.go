@@ -86,7 +86,8 @@ func (r vllmRecipe) BuildPlan(in BuildInput) (Plan, error) {
 	}
 	gpuCfg, gpuEnv := vllm.GPUOptimalConfig(in.GPUName, in.GPUMemoryMiB, len(in.GPUIndices))
 	task, _ := cfg["model_type"].(string)
-	if task == "embedding" || task == "audio_generation" {
+	pooling := task == "embedding" || task == "rerank"
+	if pooling || task == "audio_generation" {
 		// Chat profile sizes can exceed the model's encoder limits. Keep
 		// hardware settings and explicit limits, and let vLLM infer the rest.
 		delete(gpuCfg, "max_model_len")
@@ -134,7 +135,7 @@ func (r vllmRecipe) BuildPlan(in BuildInput) (Plan, error) {
 		"--host", "0.0.0.0",
 		"--port", fmt.Sprintf("%d", r.port),
 	}
-	if task == "embedding" {
+	if pooling {
 		cmd = append(cmd, "--runner", "pooling")
 	}
 	// vLLM 0.22.1 aborts active requests by default. Allow extra time for

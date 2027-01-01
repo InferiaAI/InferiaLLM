@@ -216,7 +216,8 @@ async def test_deploy_to_empty_pool_returns_pending_node(app_and_pool):
         assert inv_count == 1, "expected exactly one placeholder node"
 
 
-async def test_deploy_to_warm_pool_returns_running(app_and_pool):
+@pytest.mark.parametrize("task", ["inference", "rerank"])
+async def test_deploy_to_warm_pool_returns_running(app_and_pool, task):
     """BindToReady path: pool with ready node => the model loads on the worker
     (status=ok) and the deploy is promoted to RUNNING, GPU allocated,
     load_model called. Previously this returned DEPLOYING and never promoted —
@@ -240,7 +241,7 @@ async def test_deploy_to_warm_pool_returns_running(app_and_pool):
     ) as client:
         resp = await client.post(
             "/deployment/deploy",
-            json=_deploy_payload(pool_id, gpu_per_replica=2),
+            json={**_deploy_payload(pool_id, gpu_per_replica=2), "model_type": task},
             headers=_org_header(org_id),
         )
 
@@ -261,6 +262,9 @@ async def test_deploy_to_warm_pool_returns_running(app_and_pool):
     assert "spec" in call_kwargs
     assert call_kwargs["spec"]["deployment_id"]  # non-empty
     assert call_kwargs["spec"]["model"]["artifact_uri"]  # non-empty
+    if task == "rerank":
+        assert call_kwargs["spec"]["config"]["model_type"] == "rerank"
+        assert call_kwargs["spec"]["config"]["enable_prefix_caching"] is False
 
 
 @pytest.mark.parametrize("load_status", ["ok", "failed"])

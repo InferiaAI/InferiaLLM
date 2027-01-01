@@ -3,9 +3,10 @@ import hashlib
 import logging
 from datetime import date
 from functools import cached_property
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 import cachetools
+import redis.asyncio as redis
 from api_gateway.db.models import Usage as DBUsage
 from fastapi import HTTPException, status
 from api_gateway.models import UserContext
@@ -14,31 +15,17 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
-# Hardcoded Limits for MVP (TODO: Move to Policy/Plan configuration)
-DEFAULT_DAILY_REQUEST_LIMIT = 1000
-DEFAULT_DAILY_TOKEN_LIMIT = 100000
-
-from typing import Any
-
 from api_gateway.db.models import ApiKey as DBApiKey
 from api_gateway.db.models import Deployment as DBDeployment
 from api_gateway.db.models import Policy as DBPolicy
 from api_gateway.db.models import Organization as DBOrganization
 from api_gateway.rbac.auth import auth_service
 from api_gateway.config import settings
+from common.circuit_breaker import circuit_breaker, CircuitBreakerError
 from common.singleflight import SingleFlight
 
-
-import redis.asyncio as redis
-
-# Fix import path for common module
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent))
-from common.circuit_breaker import circuit_breaker, CircuitBreakerError
-
-logger = logging.getLogger(__name__)
+DEFAULT_DAILY_REQUEST_LIMIT = 1000
+DEFAULT_DAILY_TOKEN_LIMIT = 100000
 
 logger = logging.getLogger(__name__)
 
@@ -192,6 +179,7 @@ class PolicyEngine:
         # Convert deployment to dict
         deployment_dict = {
             "id": deployment.id,
+            "model_type": model_type,
             "model_name": deployment.model_name,
             "endpoint": deployment.endpoint,
             "engine": deployment.engine,
@@ -236,6 +224,7 @@ class PolicyEngine:
         stmt = select(DBDeployment.updated_at).where(
             DBDeployment.id == deployment["id"],
             DBDeployment.org_id == deployment["org_id"],
+            DBDeployment.model_type == deployment["model_type"],
             DBDeployment.pool_id.is_(None),
             DBDeployment.state.in_(("RUNNING", "READY", "ready")),
         )
@@ -295,6 +284,9 @@ class PolicyEngine:
             DBOrganization, DBDeployment.org_id == DBOrganization.id
         )
 
+        # A bound key selects a deployment independently of the public model
+        # alias. It still cannot use a different task served by that engine.
+        stmt = stmt.where(DBDeployment.model_type == model_type)
         key_is_bound = bool(auth_key_record.deployment_id)
         if key_is_bound:
             stmt = stmt.where(
@@ -312,7 +304,6 @@ class PolicyEngine:
                     | (DBDeployment.llmd_resource_name == model)
                     | (DBDeployment.inference_model == model)
                 )
-                & (DBDeployment.model_type == model_type)
             )
 
         result = await db.execute(stmt)
@@ -324,7 +315,7 @@ class PolicyEngine:
             if key_is_bound:
                 return {
                     "valid": False,
-                    "error": "This API key is bound to a deployment that no longer exists",
+                    "error": "The bound deployment no longer exists or does not serve this task",
                 }
             return {
                 "valid": False,
@@ -347,6 +338,7 @@ class PolicyEngine:
         # Convert deployment to dict for caching and session independence
         deployment_dict = {
             "id": deployment.id,
+            "model_type": model_type,
             "model_name": deployment.model_name,
             "endpoint": deployment.endpoint,
             "engine": deployment.engine,
@@ -667,21 +659,7 @@ class PolicyEngine:
             logger.error(f"DB Usage Persist Failed: {e}")
 
     async def get_quotas(self, db: AsyncSession, user_id: str) -> dict:
-        """
-        Get usage quotas for a user for today (from Redis if available).
-        """
-        today_str = date.today().isoformat()
-
-        req_key = (
-            f"usage:{user_id}:{today_str}:*:requests"  # We need model breakdown or sum?
-        )
-        # Redis keys include model, so getting total requires pattern match or sum.
-        # Simple implementation: Fallback to DB for "Get Quota" view since it aggregates.
-        # Or just return default limits.
-
-        # For simplicity in this phase, let's read from DB for the dashboard view to ensure consistency with historical data.
-        # Redis is optimization for real-time checks. DB is source of truth for reporting.
-
+        """Aggregate today's persisted usage across models for the dashboard."""
         today = date.today()
         stmt = select(
             func.sum(DBUsage.total_tokens), func.sum(DBUsage.request_count)

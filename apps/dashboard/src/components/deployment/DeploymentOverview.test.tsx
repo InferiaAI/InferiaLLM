@@ -63,6 +63,20 @@ describe("DeploymentOverview — endpoint display with default INFERENCE_URL", (
     expect(screen.queryByText(upstream)).toBeNull();
   });
 
+  it.each([["inference", "ocr"], ["rerank", "rerank"]])(
+    "shows the correct document endpoint for %s", async (model_type, path) => {
+      const { default: DeploymentOverview } = await import("./DeploymentOverview");
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <DeploymentOverview deployment={{ ...baseDeployment, model_type, engine: "vllm" }} />
+        </QueryClientProvider>,
+        { wrapper: MemoryRouter },
+      );
+      expect(screen.getByText(location.origin + "/inf/v1/" + path)).toBeInTheDocument();
+      if (model_type === "rerank") expect(screen.queryByText(/chat\/completions/)).toBeNull();
+    },
+  );
+
   it("links speech models to Multi-model and shows the audio gateway routes", async () => {
     const { default: DeploymentOverview } = await import("./DeploymentOverview");
     render(

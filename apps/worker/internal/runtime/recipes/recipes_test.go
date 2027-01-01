@@ -38,7 +38,7 @@ func TestVLLMNonChatTasks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, task := range []string{"embedding", "audio_generation"} {
+	for _, task := range []string{"embedding", "rerank", "audio_generation"} {
 		t.Run(task, func(t *testing.T) {
 			in := BuildInput{
 				DeploymentID: "d", ArtifactURI: "hf://org/model", GPUIndices: []int{0},
@@ -54,7 +54,7 @@ func TestVLLMNonChatTasks(t *testing.T) {
 				}
 			}
 			if !slices.Contains(plan.Cmd, "--no-enable-prefix-caching") ||
-				strings.Contains(strings.Join(plan.Cmd, " "), "--runner pooling") != (task == "embedding") {
+				strings.Contains(strings.Join(plan.Cmd, " "), "--runner pooling") != (task != "audio_generation") {
 				t.Errorf("wrong runner or caching in %v", plan.Cmd)
 			}
 			in.Config["max_model_len"] = 512

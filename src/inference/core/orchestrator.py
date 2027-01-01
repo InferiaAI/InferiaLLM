@@ -11,6 +11,7 @@ from inference.client import api_gateway_client
 from .handlers import (
     AudioHandler,
     CompletionHandler,
+    DocumentHandler,
     EmbeddingHandler,
     ImageHandler,
     MessagesHandler,
@@ -43,6 +44,9 @@ class OrchestrationService:
 
     # --- Anthropic Messages surface ---
     handle_messages = MessagesHandler.handle
+
+    handle_ocr = DocumentHandler.handle_ocr
+    handle_rerank = DocumentHandler.handle_rerank
 
     # --- Embeddings ---
     handle_embeddings = EmbeddingHandler.handle

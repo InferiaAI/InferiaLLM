@@ -23,6 +23,12 @@ export function useSandboxTask<T>() {
     setPending(false);
   }
 
+  function reset() {
+    cancel();
+    setError("");
+    setResult(undefined);
+  }
+
   async function run(task: (session: Session) => Promise<T>) {
     if (current.current) return;
     const controller = new AbortController();
@@ -48,5 +54,5 @@ export function useSandboxTask<T>() {
     }
   }
 
-  return { pending, error, result, run, cancel };
+  return { pending, error, result, run, cancel, reset };
 }

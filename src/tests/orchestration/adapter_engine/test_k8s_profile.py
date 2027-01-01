@@ -222,6 +222,22 @@ async def test_placement_and_parallelism(adapter, monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("task", ["rerank", "embedding", "audio_generation"])
+@pytest.mark.parametrize("cache", [{"image": IMAGE, "lmcache_cpu_gb": 4}, {"llm_d_kv_events": True}])
+async def test_non_chat_tasks_keep_placement_without_chat_cache(adapter, monkeypatch, tmp_path, task, cache):
+    configure(tmp_path, monkeypatch, node_selector={"rack": "a"}, **cache)
+    await deploy(adapter, config={"model_type": task})
+    pod = _workload_of(adapter).spec.template
+    assert pod.spec.node_selector == {"rack": "a"}
+    assert "inferia-kv-events" not in pod.metadata.labels
+    assert "LMCACHE_LOCAL_CPU" not in _env_of(adapter)
+    container = _container_of(adapter)
+    assert container.resources.requests["memory"] == "8Gi"
+    assert "--kv-events-config" not in container.args and "--kv-transfer-config" not in container.args
+    assert "--no-enable-prefix-caching" in container.args
+
+
+@pytest.mark.asyncio
 async def test_lmcache_offload_charges_cpu_memory_per_gpu(adapter, monkeypatch, tmp_path):
     configure(tmp_path, monkeypatch, image=IMAGE, lmcache_cpu_gb=4)
     result = await deploy(adapter, gpu_allocated=2, autoscale=False)

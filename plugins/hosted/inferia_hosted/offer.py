@@ -20,6 +20,8 @@ class Deployment(Strict):
 
 
 SERVICE_PATHS = {
+    "ocr": "/v1/ocr",
+    "rerank": "/v1/rerank",
     "embedding": "/v1/embeddings",
     "image": "/v1/images/generations",
     "video": "/v1/videos/generations",
@@ -31,9 +33,11 @@ SERVICE_PATHS = {
 class ServiceOffer(Deployment):
     """One bounded output per request. The operator sets expensive parameters."""
 
-    task: Literal["embedding", "image", "video", "speech", "transcription"]
+    task: Literal["ocr", "rerank", "embedding", "image", "video", "speech", "transcription"]
     request_micros: int = Field(gt=0, le=10**10)
     max_characters: int | None = Field(default=None, ge=1, le=4096)
+    max_page_tokens: int | None = Field(default=None, ge=16, le=4096)
+    max_documents: int | None = Field(default=None, ge=2, le=32)
     size: str | None = Field(default=None, pattern=r"^[1-9][0-9]{1,3}x[1-9][0-9]{1,3}$")
     seconds: int | None = Field(default=None, ge=1, le=60)
     voice: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
@@ -41,15 +45,19 @@ class ServiceOffer(Deployment):
     @model_validator(mode="after")
     def validate_limits(self):
         required = {
+            "ocr": {"max_page_tokens"},
+            "rerank": {"max_documents", "max_characters"},
             "embedding": {"max_characters"},
             "speech": {"max_characters", "voice"},
             "transcription": {"seconds"},
             "image": {"max_characters", "size"},
             "video": {"max_characters", "size", "seconds"},
         }[self.task]
-        limits = {"max_characters", "voice", "seconds", "size"}
+        limits = {"max_characters", "voice", "seconds", "size", "max_page_tokens", "max_documents"}
         if {field for field in limits if getattr(self, field) is not None} != required:
             raise ValueError(f"{self.task} requires only these limits: {', '.join(sorted(required))}")
+        if self.task == "rerank" and self.max_characters * (self.max_documents + 1) > 131072:
+            raise ValueError("Query and documents must fit 131072 characters in total")
         if self.size and max(map(int, self.size.split("x"))) > 2048:
             raise ValueError("Image and video sides cannot exceed 2048 pixels")
         if self.task == "video" and not 4 <= self.seconds <= 20:

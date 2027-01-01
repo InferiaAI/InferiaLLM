@@ -279,6 +279,7 @@ async def provision_direct_node(
         metadata["deployment_id"] = str(deploy_id)
         metadata["model_id"] = d.get("inference_model") or d.get("model_name")
         metadata["engine"] = d.get("engine")
+        metadata["model_type"] = d.get("model_type") or "inference"
         await _apply_mirror(metadata, provider, pool_id=pool_row.get("id"))
 
         node_spec = await adapter.provision_node(

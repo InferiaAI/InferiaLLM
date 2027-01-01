@@ -43,13 +43,18 @@ async def test_direct_route_rechecks_access_without_repeating_password_work(mode
                 VALUES ('key', 'test', 'site', :binding, true, 'local-...', 'placeholder')
             """), {"binding": deployment_id if mode == "bound" else None})
 
-            async def resolve():
+            async def resolve(task="inference"):
                 async with AsyncSession(bind=conn) as db:
-                    return await engine.resolve_context(db, token, "chat", sandbox=sandbox)
+                    return await engine.resolve_context(db, token, "chat", model_type=task, sandbox=sandbox)
 
             first = await resolve()
             assert first["valid"] and (await resolve()) is first
             assert verify.call_count == (0 if sandbox else 1)
+            assert not (await resolve("rerank"))["valid"]
+            await conn.execute(text("UPDATE model_deployments SET model_type='rerank'"))
+            assert not (await resolve())["valid"]
+            assert (await resolve("rerank"))["deployment"]["model_type"] == "rerank"
+            await conn.execute(text("UPDATE model_deployments SET model_type='inference'"))
             await conn.execute(text("""
                 UPDATE model_deployments
                 SET updated_at = updated_at + interval '1 second', endpoint = 'https://two.example'

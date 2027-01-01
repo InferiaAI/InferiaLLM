@@ -35,11 +35,12 @@ import { useSearchParams } from "react-router-dom";
 
 const deploymentTabs = [
     { value: "all", name: "All" },
-    { value: "inference", name: "Text" },
+    { value: "inference", name: "Chat and OCR" },
     { value: "image_generation", name: "Images" },
     { value: "video_generation", name: "Video" },
     { value: "audio_generation", name: "Audio" },
     { value: "embedding", name: "Embeddings" },
+    { value: "rerank", name: "Reranking" },
 ] as const;
 const presetMinutes = { "15m": 15, "30m": 30, "1h": 60, "5h": 300, "24h": 1440, "7d": 10080, "30d": 43200 };
 type TimePreset = keyof typeof presetMinutes | "custom";
@@ -336,8 +337,9 @@ function Usage({ scope }: { scope: string }) {
         .filter(query => query.isError);
 
     const isEmbedding = deploymentType === "embedding";
-    const showStreams = deploymentType === "inference" || (deploymentType === "all" && !!summary?.ttft_ms?.samples);
-    const showTokens = isEmbedding || showStreams || (deploymentType === "all" && !!summary?.totals.total_tokens);
+    const showStreams = (deploymentType === "inference" && summary?.totals.streaming_requests !== 0)
+        || (deploymentType === "all" && !!summary?.ttft_ms?.samples);
+    const showTokens = isEmbedding || deploymentType === "inference" || (deploymentType === "all" && !!summary?.totals.total_tokens);
     const durationHelp = deploymentType === "video_generation"
         ? "Gateway requests only. Queued jobs can finish later."
         : "Average from start to finish";
@@ -676,8 +678,8 @@ function Usage({ scope }: { scope: string }) {
                         </ChartCard>}
                     </div>}
 
-                    {isEmbedding && chartData.length > 0 && (
-                        <ChartCard title="Average total duration" subtitle="Time to complete each embedding request">
+                    {showTokens && !showStreams && chartData.length > 0 && (
+                        <ChartCard title="Average total duration" subtitle="Time to complete each request">
                             <Trend data={chartData} field="avg_latency_ms" unit="ms" granularity={granularity} />
                         </ChartCard>
                     )}

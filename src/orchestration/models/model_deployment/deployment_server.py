@@ -1,7 +1,6 @@
 from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect, Request
 import logging
-
-logger = logging.getLogger(__name__)
+import os
 from pydantic import BaseModel, Field
 import asyncpg
 import collections
@@ -21,6 +20,7 @@ from orchestration.v1 import (
 )
 
 from common.service_ports import orchestration_grpc_addr
+from common.model_types import validate_rerank_endpoint
 from common.worker_compose import omni_image
 from orchestration.models.model_deployment.artifacts import HF_RECIPES
 from orchestration.models.model_deployment.vllm_settings import (
@@ -50,6 +50,8 @@ from orchestration.models.model_deployment.direct_provision import (
 from typing import Any, Literal, Optional
 from types import SimpleNamespace
 
+logger = logging.getLogger(__name__)
+
 ProvisioningRoute = Literal["self_register", "reconciler", "direct_adapter"]
 
 # Strong references to fire-and-forget background tasks so they aren't
@@ -75,9 +77,6 @@ def _schedule_background(coro):
     _BG_TASKS.add(t)
     t.add_done_callback(_bg_done)
     return t
-
-
-import os
 
 
 
@@ -926,6 +925,7 @@ async def deployment_preflight(req: PreflightRequest):
     from orchestration.models.model_deployment.preflight import (
         check_model_accessibility,
         check_model_format,
+        reranker_error,
         check_ollama_model_exists,
         fetch_hf_model_info,
         check_vram_fit,
@@ -1062,6 +1062,14 @@ async def deployment_preflight(req: PreflightRequest):
                     passed=False,
                     message=pipe.error,
                 ))
+
+        if req.model_type == "rerank" and (req.engine or "").lower() == "vllm" and result.accessible:
+            error = await reranker_error(req.model_id, _hf_token, **pin)
+            checks.append(PreflightCheckResult(
+                check="reranker",
+                passed=error is None,
+                message=error or "Model outputs one score per document.",
+            ))
 
         # Check 5: Context length
         if hf_info and req.max_model_len:
@@ -1499,6 +1507,11 @@ async def _create_external_deployment(req, deploys) -> tuple[dict, int]:
 
     deploy_id = uuid4()
     cfg = dict(req.configuration or {})
+    if req.model_type == "rerank":
+        try:
+            validate_rerank_endpoint(req.engine, req.endpoint, has_key=bool(cfg.get("api_key")))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
     if cfg.get("api_key") and not (req.endpoint or "").lower().startswith("https://"):
         raise HTTPException(422, "Endpoints with API keys require HTTPS")
     cfg["workload_type"] = "external"
@@ -1596,7 +1609,7 @@ async def deploy_recipe(launch: approved.RecipeLaunch, request: Request):
             if not token:
                 raise HTTPException(409, "The approved model credential is unavailable")
             config["env"] = {"HF_TOKEN": token}
-        if cache.egress_allowed():
+        if cache.egress_allowed() or recipe.model_type == "rerank":
             check = await deployment_preflight(
                 PreflightRequest(
                     model_id=recipe.model,
@@ -1777,6 +1790,18 @@ async def _launch_deployment(req: DeployModelRequest, request: Request):
                 raise HTTPException(422, "Set INFERIA_IMAGE_VLLM_OMNI to an image pinned by SHA-256 before launching on AWS.")
         elif mode != "worker" or (reviewed or {}).get("source") != "release":
             raise HTTPException(422, "Omni requires an approved worker release or a configured AWS pool.")
+
+    if req.model_type == "rerank" and (reviewed or {}).get("source") != "endpoint":
+        if (req.engine or "").lower() != "vllm":
+            raise HTTPException(422, "Use a vLLM reranker or attach an existing ranking service.")
+        # Legacy pool requests do not pass through deploy_recipe.
+        if not reviewed:
+            config = dict(req.configuration or {})
+            nested = config.get("config", {})
+            if not isinstance(nested, dict) or nested.get("model_type", "rerank") != "rerank":
+                raise HTTPException(422, "Rerank deployment has conflicting model settings.")
+            config["config"] = {**nested, "model_type": "rerank"}
+            req.configuration = config
 
     _refuse_invalid_vllm_settings(req.configuration)
 
@@ -4465,10 +4490,10 @@ async def websocket_logs_endpoint(websocket: WebSocket):
     except WebSocketDisconnect:
         logger.info("WebSocket client disconnected")
     except Exception as e:
-        logger.error(f"WebSocket error: {e}")
+        logger.error("WebSocket stream failed (%s)", type(e).__name__)
         try:
-            await websocket.send_json({"type": "error", "message": str(e)})
-        except:
+            await websocket.send_json({"type": "error", "message": "Stream disconnected"})
+        except (OSError, RuntimeError, WebSocketDisconnect):
             pass
     finally:
         if stream_task:

@@ -113,7 +113,7 @@ def test_review_and_launch_exact_settings(site, plan):
 
 
 @pytest.mark.parametrize("task", [
-    "embedding", "audio_generation", "image_generation", "video_generation",
+    "embedding", "rerank", "audio_generation", "image_generation", "video_generation",
 ])
 def test_reviewed_task_reaches_runtime(site, plan, task):
     plan["model_type"] = task
@@ -210,6 +210,7 @@ def test_invalid_catalog_never_falls_back(site, plan):
         {"model_type": "video_generation"},
         {"model_type": "image_generation"},
         {"model_type": "embedding", "settings": {"enable_prefix_caching": True}},
+        {"model_type": "rerank", "settings": {"enable_prefix_caching": True}},
         {"settings": {"max_num_seqs": 3, "max_num_batched_tokens": 2}},
         {"model": "../escape"},
         {"revision": "main"},
@@ -265,6 +266,24 @@ def test_adapter_must_support_the_reviewed_pin(site, monkeypatch):
     assert site.client.get("/deployment/recipes", params=site.query).json() == {
         "recipes": []
     }
+
+
+@pytest.mark.asyncio
+async def test_external_ranking_requires_a_compatible_service():
+    req = ds.DeployModelRequest(
+        model_name="documents", model_version="1", replicas=1, gpu_per_replica=0,
+        workload_type="external", model_type="rerank", engine="openai",
+        endpoint="https://rank.example.org/v1", inference_model="org/model",
+    )
+    repo = AsyncMock()
+    for change in ({"endpoint": None}, {"engine": "ollama"}, {"endpoint": "https://token@host"}):
+        with pytest.raises(ds.HTTPException) as exc:
+            await ds._create_external_deployment(req.model_copy(update=change), repo)
+        assert exc.value.status_code == 422
+    repo.create.assert_not_awaited()
+    await ds._create_external_deployment(req, repo)
+    assert repo.create.await_args.kwargs["model_type"] == "rerank"
+    assert repo.create.await_args.kwargs["endpoint"] == req.endpoint
 
 
 @pytest.mark.asyncio
