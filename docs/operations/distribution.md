@@ -62,7 +62,9 @@ Use the customer or partner key with `GET /api/hosted/v1/services`. The response
 
 [Configure a fixed price](../../plugins/hosted/README.md#price-one-result) and test one successful request, one rejected input and one duplicate. The full price is reserved once. The gateway charges when it prepares a result in the expected format. A timeout or unusable upstream response releases the reservation. A client disconnect after generation can still incur a charge. Check account activity before retrying. A crash during settlement requires ledger reconciliation.
 
-The fixed-price routes accept uploads for 30 seconds and wait up to 120 seconds for generation, including video polling. Set edge timeouts accordingly. Each web process admits eight active service calls by default. Set `INFERIA_HOSTED_SERVICE_CONCURRENCY` from 1 to 64 based on measured memory and upstream capacity. At the limit a new request receives 429 before billing. Size and enforce shared account limits at the edge across all replicas.
+Direct requests allow 30 seconds for upload and 120 seconds for generation, including video polling. For longer videos, enable [resumable jobs](video-jobs.md). The customer can reconnect and retrieve the file within one hour of submission. Verify that a repeated download settles the price only once.
+
+Set edge timeouts accordingly. Each web process admits eight active service calls by default. Set `INFERIA_HOSTED_SERVICE_CONCURRENCY` from 1 to 64 based on measured memory and upstream capacity. At the limit a new request receives 429 before billing. Size and enforce shared account limits at the edge across all replicas.
 
 ## Operator grants and distributors
 
