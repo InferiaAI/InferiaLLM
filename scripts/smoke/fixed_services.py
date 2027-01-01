@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
 import threading
+import time
 
 from scripts.smoke.multi_model import chat, deploy, silence
 from scripts.smoke.simulator import api
@@ -19,7 +20,9 @@ SERVICES = {
     "speech": ("audio_generation", "speaches", {"max_characters": 128, "voice": "alloy"}),
     "transcription": ("audio_generation", "speaches", {"seconds": 10}),
     "image": ("image_generation", "openai", {"max_characters": 128, "size": "1024x1024"}),
-    "video": ("video_generation", "inferia-diffusion", {"max_characters": 128, "size": "1280x720", "seconds": 4}),
+    "video": ("video_generation", "inferia-diffusion", {
+        "max_characters": 128, "size": "1280x720", "seconds": 4, "async_jobs": True,
+    }),
 }
 
 
@@ -50,6 +53,11 @@ class Fixture(BaseHTTPRequestHandler):
             data = json.loads(body)
         except ValueError:
             return self.send_error(400)
+        if self.path == "/v1/chat/completions" and data["model"] == "lab-candidate" and not data.get("stream"):
+            return self.reply({
+                "model": "lab-candidate", "choices": [{"message": {"role": "assistant", "content": "Candidate"}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 1, "total_tokens": 13},
+            })
         if self.path == "/v1/chat/completions" and data["messages"][0]["content"] == attachments():
             return self.reply({
                 "model": data["model"], "choices": [{"message": {"role": "assistant", "content": "Received"}}],
@@ -104,6 +112,11 @@ def prepare(stack, client, env, *, check=False):
     origin = f"http://127.0.0.1:{server.server_port}"
     if check:
         deploy(client, "lab-attachments", "lab-attachments", origin, engine="openai")
+        candidate = deploy(client, "lab-candidate", "lab-candidate", origin, engine="openai")
+        env["INFERIA_SERVING_LAB_CANDIDATE"] = api(
+            client, "POST", "/management/api-keys",
+            json={"name": "preview-candidate", "deployment_id": candidate},
+        )["secret_key"]
     offers = []
     for task, (kind, engine, limits) in SERVICES.items():
         name = "lab-" + task
@@ -166,3 +179,30 @@ def check_services(client, origin, customer, partner):
     if total() - before != (len(SERVICES) + 1) * 1000:
         raise SystemExit("Service receipts differ from the distributor and customer totals")
     print(f"Verified {len(SERVICES)} fixed-price services, partner isolation, duplicate rejection and charges.")
+    before = total()
+    check_video_job(client, customer, partner)
+    if total() - before != 1000:
+        raise SystemExit("Expected one video charge after retry and retrieval")
+    print("Verified video job recovery, account isolation and a single charge.")
+
+
+def check_video_job(client, customer, partner):
+    path = "/hosted/v1/videos/jobs"
+    headers = {"Authorization": "Bearer " + customer, "Idempotency-Key": "clip-retry"}
+    body = {"model": "lab-video", "prompt": "A red sailboat"}
+    job = client.post(path, headers=headers, json=body)
+    if job.status_code != 202:
+        raise SystemExit(f"Video submission returned {job.status_code}")
+    params = {"id": job.json()["id"]}
+    replay = api(client, "POST", path, headers=headers, json=body)
+    if replay["id"] != params["id"]:
+        raise SystemExit("A submission retry started another job")
+    other = client.get(path, headers={"Authorization": "Bearer " + partner}, params=params)
+    if other.status_code != 404:
+        raise SystemExit("Job visible to another account")
+    for _ in range(2):
+        time.sleep(2.1)
+        result = client.get(path, headers=headers, params=params)
+        if (result.status_code != 200 or result.json()["status"] != "completed"
+                or result.json()["data"][0]["b64_json"] != MP4):
+            raise SystemExit("Could not retrieve the completed video")

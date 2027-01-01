@@ -60,6 +60,6 @@ When the variable is configured, raw pool launches and in-place updates are refu
 
 ## Roll out and recover
 
-Open **Deployments → New deployment**, choose the pool and recipe, review the details, then enter a unique name. After it reaches **Running**, verify a known prompt, a streamed response and usage. Check the recipe identifier under deployment settings. Test a small share of traffic, compare error and latency targets, then increase traffic in steps.
+Open **Deployments → New deployment**, choose the pool and recipe, review the details, then enter a unique name. After it reaches **Running**, verify a known prompt, a streamed response and usage. Check the recipe identifier under deployment settings. [Compare versions and move a small share of accounts](rollouts.md) before switching everyone.
 
 Keep the previous recipe and deployment available throughout the change. To roll back, return traffic to the previous deployment, confirm usage and balances, then drain the new version. Retire the old approval only after the rollback window has closed.

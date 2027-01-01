@@ -1,0 +1,20 @@
+# kedacore/keda-add-ons-http chart 0.16.0, with the upstream security patch.
+images:
+  tag: "0.16.1"
+operator:
+  watchNamespace: inferia-cold
+interceptor:
+  watchNamespace: inferia-cold
+  directPodRouting: false
+  tls:
+    enabled: true
+    port: 8443
+    certSecret: cold-proxy-tls
+    minVersion: "1.2"
+    skipVerify: false
+    caDirs: [/backend-ca]
+  extraVolumes:
+    - name: backend-ca
+      configMap: {name: cold-backend-ca}
+  extraVolumeMounts:
+    - {name: backend-ca, mountPath: /backend-ca, readOnly: true}

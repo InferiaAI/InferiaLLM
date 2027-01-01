@@ -92,6 +92,8 @@ For a single-node, multi-GPU replica the profile defaults tensor parallel size t
 
 ## 3. Turn on queue-aware autoscaling
 
+For an independently operated chat service that can tolerate cold starts, see [scale to zero](#optional-scale-to-zero-for-an-existing-chat-service).
+
 For autoscaling, install [KEDA](https://keda.sh/docs/2.19/scalers/prometheus/) and expose a Prometheus query API reachable from KEDA. With [Prometheus Operator](https://prometheus-operator.dev/docs/developer/getting-started/), install the [engine monitor and alerts](../../deploy/k8s/monitoring.yaml) in the serving namespace. The second command installs the [gateway monitor and alerts](../../deploy/k8s/gateway-monitoring.yaml) for the [Kubernetes control plane](control-plane.md) in its default namespace.
 
 ```bash
@@ -189,6 +191,58 @@ The example latency and error alerts evaluate five-minute windows and require a 
 | Logged 5xx share above 1% among at least 100 logged 2xx and 5xx responses | Compare edge and gateway errors. Check upstream readiness and recent rollouts. |
 
 Define the SLA at the client boundary. For example, a 99.9% success objective over 30 days permits 1,000 failures per million eligible requests. Agree on the request limits, deadlines, exclusions and handling of cancellations. Count in-budget overload rejections, timeouts and broken streams, including streams that started with HTTP 200. Gateway metrics can miss early failures and streams without a first token. Retain independent edge and client measurements beyond the reporting window before committing to a service level.
+
+## Optional scale to zero for an existing chat service
+
+An occasional workload can release all its model replicas between requests. The [KEDA HTTP Add-on](https://keda.sh/http-add-on/0.16/user-guide/autoscale-an-app/) stays online, holds the first request and asks KEDA to start a replica. It forwards the original request when the pod is ready. Use a warm floor if loading the model would miss your first-token target.
+
+This is a separate **external deployment** for an operator-owned Kubernetes Deployment. Keep the built-in profile at one or more replicas. Its Prometheus trigger needs live pods. Never attach a second scaler to an Inferia-managed workload. GPU quota and node availability still limit wake-up.
+
+### Prepare the private route
+
+The [example](../../deploy/k8s/scale-to-zero/) uses the following names. Change them together if your site differs.
+
+- Start with one healthy replica of `Deployment/chat-engine` in `inferia-cold`. Give its pods the label `app.kubernetes.io/name: chat-engine`. Keep this namespace, its Services and all route definitions writable only by trusted operators. Remove competing HPA or GitOps replica overrides. Reserve quota for three replicas and pre-stage the weights.
+- Serve **HTTPS** on port 8000 with an upstream bearer key and a readiness probe for `HTTPS /health` that passes only when the model is loaded. For vLLM, use `VLLM_API_KEY` from a Secret and mount the engine certificate and private key for `--ssl-certfile` and `--ssl-keyfile`. The [interceptor connects over TLS](https://github.com/kedacore/http-add-on/blob/v0.16.1/interceptor/middleware/routing.go) to `chat-engine.inferia-cold`. The engine certificate needs that DNS name.
+- Issue a **different** certificate for `chat-proxy.inferia-cold.svc.cluster.local`. The gateway must trust its issuer. If needed, mount a combined CA bundle including the usual trusted roots and set `SSL_CERT_FILE` in the gateway. Keep certificate verification enabled.
+- Use a dedicated HTTP Add-on installation. The example limits route discovery to `inferia-cold`. No other route may match this host, including wildcard routes. Check that your network plugin enforces policies and that other policies do not widen access.
+
+The commands assume a new installation, the prepared engine above and a verified cluster context. Reuse a compatible existing KEDA installation. The [HTTP Add-on security release](https://github.com/kedacore/http-add-on/releases/tag/v0.16.1) pairs chart 0.16.0 with image tag 0.16.1, set in the values file.
+
+```bash
+cd deploy/k8s/scale-to-zero
+helm repo add kedacore https://kedacore.github.io/charts
+helm install keda kedacore/keda --version 2.21.2 -n keda --create-namespace --wait
+kubectl -n keda create secret tls cold-proxy-tls --cert=/etc/inferia/proxy.crt --key=/etc/inferia/proxy.key
+kubectl -n keda create configmap cold-backend-ca --from-file=ca.crt=/etc/inferia/engine-ca.crt
+kubectl apply -f network.yaml
+helm install keda-http kedacore/keda-add-ons-http --version 0.16.0 \
+  -n keda -f http-values.yaml --wait
+kubectl apply -f route.yaml
+kubectl -n inferia-cold wait --for=condition=Ready interceptorroute/chat --timeout=90s
+```
+
+Supply certificate paths outside the checkout. The [network policy](../../deploy/k8s/scale-to-zero/network.yaml) admits TLS from the gateway and admin queries from the scaler. Permit gateway egress to cluster DNS and the `keda-http` interceptor pods in `keda` on TCP 8443. Allow interceptor egress to engine pods on 8000. Verify that unrelated pods cannot reach either service and that the plaintext proxy port 8080 is blocked.
+
+### Test warm, then activate
+
+1. Add only `chat-proxy.inferia-cold.svc.cluster.local` to `UPSTREAM_ALLOWED_INTERNAL_HOSTS`. Leave `EXTERNAL_PROXY_URL` empty. Register an [external OpenAI-compatible deployment](gateway-routing.md) using `https://chat-proxy.inferia-cold.svc.cluster.local:8443`, the exact served model ID and the engine key. This DNS alias preserves the HTTP Host used for routing.
+2. Keep access private. Confirm a real chat response through `POST /inf/v1/chat/completions` with an Inferia key. Check an invalid engine key is rejected and an unrelated Host receives 404. Only the chat and model-list path prefixes are routed. Probe pod health directly. Periodic model-list calls through the proxy will keep it awake.
+3. **Create the [ScaledObject](https://keda.sh/docs/2.21/reference/scaledobject-spec/) last.** The external scaler needs the route to discover its concurrency metric.
+
+```bash
+kubectl apply -f activate.yaml
+kubectl -n inferia-cold wait --for=condition=Ready scaledobject/chat --timeout=90s
+kubectl -n inferia-cold get deployment,scaledobject,hpa,pods
+```
+
+The example targets three concurrent requests per replica, caps replicas at three and uses a five-minute idle cooldown. Confirm zero pods, then send a single new chat request. Measure the full cold start through the gateway, including the first token and final stream event. Repeat with unavailable capacity and a burst.
+
+Each interceptor replica holds up to eight waiting requests. [The interceptor](https://keda.sh/http-add-on/0.16/reference/interceptorroute/) rejects overflow with 503 and returns 504 if readiness exceeds 35 seconds. The 15-second response-header limit starts after forwarding. The 55-second total deadline includes generation and can interrupt a stream. Adjust these limits to measured load times and output lengths. Keep `UPSTREAM_HTTP_TIMEOUT_SECONDS` (default 60), ingress and client deadlines above the route deadline. Avoid automatic retries of generation requests.
+
+**Rollback.** Stop admitting new work and drain active streams. Run `kubectl delete -f activate.yaml`. Verify the original replica count is restored and a warm request succeeds. To remove the route, disable the external deployment first, then delete `route.yaml`. Remove dedicated add-on resources, access grants and certificates only after their last consumer is gone.
+
+For a disposable CPU check on Linux with Docker, kind, kubectl, Helm, OpenSSL and curl, run `bash deploy/k8s/scale-to-zero/smoke.sh` from the repository root. It creates a private test cluster and deletes it on exit. It exercises routing and wake-up with a delayed HTTPS test server. Verify GPU loading, policy enforcement and the complete Inferia gateway path on your own staging cluster.
 
 ## Optional cache and routing integrations
 

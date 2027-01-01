@@ -29,6 +29,8 @@ The API allows four files totaling 16 MiB after decoding and a 24 MiB JSON envel
 
 A service can return a result immediately or a job with an `id`. Poll `GET /inf/v1/videos/{id}?model=<deployment-name>` with the original credential. Use the ID exactly as returned. Stop on completion or failure. Respect `Retry-After`. Never submit a second paid generation to check progress.
 
+For customer keys, use the [resumable video service](video-jobs.md) with a separate public ID and one-hour retrieval window.
+
 Allow existing jobs to finish before upgrading from raw provider IDs. Handles expire after 24 hours and are scoped to the caller and deployment. Use the same private `INTERNAL_API_KEY` on all replicas. Drain jobs before rotating keys. The provider must make job status and content available from the same base URL. Use one backend or a shared job store with reliable routing. The gateway does not persist generated files.
 
 ## Choose the source

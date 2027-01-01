@@ -1,6 +1,18 @@
 const percent = new Intl.NumberFormat("en-US", { style: "percent", maximumFractionDigits: 3 });
 const count = new Intl.NumberFormat("en-US");
 
+export function formatNumber(value: number, maxFractionDigits = 2): string {
+  return new Intl.NumberFormat(undefined, { maximumFractionDigits: maxFractionDigits }).format(value);
+}
+
+export function measure(value: number | null | undefined, unit: string): string {
+  return value == null ? "—" : `${value > 0 && value < 0.01 ? "<0.01" : formatNumber(value)} ${unit}`;
+}
+
+export function meetsTarget(good: number, count: number, goal: number) {
+  return count > 0 && good * 100 >= goal * count;
+}
+
 // With large traffic volumes, rounding can turn real failures into a perfect score.
 export function share(good: number, total: number) {
   if (!total) return "—";

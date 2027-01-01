@@ -1,0 +1,45 @@
+# Dedicated HTTP Add-on installation. Permit only the gateway's TLS traffic
+# and the scaler's admin queries. Leave the cleartext listener inaccessible.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cold-proxy
+  namespace: keda
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: keda-http
+      app.kubernetes.io/component: interceptor
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: inferia-system}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: inferia-web}
+      ports: [{protocol: TCP, port: 8443}]
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: keda-http
+              app.kubernetes.io/component: scaler
+      ports: [{protocol: TCP, port: 9090}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cold-engine
+  namespace: inferia-cold
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: chat-engine}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: keda}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: keda-http
+              app.kubernetes.io/component: interceptor
+      ports: [{protocol: TCP, port: 8000}]

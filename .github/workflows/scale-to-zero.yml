@@ -1,0 +1,41 @@
+name: Verify cold start
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - deploy/k8s/scale-to-zero/**
+      - .github/workflows/scale-to-zero.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cold-start:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install verified cluster tools
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/cold-start-tools"
+          mkdir "$tools"
+          cd "$tools"
+          download() {
+            curl --retry 3 --fail --silent --show-error --location "$1" -o "$2"
+            echo "$3  $2" | sha256sum -c -
+          }
+          download https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 \
+            kind aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+          download https://dl.k8s.io/release/v1.36.8/bin/linux/amd64/kubectl \
+            kubectl ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d
+          download https://get.helm.sh/helm-v3.22.2-linux-amd64.tar.gz \
+            helm.tgz ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd
+          tar -xzf helm.tgz --strip-components=1 linux-amd64/helm
+          chmod 755 kind kubectl helm
+          echo "$tools" >> "$GITHUB_PATH"
+      - name: Verify a request wakes a sleeping service in a disposable cluster
+        run: bash deploy/k8s/scale-to-zero/smoke.sh

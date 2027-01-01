@@ -113,6 +113,19 @@
             <div class="bar"><strong>curl</strong><button data-copy="service-command">Copy code</button></div>
             <pre id="service-command" tabindex="0"></pre>
           </div>
+          <details id="video-jobs" hidden>
+            <summary>Resume a video after disconnecting</summary>
+            <p>Use this instead of the request above. Set <code>VIDEO_REQUEST_ID</code> to a unique value for each new video. If the connection drops, repeat the same request with the same value.</p>
+            <div class="terminal">
+              <div class="bar"><strong>Start a job</strong><button data-copy="video-submit">Copy code</button></div>
+              <pre id="video-submit" tabindex="0"></pre>
+            </div>
+            <p>Set <code>VIDEO_JOB_ID</code> to the returned <code>id</code>. Check again after the delay in <code>Retry-After</code>. Save the completed video within one hour of submission.</p>
+            <div class="terminal">
+              <div class="bar"><strong>Get the result</strong><button data-copy="video-result">Copy code</button></div>
+              <pre id="video-result" tabindex="0"></pre>
+            </div>
+          </details>
         </details>
       </div>
       <h3 id="chat-title" hidden>Chat</h3>

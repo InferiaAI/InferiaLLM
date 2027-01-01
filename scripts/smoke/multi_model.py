@@ -54,6 +54,21 @@ def compare(client, origin):
     for name in ("lab-model", "lab-echo"):
         if chat(client, origin, name, "Test route") != "Test route":
             raise SystemExit("A comparison route returned the wrong text")
+        # Record actual first-token and decode timings for both sides in Usage.
+        response = client.post(
+            origin + "/inf/v1/chat/completions",
+            headers={"x-sandbox": "true"},
+            json={
+                "model": name,
+                "messages": [{"role": "user", "content": "Compare two streaming routes"}],
+                "max_tokens": 32,
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            },
+        )
+        if (response.status_code != 200 or not response.text.rstrip().endswith("data: [DONE]")
+                or '"error"' in response.text):
+            raise SystemExit("A comparison stream did not finish")
     print("Verified saved comparison and both simulator routes.")
     return models["lab-model"]
 

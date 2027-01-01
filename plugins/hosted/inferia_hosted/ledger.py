@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+from contextlib import asynccontextmanager
 from importlib.resources import files
 from uuid import UUID
 
@@ -26,6 +27,7 @@ async def migrate(dsn: str) -> None:
                 "002_signup.sql",
                 "003_reporting.sql",
                 "004_credit_history.sql",
+                "005_video_jobs.sql",
             ):
                 await conn.execute(migrations.joinpath(name).read_text(encoding="utf-8"))
             await conn.execute(
@@ -47,6 +49,11 @@ async def start(dsn: str) -> None:
                FROM inferia_hosted.accounts a, inferia_hosted.grants g,
                     inferia_hosted.requests r, inferia_hosted.invitations i,
                     inferia_hosted.daily_usage d LIMIT 0"""
+        )
+        await db.execute(
+            """SELECT request_id, account_id, channel, fingerprint, status, size, seconds,
+                      handle, result_digest, expires_at, poll_after, lease
+               FROM inferia_hosted.video_jobs LIMIT 0"""
         )
         await signup_mode(db)
     except BaseException:
@@ -128,10 +135,24 @@ async def grant(account_id: UUID, amount_micros: int, reference: str, operator_i
         return True
 
 
-async def reserve(account_id: UUID, request_id: UUID, model: str, amount_micros: int) -> None:
+@asynccontextmanager
+async def _transaction(connection):
+    """A job transition and its ledger entry must commit together."""
+    if connection is not None:
+        if not connection.is_in_transaction():
+            raise RuntimeError("Expected an open ledger transaction")
+        yield connection
+    else:
+        async with pool().acquire() as conn, conn.transaction():
+            yield conn
+
+
+async def reserve(
+    account_id: UUID, request_id: UUID, model: str, amount_micros: int, *, connection=None,
+) -> None:
     """Reserve before dispatch. A request ID is single-use, including after refunds."""
     _check_count(amount_micros)
-    async with pool().acquire() as conn, conn.transaction():
+    async with _transaction(connection) as conn:
         created = await conn.fetchval(
             """INSERT INTO inferia_hosted.requests (request_id, account_id, model, reserved_micros)
                VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING true""",
@@ -151,13 +172,13 @@ async def reserve(account_id: UUID, request_id: UUID, model: str, amount_micros:
 
 async def settle(
     request_id: UUID, charge_micros: int, input_tokens: int, output_tokens: int,
-    *, operator_id: str | None = None, reason: str | None = None,
+    *, operator_id: str | None = None, reason: str | None = None, connection=None,
 ) -> None:
     """Finalize only once. A zero charge releases the entire reservation."""
     actual = (charge_micros, input_tokens, output_tokens)
     for value in actual:
         _check_count(value)
-    async with pool().acquire() as conn, conn.transaction():
+    async with _transaction(connection) as conn:
         row = await conn.fetchrow(
             """SELECT account_id, reserved_micros, charge_micros, input_tokens, output_tokens
                FROM inferia_hosted.requests WHERE request_id=$1 FOR UPDATE""", request_id,
@@ -168,6 +189,10 @@ async def settle(
             if tuple(row[2:]) != actual:
                 raise HTTPException(409, "Request already settled with different usage")
             return
+        if connection is None and operator_id and await conn.fetchval(
+            "SELECT true FROM inferia_hosted.video_jobs WHERE request_id=$1", request_id,
+        ):
+            raise HTTPException(409, "Video jobs settle automatically on retrieval or expiry")
         if charge_micros > row["reserved_micros"]:
             raise HTTPException(409, "Charge exceeds reservation")
         await conn.execute(

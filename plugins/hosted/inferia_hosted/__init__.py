@@ -18,7 +18,7 @@ class HostedExtension:
             return
         import httpx
         from fastapi.responses import FileResponse
-        from . import accounts, media, proxy, reporting
+        from . import accounts, media, proxy, reporting, video_jobs
         from .offer import SERVICE_PATHS
 
         original = app.router.lifespan_context
@@ -34,13 +34,20 @@ class HostedExtension:
                     raise RuntimeError("Invalid hosted model catalog or serving credentials") from None
                 application.state.hosted_hash_slots = asyncio.Semaphore(4)
                 application.state.hosted_service_slots = asyncio.Semaphore(config.service_concurrency())
+                application.state.hosted_video_limits = config.video_limits()
                 await ledger.start(config.database_url())
                 try:
                     async with httpx.AsyncClient(
                         timeout=httpx.Timeout(120, connect=5), trust_env=False,
                     ) as client:
                         application.state.hosted_client = client
-                        yield state
+                        # Outstanding holds survive restarts and catalog changes.
+                        cleanup = asyncio.create_task(video_jobs.cleanup())
+                        try:
+                            yield state
+                        finally:
+                            cleanup.cancel()
+                            await asyncio.gather(cleanup, return_exceptions=True)
                 finally:
                     await ledger.close()
 
@@ -48,6 +55,7 @@ class HostedExtension:
         app.include_router(accounts.router)
         app.include_router(proxy.router)
         app.include_router(media.router)
+        app.include_router(video_jobs.router)
         app.include_router(reporting.router)
 
         assets = Path(__file__).parent / "static"
@@ -81,6 +89,7 @@ class HostedExtension:
             ("GET", "/hosted/app.js"), ("GET", "/hosted/style.css"),
             ("GET", "/hosted/catalog"), ("GET", "/hosted/v1/models"),
             ("GET", "/hosted/v1/services"),
+            ("GET", "/hosted" + video_jobs.PATH), ("POST", "/hosted" + video_jobs.PATH),
             *(("POST", "/hosted" + path) for path in SERVICE_PATHS.values()),
             ("POST", "/hosted/v1/chat/completions"), ("POST", "/hosted/signup"),
             ("POST", "/hosted/login"), ("POST", "/hosted/logout"),

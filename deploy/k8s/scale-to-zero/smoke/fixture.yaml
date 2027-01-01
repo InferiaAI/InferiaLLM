@@ -1,0 +1,37 @@
+# Disposable kind cluster only. The smoke script creates the test certificates.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: chat-engine, namespace: inferia-cold}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: chat-engine}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: chat-engine}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 2
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: fixture
+          image: python:3.15-slim-bookworm@sha256:d774b04182cb28e408cc2857045ca7de23fcd4e813e901ea7c7038c0f43c8017
+          command: [python, -B, /fixture/server.py]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          readinessProbe:
+            httpGet: {path: /health, port: 8000, scheme: HTTPS}
+            periodSeconds: 1
+          volumeMounts:
+            - {name: fixture, mountPath: /fixture, readOnly: true}
+            - {name: tls, mountPath: /tls, readOnly: true}
+      volumes:
+        - name: fixture
+          configMap: {name: fixture}
+        - name: tls
+          secret: {secretName: engine-tls}

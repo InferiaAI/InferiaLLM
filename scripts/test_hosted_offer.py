@@ -144,3 +144,26 @@ def test_offers_reject_video_duration_outside_gateway_range(duration):
 def test_document_offers_require_bounded_inputs(limits):
     with pytest.raises(SystemExit):
         main(ARGS[:6] + ARGS[-6:] + ["--request-usd", "1", "--task", *limits])
+
+
+def test_chat_release_and_promotion_keep_the_public_name(capsys):
+    alias = ["--public-id", "support"]
+    candidate = ["--candidate", "qwen3-next", "--candidate-percent", "5",
+                 "--candidate-key-env", "INFERIA_SERVING_NEXT", "--candidate-channel", "public"]
+    main(ARGS + alias + candidate)
+    offer = Offer.model_validate(yaml.safe_load(capsys.readouterr().out)[0])
+    assert (offer.id, offer.deployment, offer.candidate.percent) == ("support", "qwen3-chat", 5)
+    for extra in (candidate[:2], ["--async-jobs"], candidate + ["--candidate-percent", "0"]):
+        with pytest.raises(SystemExit):
+            main(ARGS + alias + extra)
+    main(ARGS + alias + ["--deployment", "qwen3-next", "--key-env", "INFERIA_SERVING_NEXT"])
+    promoted = Offer.model_validate(yaml.safe_load(capsys.readouterr().out)[0])
+    assert promoted.id == offer.id and promoted.deployment == "qwen3-next" and promoted.candidate is None
+
+
+def test_async_video_offer_is_explicit(capsys):
+    args = ARGS[:6] + ARGS[-6:] + ["--request-usd", "1", "--size", "1280x720", "--max-characters", "256"]
+    main(args + ["--task", "video", "--seconds", "8", "--async-jobs"])
+    assert yaml.safe_load(capsys.readouterr().out)[0]["async_jobs"] is True
+    with pytest.raises(SystemExit):
+        main(args + ["--task", "image", "--async-jobs"])

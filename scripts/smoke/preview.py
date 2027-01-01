@@ -78,7 +78,7 @@ def check_restore(path, env, opts):
     print("Restored a fresh database and matched migration, usage and credit totals.")
 
 
-def provision(client, origin, kind, password):
+def provision(client, origin, kind, password, *, candidate=False):
     email = f"{kind}@example.com"
     if kind == "customer":
         account = api(
@@ -127,7 +127,8 @@ def provision(client, origin, kind, password):
                 or '"error"' in result.text
             ):
                 raise SystemExit("Incomplete distributor stream")
-        elif result.json()["choices"][0]["message"]["content"].strip() != message:
+        elif (result.json()["model"] != "lab-model" or
+              result.json()["choices"][0]["message"]["content"].strip() != ("Candidate" if candidate else message)):
             raise SystemExit("Customer echo mismatch")
     state = api(client, "GET", f"/hosted/admin/accounts/{account_id}")
     spent = state["total_spent_micros"]
@@ -245,6 +246,12 @@ def launch(path, env, cli, opts, *, expected, keep_open, services=()):
             offer["max_input_tokens"], 1024 - offer["max_output_tokens"]
         )
     catalog = path / "offers.yaml"
+    candidate = "INFERIA_SERVING_LAB_CANDIDATE" in env
+    if candidate:
+        offers[0]["candidate"] = {
+            "deployment": "lab-candidate", "service_key_env": "INFERIA_SERVING_LAB_CANDIDATE",
+            "channel": "public", "percent": 100,
+        }
     catalog.write_text(yaml.safe_dump(offers + list(services)))
     env.update(
         INFERIA_DASHBOARD_DIR=str(assets),
@@ -301,7 +308,7 @@ def launch(path, env, cli, opts, *, expected, keep_open, services=()):
             )
         secret = enroll_operator(client)
         password = gen_password()
-        customer = provision(client, origin, "customer", password)
+        customer = provision(client, origin, "customer", password, candidate=candidate)
         partner = provision(client, origin, "distributor", None)
         from scripts.smoke.distribution import verify_channels, verify_invitations
 

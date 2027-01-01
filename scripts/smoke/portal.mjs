@@ -109,7 +109,7 @@ async function exercise(page, lab) {
   step = "check service prices and customer examples";
   const { services } = await catalog.json();
   check(services.length === 7 && await el("#service-list tr").count() === services.length);
-  await click("#services summary");
+  await click("#services > details > summary");
   for (const service of services) {
     await el("#service").selectOption(service.id);
     const command = await text("#service-command");
@@ -120,10 +120,19 @@ async function exercise(page, lab) {
     if (service.task === "transcription") check(command.includes("@clip.wav"));
     if (service.task === "ocr") check(command.includes("@page.png"));
     if (service.task === "rerank") check(command.includes('"documents":["Returns","Shipping times"]'));
+    check(await el("#video-jobs").isVisible() === (service.task === "video"));
+    if (service.task === "video") {
+      await click("#video-jobs summary");
+      check((await text("#video-submit")).includes("Idempotency-Key:"));
+      check((await text("#video-submit")).includes(lab.url + "v1/videos/jobs"));
+      check((await text("#video-result")).includes("VIDEO_JOB_ID"));
+      await widths();
+      await copy("video-result");
+    }
   }
   await widths();
   await copy("service-command");
-  await click("#services summary");
+  await click("#services > details > summary");
 
   step = "create a customer and save the one-time key";
   await enter(randomUUID() + "@example.com", randomUUID(), true);
