@@ -8,11 +8,13 @@
 import { computeApi } from "@/lib/api";
 
 export interface MintBootstrapTokenRequest {
+  same_host?: boolean;
   pool_id: string;
   ttl_hours?: number;
 }
 
 export interface MintBootstrapTokenResponse {
+  same_host?: boolean;
   bootstrap_token: string;
   expires_at: number;
   pool_id: string;

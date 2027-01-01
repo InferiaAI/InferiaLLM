@@ -61,9 +61,9 @@ def test_no_up_generates_password_when_omitted(tmp_path):
     r = _run(["--no-up", "--yes", "--public-url", "https://h.io",
               "--superadmin-email", "admin@h.io", "--env-file", str(envf)], tmp_path)
     assert r.returncode == 0, r.stderr + r.stdout
-    # generated password surfaced to the user once
-    assert "password" in (r.stdout + r.stderr).lower()
-    assert 'SUPERADMIN_PASSWORD="' in envf.read_text()
+    assert "SUPERADMIN_PASSWORD" in r.stdout
+    password = envf.read_text().split('SUPERADMIN_PASSWORD="', 1)[1].split('"', 1)[0]
+    assert password and password not in r.stdout + r.stderr
 
 
 def test_existing_env_not_overwritten_without_force(tmp_path):
@@ -90,6 +90,74 @@ def test_force_regenerates_but_preserves_secret_key(tmp_path):
     text = envf.read_text()
     assert 'SECRET_ENCRYPTION_KEY="OLDKEY"' in text  # preserved across --force
     assert 'POSTGRES_PASSWORD="oldpg"' in text
+
+
+def test_force_keeps_site_and_plugin_settings_and_applies_overrides(tmp_path):
+    envf = tmp_path / "site.env"
+    settings = """# Operator choices
+INFERIA_BUILD_PLUGINS="hosted,managed-endpoints"
+INFERIA_EXTENSIONS=hosted
+INFERIA_HOSTED_ENABLED=true
+INFERIA_HOSTED_MODELS_FILE=/etc/inferia/recipes/hosted.yaml
+INFERIA_HOSTED_SUPPORT_EMAIL=billing@example.com
+INFERIA_SERVING_CHAT_KEY='keep$literal "quoted" # text' # do not expand
+INFERIA_BUILD_EXTRAS=k8s
+INFERIA_COMPUTE_PROVIDERS='worker,k8s'
+COMPOSE_FILE=docker-compose.yml:deploy/compose.kind.yaml
+INFERIA_WORKER_JWT_SECRET=worker-secret
+INFERIA_MODEL_MIRROR_BASE=https://mirror.example.com/api
+INFERIA_TARGET_FIRST_TOKEN_MS=420
+FORWARDED_ALLOW_IPS=10.0.0.4
+OIDC_ROLE_MAP='{"staff":"member"}'
+INFERIA_HF_TOKEN=private-hf-token
+"""
+    envf.write_text(settings + """JWT_SECRET_KEY=old-session
+INTERNAL_API_KEY=old-internal
+APP_PORT='9000' # private port
+AUTH_PROVIDER=oidc
+EXTERNAL_AUTH_URL=https://id.example.com
+OAUTH_CLIENT_ID=client
+OAUTH_REDIRECT_URI=https://old.example.com/auth/callback
+SUPERADMIN_EMAIL=owner@example.com
+SUPERADMIN_PASSWORD=private-superadmin
+DASHBOARD_API_GATEWAY_URL=https://old.example.com/api
+""")
+    args = ["--no-up", "--yes", "--force", "--env-file", str(envf),
+            "--public-url", "https://new.example.com"]
+    first = _run(args, tmp_path)
+    assert first.returncode == 0
+    merged = envf.read_text()
+    assert merged.startswith(settings)
+    assert "APP_PORT='9000'" in merged and "AUTH_PROVIDER=oidc" in merged
+    assert "SUPERADMIN_EMAIL=owner@example.com" in merged
+    assert "SUPERADMIN_PASSWORD=private-superadmin" in merged
+    assert 'OAUTH_REDIRECT_URI="https://new.example.com/auth/callback"' in merged
+    assert 'DASHBOARD_API_GATEWAY_URL="https://new.example.com/api"' in merged
+    assert "old-session" not in merged and "old-internal" not in merged
+    second = _run([*args, "--app-port", "9001", "--auth-mode", "local",
+                   "--superadmin-password", "new-private-password", "--hf-token", "new-private-hf"], tmp_path)
+    assert second.returncode == 0
+    updated = envf.read_text()
+    assert 'APP_PORT="9001"' in updated and 'AUTH_PROVIDER="local"' in updated
+    assert 'EXTERNAL_AUTH_URL=""' in updated and 'OAUTH_CLIENT_ID=""' in updated
+    assert 'SUPERADMIN_PASSWORD="new-private-password"' in updated
+    assert 'INFERIA_HF_TOKEN="new-private-hf"' in updated
+    assert updated.count("INFERIA_SERVING_CHAT_KEY=") == 1
+    assert stat.S_IMODE(envf.stat().st_mode) == 0o600
+    for secret in ("keep$literal", "worker-secret", "private-hf", "private-superadmin", "new-private"):
+        assert secret not in first.stdout + first.stderr + second.stdout + second.stderr
+
+
+def test_force_refuses_multiline_assignment_without_replacing_file(tmp_path):
+    envf = tmp_path / "site.env"
+    previous = "PLUGIN_SECRET='secret-line-one\nJWT_SECRET_KEY=still-part-of-secret\n'\n"
+    envf.write_text(previous)
+    result = _run(["--no-up", "--yes", "--force", "--env-file", str(envf),
+                   "--public-url", "https://new.example.com"], tmp_path)
+    assert result.returncode != 0
+    assert "line 1" in result.stderr
+    assert "secret-line-one" not in result.stdout + result.stderr
+    assert envf.read_text() == previous
 
 
 def test_bad_url_fails(tmp_path):

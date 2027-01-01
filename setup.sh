@@ -32,7 +32,7 @@ ENV_FILE="${INFERIA_ENV_FILE:-$SCRIPT_DIR/.env}"
 PUBLIC_URL=""
 APP_PORT="8000"
 APP_PORT_EXPLICIT=0
-AUTH_MODE="local"
+AUTH_MODE=""
 SUPERADMIN_EMAIL=""
 PASSWORD=""
 EXTERNAL_AUTH_URL=""
@@ -55,7 +55,6 @@ K8S_NETWORK="kind"
 # Matches container_name in docker-compose.yml.
 APP_CONTAINER="inferia-app"
 FOLLOW_LOGS=0
-GEN_PW=""
 NO_INSTALL_DOCKER=0
 
 # How docker is invoked. Normally just `docker`; if the daemon is only reachable
@@ -121,7 +120,7 @@ Generation (used when .env is missing, or with --force):
   --worker-image REPO       Worker repository without tag (default inferia-worker)
   --worker-image-tag TAG    Worker image tag (default local)
   --hf-token TOKEN          Default HuggingFace token (optional)
-  --force                   Regenerate .env (preserves secret key + DB password)
+  --force                   Keep site settings, apply overrides and rotate session and internal keys
   --env-file PATH           Target .env path (default ./.env)
 
 Lifecycle:
@@ -197,10 +196,14 @@ default_email_from_url() {
 _env_get() {
   [[ -f "$ENV_FILE" ]] || return 0
   local line val
-  line="$(grep -E "^$1=" "$ENV_FILE" 2>/dev/null | tail -n1)" || true
+  line="$(grep -E "^[[:space:]]*$1[[:space:]]*=" "$ENV_FILE" 2>/dev/null | tail -n1)" || true
   [[ -z "$line" ]] && return 0
   val="${line#*=}"
-  val="${val%\"}"; val="${val#\"}"   # strip surrounding double quotes
+  # These setup options are single-line values. Keep a trailing comment
+  # outside the value when recovering flags from the operator's file.
+  val="$(printf '%s' "$val" | sed -E 's/[[:space:]]+#.*$//;s/^[[:space:]]+//;s/[[:space:]]+$//')"
+  val="${val%\"}"; val="${val#\"}"
+  val="${val%\'}"; val="${val#\'}"
   printf '%s' "$val"
 }
 
@@ -274,13 +277,15 @@ generate_env() {
   if [[ -f "$ENV_FILE" ]]; then
     if [[ $FORCE -eq 0 ]]; then
       ok "$ENV_FILE already exists — keeping it"
-      step "use --force to regenerate (secrets + DB password are preserved)"
+      step "use --force to apply setup overrides and rotate session and internal keys"
       return 0
     fi
     merge_args=(--merge "$ENV_FILE")
-    step "Regenerating $ENV_FILE (preserving secret key + DB password)"
+    step "Keeping site settings and rotating session and internal keys"
+    load_env_settings
+    [[ -n "$AUTH_MODE" ]] || AUTH_MODE="$(_env_get AUTH_PROVIDER)"
   fi
-
+  AUTH_MODE="${AUTH_MODE:-local}"
   collect_inputs
 
   kv "Public URL" "$PUBLIC_URL"
@@ -315,17 +320,16 @@ generate_env() {
     die "failed to generate .env"
   fi
 
-  local tmp_env="${ENV_FILE}.tmp.$$"
-  ( umask 077; cat "$tmp_out" >"$tmp_env" )
+  local tmp_env
+  tmp_env="$(mktemp "${ENV_FILE}.tmp.XXXXXXXX")"
+  cat "$tmp_out" >"$tmp_env"
   mv -f "$tmp_env" "$ENV_FILE"
   chmod 600 "$ENV_FILE"
   ok "Wrote $ENV_FILE (chmod 600)"
 
-  if grep -q '^GENERATED_SUPERADMIN_PASSWORD=' "$tmp_err"; then
-    GEN_PW="$(sed -n 's/^GENERATED_SUPERADMIN_PASSWORD=//p' "$tmp_err")"
-    ok "Generated a random superadmin password"
-    printf '    %ssuperadmin password:%s %s%s%s\n' "$C_DIM" "$C_RESET" "$C_BOLD" "$GEN_PW" "$C_RESET"
-    step "stored in $ENV_FILE as SUPERADMIN_PASSWORD — change it after first login"
+  if grep -qx 'GENERATED_SUPERADMIN_PASSWORD' "$tmp_err"; then
+    ok "Generated a superadmin password in $ENV_FILE under SUPERADMIN_PASSWORD"
+    step "Read it privately and change it after first login"
   fi
 }
 
@@ -842,7 +846,6 @@ summary() {
   kv "Readiness"  "$(app_probe_origin)/readyz"
   kv "API health" "${base}/api/health"
   kv "Superadmin" "${SUPERADMIN_EMAIL}"
-  [[ -n "$GEN_PW" ]] && kv "Password" "${GEN_PW}  ${C_DIM}(generated — change after login)${C_RESET}"
   kv "Env file"   "${ENV_FILE}"
   [[ $SETUP_K8S -eq 1 ]] && kv "Kubernetes" "kind cluster ${K8S_CLUSTER}"
   echo

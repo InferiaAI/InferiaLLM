@@ -33,7 +33,7 @@ cd InferiaLLM
 curl --fail http://localhost:8000/readyz
 ```
 
-Open the [dashboard](http://localhost:8000), sign in with the setup credentials and change the initial password. Follow **Setup guide** to connect compute and launch a model. No GPUs are allocated during installation.
+Open the [dashboard](http://localhost:8000). Sign in with `SUPERADMIN_EMAIL` and `SUPERADMIN_PASSWORD` from the private `.env` file and change the initial password. Follow **Setup guide** to connect compute and launch a model. Installation allocates no GPUs.
 
 ### Send a request
 

@@ -505,10 +505,10 @@ def test_cli_generate_env_local_emits_env():
     Fernet(env["SECRET_ENCRYPTION_KEY"].encode())  # valid
 
 
-def test_cli_generates_password_to_stderr():
+def test_cli_reports_generation_without_logging_password():
     r = _run(["generate-env", "--public-url", "https://h.io", "--email", "a@h.io"])
     assert r.returncode == 0, r.stderr
-    assert "GENERATED_SUPERADMIN_PASSWORD=" in r.stderr
+    assert r.stderr.strip() == "GENERATED_SUPERADMIN_PASSWORD"
     env = mod.parse_env_text(r.stdout)
     assert len(env["SUPERADMIN_PASSWORD"]) >= 8
 
@@ -565,7 +565,7 @@ def test_main_generates_password_inprocess(capsys):
     rc = mod.main(["generate-env", "--public-url", "https://h.io", "--email", "a@h.io"])
     assert rc == 0
     cap = capsys.readouterr()
-    assert "GENERATED_SUPERADMIN_PASSWORD=" in cap.err
+    assert cap.err.strip() == "GENERATED_SUPERADMIN_PASSWORD"
 
 
 def test_main_sso_inprocess(capsys):

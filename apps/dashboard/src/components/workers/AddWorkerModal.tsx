@@ -67,6 +67,7 @@ type Setup = MintBootstrapTokenResponse & { compose_snippet: string; worker_imag
 
 export default function AddWorkerModal({ poolId, poolName, onClose }: Props) {
   const [hours, setHours] = useState("1");
+  const [sameHost, setSameHost] = useState(false);
   const [result, setResult] = useState<Setup>();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -77,9 +78,11 @@ export default function AddWorkerModal({ poolId, poolName, onClose }: Props) {
     setLoading(true);
     setError("");
     try {
-      const data = await mintBootstrapToken({ pool_id: poolId, ttl_hours: Number(hours) });
+      const data = await mintBootstrapToken({
+        pool_id: poolId, ttl_hours: Number(hours), ...(sameHost && { same_host: true }),
+      });
       const { compose_snippet, worker_image } = data;
-      if (data.pool_id !== poolId || !compose_snippet?.trim() || !worker_image?.trim() ||
+      if (Boolean(data.same_host) !== sameHost || data.pool_id !== poolId || !compose_snippet?.trim() || !worker_image?.trim() ||
           !data.env_snippet?.trim() || !Number.isFinite(data.expires_at)) {
         setError("Incomplete setup files. Check the gateway and controller versions, then try again.");
         return;
@@ -109,6 +112,10 @@ export default function AddWorkerModal({ poolId, poolName, onClose }: Props) {
         {!result ? (
           <form className="space-y-5" onSubmit={event => { event.preventDefault(); void generate(); }}>
             <p>The template reserves all NVIDIA GPUs. Install the driver and NVIDIA Container Toolkit. Verify the devices with <code>nvidia-smi -L</code> and check <code>docker compose version</code>.</p>
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={sameHost} disabled={loading} onChange={event => setSameHost(event.target.checked)} />
+              This GPU host also runs InferiaLLM with Docker Compose
+            </label>
             <div>
               <label htmlFor="worker-token-ttl" className="font-medium">Token lifetime (hours)</label>
               <input id="worker-token-ttl" type="number" min={1} max={24} step={1} required autoFocus
@@ -137,9 +144,13 @@ export default function AddWorkerModal({ poolId, poolName, onClose }: Props) {
               <li>{result.worker_image === "inferia-worker:local"
                 ? <>On that host, build from the InferiaLLM repository root with <code>docker build -t inferia-worker:local apps/worker</code>. Return to the setup directory.</>
                 : <>Make sure <code className="break-all">{result.worker_image}</code> is available locally or the host can access its registry.</>}</li>
-              <li>In <code>.env</code>, replace <code>NODE_NAME</code> with a unique host name.
-                Set <code>CONTROL_PLANE_URL</code> to the gateway reachable from the worker, usually ending in <code>/api</code>.
-                Set <code>WORKER_ADVERTISE_URL</code> to the host address reachable from the gateway on <code>INFERENCE_PORT</code> (default 8080). For a remote host use a routable address instead of localhost. Restrict this port to trusted networks.</li>
+              <li>Verify each GPU name and memory size before registering.
+                <pre className="mt-2 overflow-auto border p-3 text-xs">{`docker run --rm --network none --gpus all ${result.worker_image} check-gpu`}</pre>
+              </li>
+              <li>In <code>.env</code>, replace <code>NODE_NAME</code> with a unique host name. {result.same_host
+                ? <>Keep the two internal addresses. Check <code>WORKER_NETWORK</code> against the platform network in <code>docker network ls</code>. No host port is published.</>
+                : <>Set <code>CONTROL_PLANE_URL</code> to the gateway reachable from the worker, usually ending in <code>/api</code>.
+                  Set <code>WORKER_ADVERTISE_URL</code> to the host address reachable from the gateway on <code>INFERENCE_PORT</code> (default 8080). Use a routable address instead of localhost. Restrict this port to trusted networks.</>}</li>
               <li>From the setup directory, verify Compose and start the worker.
                 <pre className="mt-2 overflow-auto border p-3 text-xs">{`docker compose config --quiet
 docker compose up -d

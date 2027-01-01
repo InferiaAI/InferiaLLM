@@ -67,6 +67,16 @@ func newHTTPApp(cfg *config.Config, docker dockerclient.Client, rt *runtime.Runt
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "check-gpu" {
+		gpus, err := telemetry.CheckGPUs()
+		if err != nil {
+			log.Fatalf("GPU check failed. Check the NVIDIA driver and container toolkit. %v", err)
+		}
+		for i, gpu := range gpus {
+			fmt.Printf("GPU %d  %s  %d MiB\n", i, gpu.Name, gpu.MemoryTotalMiB)
+		}
+		return
+	}
 	// Pre-set TOKEN_FILE_PRESENT so config validation accepts a missing
 	// BOOTSTRAP_TOKEN when the persisted token already exists.
 	tokenPath := os.Getenv("TOKEN_FILE")
@@ -119,6 +129,12 @@ func main() {
 		runtimeInfo.Kind, runtimeInfo.InstanceID, runtimeInfo.Region, runtimeInfo.AvailabilityZone)
 
 	gpus, _ := telemetry.ReadGPU()
+	for _, gpu := range gpus {
+		if gpu.MemoryTotalMiB == 0 {
+			log.Print("GPU memory unavailable. Run the worker check-gpu command before deploying models.")
+			break
+		}
+	}
 	mem, _ := telemetry.ReadMemory()
 
 	// Bootstrap if no token persisted.

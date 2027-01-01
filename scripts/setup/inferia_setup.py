@@ -108,6 +108,8 @@ def validate_no_env_breaking(value: str, field: str) -> str:
     user-supplied free-form fields (email, IdP URL, OAuth client id, HF token)
     must too, or a stray character silently corrupts the file.
     """
+    if "\n" in value or "\r" in value:
+        raise SetupError(f"{field} must fit on one line")
     bad = sorted(_FORBIDDEN_PW & set(value or ""))
     if bad:
         raise SetupError(
@@ -288,31 +290,16 @@ def build_env(
     return env
 
 
-# Settings preserved across a --force regeneration: rotating the Fernet
-# key would orphan encrypted DB rows. Changing the PostgreSQL major version
-# or password would break access to the existing pgdata volume.
-_PRESERVE_KEYS = (
-    "INFERIA_DEPLOYMENT_RECIPES_FILE",
-    "INFERIA_WORKER_JWT_SECRET",
-    "SECRET_ENCRYPTION_KEY",
-    "LOG_ENCRYPTION_KEY",
-    "INFERIA_POSTGRES_RELEASE",
-    "POSTGRES_PASSWORD",
-    "PG_ADMIN_PASSWORD",
-    "DATABASE_URL",
-)
-
-
-def merge_preserve(existing: dict, fresh: dict) -> dict:
-    """Return ``fresh`` with preserve-list keys overridden by ``existing`` when set."""
-    out = dict(fresh)
-    for k in _PRESERVE_KEYS:
-        if existing.get(k):
-            out[k] = existing[k]
+def merge_preserve(existing: dict, fresh: dict, *, overrides=()) -> dict:
+    """Keep site settings by default, including keys owned by installed plugins."""
+    replace = {"JWT_SECRET_KEY", "INTERNAL_API_KEY", *overrides}
+    out = {**fresh, **{k: v for k, v in existing.items() if k not in replace}}
     if existing.get("JWT_SECRET_KEY") and not existing.get("INFERIA_WORKER_JWT_SECRET"):
         # Older installations enrolled workers using the original user key.
         # Preserve those registrations while rotating the user-session key.
-        out["INFERIA_WORKER_JWT_SECRET"] = existing["JWT_SECRET_KEY"]
+        out["INFERIA_WORKER_JWT_SECRET"] = validate_no_env_breaking(
+            existing["JWT_SECRET_KEY"], "legacy worker signing key"
+        )
     return out
 
 
@@ -384,22 +371,50 @@ def render_env_from_template(template: str, env: dict) -> str:
     return "\n".join(out) + "\n"
 
 
-def parse_env_text(text: str) -> dict:
-    """Parse ``KEY=VALUE`` / ``KEY="VALUE"`` lines, ignoring comments and blanks."""
-    out: dict[str, str] = {}
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
+def parse_env_text(text: str, *, strict=False) -> dict:
+    """Read single-line assignments. Reject unsupported syntax before rewriting."""
+    settings = {}
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
             continue
-        key, _, val = line.partition("=")
-        key = key.strip()
-        if not key:
+        match = _ENV_ASSIGN_RE.match(line)
+        if not match:
+            if strict:
+                raise SetupError(f"cannot safely regenerate line {number}. Use one KEY=value per line.")
             continue
-        val = val.strip()
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-            val = val[1:-1]
-        out[key] = val
-    return out
+        key = match.group(1)
+        raw = line[match.end():].strip()
+        if raw.startswith(("'", '"')):
+            quote = raw[0]
+            quoted = re.fullmatch(rf"{quote}((?:\\.|[^{quote}\\])*){quote}\s*(?:#.*)?", raw)
+            if not quoted:
+                raise SetupError(f"cannot safely regenerate quoted value on line {number}. Use a single line.")
+            settings[key] = quoted.group(1)
+        else:
+            settings[key] = re.split(r"\s+#", raw, maxsplit=1)[0]
+    return settings
+
+
+def _overrides(a, existing: dict, fresh: dict) -> set[str]:
+    """Only change supplied options and URLs previously derived by setup."""
+    keys = {"SUPERADMIN_EMAIL"}
+    for option, key in (
+        (a.password, "SUPERADMIN_PASSWORD"), (a.app_port, "APP_PORT"),
+        (a.worker_image, "INFERIA_WORKER_IMAGE"), (a.worker_image_tag, "INFERIA_WORKER_IMAGE_TAG"),
+        (a.hf_token, "INFERIA_HF_TOKEN"), (a.oauth_client_id, "OAUTH_CLIENT_ID"),
+    ):
+        if option:
+            keys.add(key)
+    if a.external_auth_url:
+        keys.update(("EXTERNAL_AUTH_URL", "EXTERNAL_AUTH_ISSUER"))
+    if fresh["AUTH_PROVIDER"] != existing.get("AUTH_PROVIDER", "local"):
+        keys.update(("AUTH_PROVIDER", "EXTERNAL_AUTH_URL", "EXTERNAL_AUTH_ISSUER",
+                     "OAUTH_CLIENT_ID", "OAUTH_REDIRECT_URI"))
+    gateway = existing.get("DASHBOARD_API_GATEWAY_URL", "")
+    if gateway.endswith("/api"):
+        previous = derive_urls(gateway[:-4])
+        keys.update(k for k, v in previous.items() if existing.get(k) == v)
+    return keys
 
 
 # --------------------------------------------------------------------------- #
@@ -420,35 +435,39 @@ def _cmd_generate_env(a: argparse.Namespace) -> int:
             "LOG_ENCRYPTION_KEY": gen_hex(32),
         }
         existing = {}
+        site_text = None
         if a.merge and os.path.isfile(a.merge):
-            with open(a.merge, "r", encoding="utf-8") as fh:
-                existing = parse_env_text(fh.read())
+            site_text = Path(a.merge).read_text(encoding="utf-8")
+            existing = parse_env_text(site_text, strict=True)
         env = build_env(
             origin=origin,
-            app_port=int(a.app_port),
-            auth_mode=a.auth_mode,
+            app_port=int(a.app_port or existing.get("APP_PORT", "8000")),
+            auth_mode=a.auth_mode or existing.get("AUTH_PROVIDER", "local"),
             email=a.email,
             password=password,
             pg_password=gen_password(24),
             secrets_map=secrets_map,
-            external_auth_url=a.external_auth_url,
-            oauth_client_id=a.oauth_client_id,
+            external_auth_url=a.external_auth_url or existing.get("EXTERNAL_AUTH_URL"),
+            oauth_client_id=a.oauth_client_id or existing.get("OAUTH_CLIENT_ID"),
             worker_image=a.worker_image or existing.get("INFERIA_WORKER_IMAGE") or DEFAULT_WORKER_IMAGE,
             worker_image_tag=a.worker_image_tag or existing.get("INFERIA_WORKER_IMAGE_TAG") or DEFAULT_WORKER_IMAGE_TAG,
             hf_token=a.hf_token,
         )
         if existing:
-            env = merge_preserve(existing, env)
+            generated = generated and "SUPERADMIN_PASSWORD" not in existing
+            env = merge_preserve(existing, env, overrides=_overrides(a, existing, env))
+            # Compose treats single quotes, interpolation and comments differently.
+            # Patch the original file in place rather than re-quoting operator values.
+            env = {k: v for k, v in env.items() if existing.get(k) != v}
 
-        # Resolve the template to mirror: explicit --template wins, else the
-        # repo-root .env.example next to this helper, if present.
+        # For new installations, mirror --template or the bundled example.
         template_path = a.template
         if template_path is None:
             dp = default_template_path()
             if dp.is_file():
                 template_path = str(dp)
-        template_text = None
-        if template_path and os.path.isfile(template_path):
+        template_text = site_text
+        if not template_text and template_path and os.path.isfile(template_path):
             with open(template_path, "r", encoding="utf-8") as fh:
                 template_text = fh.read()
     except (SetupError, ValueError) as exc:
@@ -456,9 +475,8 @@ def _cmd_generate_env(a: argparse.Namespace) -> int:
         return 2
 
     if generated:
-        # surface the auto-generated password to the orchestrator via stderr
-        print(f"GENERATED_SUPERADMIN_PASSWORD={env['SUPERADMIN_PASSWORD']}",
-              file=sys.stderr)
+        # The secret belongs in the private environment file, never in logs.
+        print("GENERATED_SUPERADMIN_PASSWORD", file=sys.stderr)
     if template_text is not None:
         sys.stdout.write(render_env_from_template(template_text, env))
     else:
@@ -473,8 +491,8 @@ def main(argv=None) -> int:
 
     g = sub.add_parser("generate-env", help="render a complete .env to stdout")
     g.add_argument("--public-url", required=True)
-    g.add_argument("--app-port", default="8000")
-    g.add_argument("--auth-mode", default="local", choices=AUTH_MODES)
+    g.add_argument("--app-port")
+    g.add_argument("--auth-mode", choices=AUTH_MODES)
     g.add_argument("--email", required=True)
     g.add_argument("--password", default="")
     g.add_argument("--external-auth-url", default=None)
@@ -482,7 +500,7 @@ def main(argv=None) -> int:
     g.add_argument("--worker-image", default=os.getenv("INFERIA_WORKER_IMAGE"))
     g.add_argument("--worker-image-tag", default=os.getenv("INFERIA_WORKER_IMAGE_TAG"))
     g.add_argument("--hf-token", default="")
-    g.add_argument("--merge", default=None, help="existing .env to preserve secrets from")
+    g.add_argument("--merge", default=None, help="existing .env whose site settings to keep")
     g.add_argument("--template", default=None,
                    help="path to a .env.example to mirror line-for-line "
                         "(default: repo-root .env.example; falls back to a flat "

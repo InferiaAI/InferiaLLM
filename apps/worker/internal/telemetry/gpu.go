@@ -1,11 +1,15 @@
 package telemetry
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // GPUInfo describes one GPU's current memory state.
@@ -25,11 +29,19 @@ type commandRunner func() (string, error)
 type devLister func() ([]string, error)
 
 func defaultNvidiaSMI() (string, error) {
-	out, err := exec.Command(
+	// A stuck driver must not block registration or future heartbeats.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx,
 		"nvidia-smi",
 		"--query-gpu=name,memory.total,memory.used,utilization.gpu",
 		"--format=csv,noheader,nounits",
-	).Output()
+	)
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
 	if err != nil {
 		return "", err
 	}
@@ -48,16 +60,31 @@ func defaultListDev() ([]string, error) {
 	return out, nil
 }
 
-// ReadGPU reports the GPUs visible to this process. It first tries
-// nvidia-smi (which yields real model names + memory totals); if the
-// binary is missing or fails — common in distroless / minimal images —
-// it falls back to counting /dev/nvidia[0-9]+ device files exposed by
-// the NVIDIA container runtime. The fallback can't recover the model
-// name (no driver to query), so it reports "NVIDIA" and zero memory.
-// Callers that care about real memory totals (e.g. scheduler-driven
-// VRAM checks) must use a worker image that ships nvidia-smi; callers
-// that only care about GPU count (the placement filter only multiplies
-// `replicas * gpu_per_replica`) get accurate counts either way.
+// CheckGPUs verifies inventory before consuming a registration token.
+// Every reported card needs a usable model and memory capacity.
+func CheckGPUs() ([]GPUInfo, error) {
+	return checkGPUs(defaultNvidiaSMI)
+}
+
+func checkGPUs(run commandRunner) ([]GPUInfo, error) {
+	out, err := run()
+	if err != nil {
+		return nil, fmt.Errorf("nvidia-smi: %w", err)
+	}
+	gpus, err := parseNvidiaSMI(out)
+	if err != nil || len(gpus) == 0 || len(gpus) != len(strings.Split(strings.TrimSpace(out), "\n")) {
+		return nil, errors.New("no GPUs or incomplete output from nvidia-smi")
+	}
+	for i, gpu := range gpus {
+		if gpu.Name == "" || gpu.Name == "[N/A]" || gpu.MemoryTotalMiB == 0 || gpu.MemoryUsedMiB > gpu.MemoryTotalMiB {
+			return nil, fmt.Errorf("invalid GPU name or memory on row %d", i+1)
+		}
+	}
+	return gpus, nil
+}
+
+// ReadGPU keeps CPU hosts usable and falls back to a count of device files
+// when the driver is unavailable. This fallback has no memory information.
 func ReadGPU() ([]GPUInfo, error) {
 	return readGPUFrom(defaultNvidiaSMI, defaultListDev)
 }

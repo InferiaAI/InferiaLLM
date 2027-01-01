@@ -107,9 +107,13 @@ def _cmd_token(args) -> None:
 
 def _cmd_compose(args) -> None:
     base = _orchestration_base(args)
+    same_host = getattr(args, "same_host", False)
+    if same_host and args.inference_port != 8080:
+        sys.exit("--inference-port only applies to a remote worker")
     payload = json.dumps({
         "pool_id": args.pool_id,
         "ttl_hours": int(args.ttl_hours),
+        "same_host": same_host,
     }).encode("utf-8")
     status, body = _http_request(
         "POST",
@@ -123,17 +127,21 @@ def _cmd_compose(args) -> None:
     data = json.loads(body)
 
     # Patch in the operator-supplied NODE_NAME + WORKER_ADVERTISE_URL.
+    if data.get("same_host", False) != same_host:
+        sys.exit("The controller does not support this worker network mode. Check its version.")
+    advertise_url = "http://inferia-worker:8080" if same_host else args.advertise_url
     env_lines = []
     for line in data["env_snippet"].splitlines():
         if line.startswith("NODE_NAME="):
             env_lines.append(f"NODE_NAME={args.node_name}")
         elif line.startswith("WORKER_ADVERTISE_URL="):
-            env_lines.append(f"WORKER_ADVERTISE_URL={args.advertise_url}")
+            env_lines.append(f"WORKER_ADVERTISE_URL={advertise_url}")
         elif not line.startswith(("INFERIA_WORKER_IMAGE=", "INFERENCE_PORT=")):
             env_lines.append(line)
     image = args.worker_image or data.get("worker_image") or LOCAL_WORKER_REF
     env_lines.append(f"INFERIA_WORKER_IMAGE={image}")
-    env_lines.append(f"INFERENCE_PORT={int(args.inference_port)}")
+    if not same_host:
+        env_lines.append(f"INFERENCE_PORT={int(args.inference_port)}")
     env_blob = "\n".join(env_lines) + "\n"
 
     out_dir = Path(args.out_dir).expanduser().resolve()
@@ -142,20 +150,24 @@ def _cmd_compose(args) -> None:
     env_file.touch(mode=0o600)
     env_file.chmod(0o600)
     env_file.write_text(env_blob)
-    (out_dir / "docker-compose.yml").write_text(compose_template(image))
+    (out_dir / "docker-compose.yml").write_text(compose_template(image, same_host=same_host))
 
     print(f"# scaffolded inferia-worker deploy at {out_dir}")
     print(f"#   pool_id       : {data['pool_id']}")
     print(f"#   node_name     : {args.node_name}")
-    print(f"#   advertise_url : {args.advertise_url}")
+    print(f"#   advertise_url : {advertise_url}")
     print()
-    print("# On the dedicated GPU host:")
+    print("# On the GPU host:")
     if image == LOCAL_WORKER_REF:
         print("#   From the InferiaLLM repository root:")
         print("#   docker build -t inferia-worker:local apps/worker")
     elif not has_registry(image):
         print("#   Load or build your local worker image before starting Compose.")
+    print(f"#   docker run --rm --network none --gpus all {image} check-gpu")
     print(f"#   cd {out_dir}")
+    if same_host:
+        print("#   Confirm WORKER_NETWORK matches the platform network in docker network ls.")
+    print("#   docker compose config --quiet")
     print("#   docker compose up -d")
     print("#   docker compose logs -f")
 

@@ -627,8 +627,13 @@ def main(argv=None):
         "--node-name", required=True,
         help="Stable node name unique within the pool",
     )
-    cmp_p.add_argument(
-        "--advertise-url", required=True,
+    connection = cmp_p.add_mutually_exclusive_group(required=True)
+    connection.add_argument(
+        "--same-host", action="store_true",
+        help="Join the local InferiaLLM Compose network without publishing a worker port",
+    )
+    connection.add_argument(
+        "--advertise-url",
         help="URL the control plane will use to reach this worker's inference port",
     )
     cmp_p.add_argument(
