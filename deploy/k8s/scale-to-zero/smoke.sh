@@ -8,6 +8,12 @@ cluster="inferia-cold-$(openssl rand -hex 8)"
 export KUBECONFIG="$lab/kubeconfig" HELM_CACHE_HOME="$lab/cache" HELM_CONFIG_HOME="$lab/config" HELM_DATA_HOME="$lab/data"
 unset HELM_KUBECONTEXT HELM_KUBEAPISERVER HELM_KUBETOKEN HELM_KUBECAFILE
 cleanup() {
+  if [[ "$?" != 0 && -f "$KUBECONFIG" ]] && [[ $(kubectl config current-context) == "kind-$cluster" ]]; then
+    kubectl -n inferia-cold get deploy,pod,svc,interceptorroute,scaledobject,hpa || true
+    kubectl -n keda get pod,svc || true
+    kubectl -n inferia-cold get events --sort-by=.lastTimestamp | tail -20 || true
+    kubectl -n keda logs -l app.kubernetes.io/component=interceptor --tail=10 || true
+  fi
   kind delete cluster --name "$cluster" --kubeconfig "$KUBECONFIG"
   rm -rf -- "$lab"
 }
@@ -32,14 +38,25 @@ kubectl apply -f network.yaml
 
 # One short-lived CA and distinct identities for the two TLS hops.
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=Fixture \
-  -addext 'basicConstraints=critical,CA:TRUE' -keyout "$lab/ca.key" -out "$lab/ca.crt" 2>/dev/null
+  -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
+  -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+  -addext 'subjectKeyIdentifier=hash' -keyout "$lab/ca.key" -out "$lab/ca.crt" 2>/dev/null
 certificate() {
   local ns="$1" secret="$2" hostname="$3"
   openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$hostname" \
     -keyout "$lab/$secret.key" -out "$lab/$secret.csr" 2>/dev/null
-  printf 'subjectAltName=DNS:%s\n' "$hostname" > "$lab/ext"
+  cat > "$lab/ext" <<EOF
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:$hostname
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid:always
+EOF
   openssl x509 -req -in "$lab/$secret.csr" -CA "$lab/ca.crt" -CAkey "$lab/ca.key" \
     -CAcreateserial -days 1 -extfile "$lab/ext" -out "$lab/$secret.crt"
+  openssl verify -x509_strict -purpose sslserver -verify_hostname "$hostname" \
+    -CAfile "$lab/ca.crt" "$lab/$secret.crt"
   kubectl -n "$ns" create secret tls "$secret" --key="$lab/$secret.key" --cert="$lab/$secret.crt"
 }
 certificate keda cold-proxy-tls chat-proxy.inferia-cold.svc.cluster.local
