@@ -13,12 +13,14 @@ import { MediaInterface } from "@/components/sandbox/MediaInterface";
 import { cn } from "@/lib/utils";
 import { SandboxError } from "@/lib/sandboxGateway";
 import { useSandboxTask } from "@/hooks/useSandboxTask";
+import { supportsChatFiles } from "@/lib/sandboxMedia";
+import { ReadText, Rerank } from "@/components/sandbox/DocumentTools";
 import { ChatInterface } from "@/components/sandbox/ChatInterface";
 import { useSandboxChat } from "@/hooks/useSandboxChat";
 import type { ChatMessage } from "@/lib/sandboxChatStore";
 import { useReadyDeployments, type Deployment } from "@/hooks/useReadyDeployments";
 
-type ModelCategory = "inference" | "embedding" | "image" | "video" | "audio";
+type ModelCategory = "inference" | "rerank" | "embedding" | "image" | "video" | "audio";
 
 interface DeploymentStatus {
   deployment_id: string;
@@ -114,14 +116,12 @@ export default function Sandbox() {
         </div>
       ) : (
         <section key={threadId} className="min-w-0 border bg-card">
-          {effectiveCategory === "inference" && (
-            <ChatInterface deployment={{ ...selectedDeployment, threadId }} />
+          {(effectiveCategory === "inference" || (effectiveCategory === "image" && selectedDeployment.engine === "vllm-omni")) && (
+            <ChatTools key={selectedDeployment.engine + ":" + selectedDeployment.model_type} deployment={selectedDeployment} threadId={threadId} />
           )}
+          {effectiveCategory === "rerank" && <Rerank model={selectedDeployment.modelName} />}
           {effectiveCategory === "audio" && <AudioInterface key={selectedDeployment.engine} model={selectedDeployment.modelName} engine={selectedDeployment.engine} />}
           {effectiveCategory === "embedding" && <EmbeddingInterface deployment={selectedDeployment} />}
-          {effectiveCategory === "image" && selectedDeployment.engine === "vllm-omni" && (
-            <OmniInterface deployment={selectedDeployment} threadId={threadId} />
-          )}
           {(effectiveCategory === "video" || (effectiveCategory === "image" && selectedDeployment.engine !== "vllm-omni")) && (
             <MediaInterface key={effectiveCategory} deployment={selectedDeployment} kind={effectiveCategory} />
           )}
@@ -189,22 +189,25 @@ function EmbeddingInterface({ deployment }: { deployment: Deployment }) {
   );
 }
 
-function OmniInterface({ deployment, threadId }: { deployment: Deployment; threadId: string | null }) {
-  const [chat, setChat] = useState(false);
-  const canChat = deployment.model_type === "inference";
+function ChatTools({ deployment, threadId }: { deployment: Deployment; threadId: string | null }) {
+  const omni = deployment.engine === "vllm-omni";
+  const [tool, setTool] = useState(omni ? "Images" : "Chat");
+  const tools = omni ? ["Images", "Chat", "Read text"] : ["Chat", "Read text"];
   return <>
-    {canChat && <div className="flex border-b">
-      {["Images", "Chat"].map((name, index) => <Button type="button" key={name} variant="ghost"
-        aria-pressed={chat === Boolean(index)} onClick={() => setChat(Boolean(index))}
+    {supportsChatFiles(deployment) && <div className="flex border-b" role="group" aria-label="Model tools">
+      {tools.map(name => <Button type="button" key={name} variant="ghost"
+        aria-pressed={tool === name} onClick={() => setTool(name)}
         className="border-b-2 border-transparent text-muted-foreground aria-pressed:border-foreground aria-pressed:text-foreground">
         {name}
       </Button>)}
     </div>}
-    {canChat && chat
-      ? <ChatInterface deployment={{ ...deployment, threadId: threadId && threadId + ":chat" }} />
-      : <div className="flex h-[max(24rem,calc(100dvh-14rem))] flex-col sm:h-[max(24rem,calc(100dvh-12rem))]">
-          <OmniImageInterface deployment={deployment} threadId={threadId} />
-        </div>}
+    {tool === "Read text" && <ReadText model={deployment.modelName} />}
+    {tool === "Chat" && <ChatInterface deployment={{ ...deployment, threadId: omni && threadId ? threadId + ":chat" : threadId }} />}
+    {tool === "Images" && (
+      <div className="flex h-[max(24rem,calc(100dvh-14rem))] flex-col sm:h-[max(24rem,calc(100dvh-12rem))]">
+        <OmniImageInterface deployment={deployment} threadId={threadId} />
+      </div>
+    )}
   </>;
 }
 
@@ -438,6 +441,7 @@ function getCategoryFromModelType(modelType?: string, engine?: string, workloadT
   if (modelType === "image_generation") return "image";
   if (modelType === "video_generation") return "video";
   if (modelType === "embedding") return "embedding";
+  if (modelType === "rerank") return "rerank";
   if (engine === "speaches") return "audio";
   if (engine === "infinity" || engine === "tei") return "embedding";
   if (workloadType === "video") return "video";

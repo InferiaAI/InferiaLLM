@@ -77,31 +77,43 @@ function charge(model, prompt, reply) {
 }
 
 const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
-const serviceNames = {image: "Image", video: "Video", transcription: "Transcription", speech: "Speech", embedding: "Embedding"};
+const serviceNames = {
+  image: "Image", video: "Video", transcription: "Transcription", speech: "Speech",
+  embedding: "Embedding", ocr: "Read text (OCR)", rerank: "Rerank results"
+};
 let services = [];
 
 function serviceExample() {
   const offer = services[byId("service").selectedIndex];
   if (!offer) return;
-  const form = offer.task === "transcription";
+  const page = offer.task === "ocr";
+  const form = page || offer.task === "transcription";
+  const rank = offer.task === "rerank";
   const speech = offer.task === "speech";
   const field = ["image", "video"].includes(offer.task) ? "prompt" : "input";
   const text = (field === "prompt" ? "A red sailboat" : "Hello").slice(0, offer.max_characters);
-  const body = {model: offer.id, [field]: text};
+  const body = rank ? {
+    model: offer.id, query: "shipping".slice(0, offer.max_characters),
+    documents: ["Returns", "Shipping times"].map(value => value.slice(0, offer.max_characters)),
+    top_n: 1,
+  } : {model: offer.id, [field]: text};
   const url = new URL("./" + offer.path.slice(1), location.href);
   const lines = [
     "curl --fail-with-body " + quote(url.href),
     '  -H "Authorization: Bearer $INFERIA_API_KEY"',
   ];
   if (form) {
-    lines.push("  -F " + quote("model=" + offer.id), "  -F 'file=@clip.wav;type=audio/wav'");
+    lines.push("  -F " + quote("model=" + offer.id),
+      page ? "  -F 'file=@page.png;type=image/png'" : "  -F 'file=@clip.wav;type=audio/wav'");
   } else {
     lines.push("  -H 'Content-Type: application/json'", "  -d " + quote(JSON.stringify(body)));
     if (speech) lines.push("  --output reply.wav");
   }
   byId("service-command").textContent = lines.join(" \\\n");
   const enough = available != null && available >= offer.request_micros;
-  const info = form ? "Use a 16-bit PCM WAV recording (8–48 kHz). Keep the whole upload under 8 MiB."
+  const info = page ? "Upload one PNG or JPEG page up to 4,096 pixels per side and under 8 MiB. Check the text against the original."
+    : rank ? "The best match comes first. Each index refers to your original list, starting at zero."
+    : form ? "Use a 16-bit PCM WAV recording (8–48 kHz). Keep the whole upload under 8 MiB."
     : speech ? "The example saves the audio to reply.wav."
     : field === "prompt" ? "Decode data[0].b64_json to save your " + (offer.task === "image" ? "image." : "MP4.")
     : "The vector is in data[0].embedding.";
@@ -117,7 +129,9 @@ function listServices() {
   byId("service").replaceChildren();
   for (const item of services) {
     const limits = [
-      item.max_characters && item.max_characters.toLocaleString() + " characters",
+      item.max_page_tokens && "1 page · " + item.max_page_tokens.toLocaleString() + " output tokens",
+      item.max_documents && item.max_documents + " documents",
+      item.max_characters && item.max_characters.toLocaleString() + (item.max_documents ? " characters per input" : " characters"),
       item.size && item.size.replace("x", " × "),
       item.seconds && item.seconds + " seconds",
       item.voice

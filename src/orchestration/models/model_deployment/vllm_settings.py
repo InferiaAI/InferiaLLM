@@ -16,6 +16,7 @@ from orchestration.messaging.uri_validation import validate_hf_revision
 logger = logging.getLogger(__name__)
 
 VLLM_ENGINES = frozenset({"vllm", "vllm-omni"})
+NON_CHAT_TASKS = ("embedding", "rerank", "audio_generation")
 
 # These become command-line values, so a name can't start with a dash. Inside
 # one a dash is fine: "compressed-tensors" is a real quantization.
@@ -122,7 +123,7 @@ def _parse(configuration: Any) -> tuple[dict, list[str]]:
         if value is False and target != "enable_prefix_caching" and key not in nested:
             continue
         settings.setdefault(target, value)
-    if settings.get("model_type") in ("embedding", "audio_generation"):
+    if settings.get("model_type") in NON_CHAT_TASKS:
         if settings.get("enable_prefix_caching"):
             errors.append("prefix caching requires a generative chat recipe")
         settings["enable_prefix_caching"] = False
@@ -161,7 +162,7 @@ async def settings_for_dispatch(
             raise ValueError("revision requires a Hugging Face model")
         return settings
     if "max_model_len" not in settings and settings.get("model_type") in (
-        "embedding", "audio_generation", "image_generation", "video_generation",
+        *NON_CHAT_TASKS, "image_generation", "video_generation",
     ):
         # These tasks use model-specific limits, never the chat GPU profile.
         return settings

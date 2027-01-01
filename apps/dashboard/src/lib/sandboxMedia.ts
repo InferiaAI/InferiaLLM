@@ -18,6 +18,11 @@ export function encodeUpload(kind: Kind, file: File, signal: AbortSignal) {
   return readUpload(file, signal);
 }
 
+export function supportsChatFiles(deployment: { model_type?: string; engine?: string }) {
+  return deployment.model_type === "inference" &&
+    ["vllm", "vllm-omni", "vllm_omni", "sglang", "openai", "generic"].includes(deployment.engine ?? "");
+}
+
 export const chatFileTypes = ["image/png", "image/jpeg", "video/mp4", "audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"];
 
 export function chatFileError(file: File) {

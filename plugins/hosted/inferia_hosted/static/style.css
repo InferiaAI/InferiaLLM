@@ -142,4 +142,4 @@ dialog .actions { justify-content: flex-end; margin-top: 1.5rem; flex-wrap: wrap
 #services label { margin-top: .25rem; }
 #service { max-width: 100%; }
 #service-command { overflow-wrap: anywhere; }
-#service-list td:nth-child(2), #service-list td:nth-child(3) { text-align: left; }
+#services :is(th, td):nth-child(2), #services :is(th, td):nth-child(3) { text-align: left; }

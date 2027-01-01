@@ -291,7 +291,7 @@ describe("Stream measurements", () => {
     expect(rows.map(row => row.split(",")[8])).toEqual(["40", "", "", "", "", "", ""]);
   });
 
-  it.each([["Images", "image_generation"], ["Video", "video_generation"], ["Audio", "audio_generation"]])(
+  it.each([["Images", "image_generation"], ["Video", "video_generation"], ["Audio", "audio_generation"], ["Reranking", "rerank"]])(
     "measures %s requests without token fields in tables or CSV", async (label, type) => {
       renderPage("/dashboard/insights?deploymentType=" + type);
       await screen.findByTitle(REQUEST_ID);
@@ -303,6 +303,17 @@ describe("Stream measurements", () => {
       expect(await exportCSV()).not.toMatch(/token/i);
     },
   );
+
+  it("omits stream speed on OCR-only requests and retains measured text tokens", async () => {
+    const current = await insightsService.getSummary({ start_time: "", end_time: "" });
+    service.getSummary.mockResolvedValue({ ...current, totals: { ...current.totals, streaming_requests: 0 } });
+    renderPage("/dashboard/insights?deploymentType=inference");
+    await screen.findByTitle(REQUEST_ID);
+    expect(screen.getByRole("button", { name: "Chat and OCR" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByRole("region", { name: "Time to first token" })).toBeNull();
+    expect(screen.getByRole("columnheader", { name: "Tokens (In/Out)" })).toBeInTheDocument();
+    expect(await exportCSV()).not.toMatch(/tokens\/s|first token/i);
+  });
 
   it("keeps generation metrics out of embedding reports", async () => {
     renderPage("/dashboard/insights?deploymentType=embedding");

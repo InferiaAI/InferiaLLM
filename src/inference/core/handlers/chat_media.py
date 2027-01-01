@@ -7,6 +7,7 @@ from fastapi import HTTPException
 
 from common.media import pcm_wave, validate_image, validate_mp4
 
+CHAT_MEDIA_ENGINES = frozenset({"vllm", "vllm-omni", "sglang", "openai", "generic"})
 MAX_FILES = 4
 MAX_BYTES = 16 << 20
 _MEDIA_FIELDS = {
@@ -143,7 +144,7 @@ async def checked_chat(body: dict, engine: str) -> dict:
 
     if not files:
         return body
-    if engine not in {"vllm", "vllm-omni", "sglang", "openai", "generic"}:
+    if engine not in CHAT_MEDIA_ENGINES:
         raise HTTPException(400, "Use a chat deployment that supports inline media")
     await to_thread.run_sync(_validate_files, files)
     return {**body, "messages": safe_messages}

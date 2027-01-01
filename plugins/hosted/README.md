@@ -41,13 +41,17 @@ Change the task and its limits together. Use a unique deployment ID per offer. T
 
 | Task | Example limits | Customer supplies | Result |
 | --- | --- | --- | --- |
+| `ocr` | `--max-page-tokens 2048` | Multipart `file` (PNG or JPEG) | Text from one page |
+| `rerank` | `--max-documents 8 --max-characters 1024` | `query`, `documents` and optional `top_n` | Sorted indices and scores |
 | `speech` | `--voice alloy --max-characters 500` | `input` text | PCM WAV |
 | `transcription` | `--seconds 30` | Multipart `file` | JSON text |
 | `image` | `--size 512x512 --max-characters 512` | `prompt` | Base64 PNG or JPEG |
 | `video` | `--size 1280x720 --seconds 4 --max-characters 512` | `prompt` | Base64 MP4 |
 | `embedding` | `--max-characters 1024` | `input` text | One numeric vector |
 
-Include `model` with every request. Text is limited to 4,096 characters and 32 KiB of JSON. For transcription, send 16-bit PCM WAV at 8–48 kHz, mono or stereo, up to 60 seconds and 8 MiB including the request envelope. Image and video sides are capped at 2,048 pixels. Videos run 4–20 seconds. The gateway accepts inline results only. Response limits including encoding are 16 MiB for video, 8 MiB for image or speech, 1 MiB for embeddings and 256 KiB for transcription. Verify actual sizes with representative inputs.
+Include `model` with every request. For [OCR and ranking](../../docs/operations/documents.md), allow up to 8 MiB including the page upload envelope (4,096 pixels per side) or 1 MiB of ranking JSON. Choose 16–4,096 output tokens per page. For ranking, choose a cap of 2–32 passages and at most 4,096 characters per query or passage. The combined configured maximum must fit 131,072 characters.
+
+Other text requests allow 4,096 characters and 32 KiB of JSON. For transcription, send 16-bit PCM WAV at 8–48 kHz, mono or stereo, up to 60 seconds and 8 MiB including the request envelope. Image and video sides are capped at 2,048 pixels. Videos run 4–20 seconds. The gateway accepts inline results only. Response limits including encoding are 16 MiB for video, 8 MiB for image or speech, 1 MiB for embeddings and 256 KiB for transcription. Verify actual sizes with representative inputs.
 
 ## Publish and verify
 

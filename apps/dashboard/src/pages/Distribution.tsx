@@ -196,7 +196,8 @@ function PartnerGuide({ report }: { report: Report }) {
       <dd className="min-w-0"><CopyValue label={label} value={url} /></dd>
     </div>)}</dl> :
       <p className={note}>Set <code className="break-all">INFERIA_HOSTED_PUBLIC_ORIGIN</code> to a dedicated HTTPS origin to get partner URLs. Keep admin routes private.</p>}
-    <p className={note}>Use the models feed for chat. The separate services feed lists fixed-price requests for partners that support them.</p>
+    <p className={note}>Use the models feed for chat. For fixed-price tasks such as OCR or reranking, fetch the services feed with the partner key.
+      Append the returned <code>path</code> to <code>/api/hosted</code> on the public origin. Each listing includes the price and limits.</p>
     <ol className="list-decimal space-y-2 pl-5 leading-6">
       <li>Check the model feed against the <a className={link} href="https://openrouter.ai/docs/guides/providers/integration" target="_blank" rel="noreferrer">integration guide <ExternalLink size={13} /></a>. Verify pricing, limits, capabilities and regions.</li>
       <li>Test ordinary and streaming chat with a funded distributor key. Check final token usage for both.</li>

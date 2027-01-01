@@ -1,4 +1,5 @@
 import { CheckCircle2, Loader2, AlertCircle, StopCircle, RefreshCcw, Copy, Database, Cpu, Clock, Activity, Gauge } from "lucide-react"
+import { supportsChatFiles } from "@/lib/sandboxMedia"
 import { audioTasks } from "@/lib/audioTasks"
 import { toast } from "sonner"
 import { cn } from "@/lib/utils"
@@ -62,12 +63,14 @@ export default function DeploymentOverview({ deployment }: DeploymentOverviewPro
 
     const isExternal = deployment.workload_type === "external"
     const isAudio = deployment.model_type === "audio_generation" || deployment.engine === "speaches"
-    const isEmbedding = deployment?.model_type === "embedding" || deployment?.engine === "infinity" || deployment?.engine === "tei"
+    const isRerank = deployment.model_type === "rerank"
+    const isEmbedding = !isRerank && (deployment.model_type === "embedding" || deployment.engine === "infinity" || deployment.engine === "tei")
     const isVideoGen = deployment?.model_type === "video_generation" || deployment?.workload_type === "video"
     const isImageGen = deployment?.model_type === "image_generation" || (deployment?.engine === "inferia-diffusion" && !isVideoGen)
     const state = (deployment?.state || deployment?.status || "Unknown").toUpperCase()
     const ready = state === "READY" || state === "RUNNING"
-    const routes = isEmbedding ? ["embeddings"]
+    const routes = isRerank ? ["rerank"]
+        : isEmbedding ? ["embeddings"]
         : isAudio ? audioTasks(deployment.engine).map(task => task === "speech" ? "audio/speech" : "audio/transcriptions")
         : isVideoGen ? ["videos/generations"]
         : isImageGen ? ["images/generations"]
@@ -357,6 +360,16 @@ export default function DeploymentOverview({ deployment }: DeploymentOverviewPro
                                 <EndpointAddress key={route} label={`${route} endpoint`}
                                     url={`${inferenceBaseUrl}/v1/${route}`} />
                             ))}
+                            {supportsChatFiles(deployment) && (
+                                <details className="mt-4 text-sm">
+                                    <summary className="cursor-pointer font-medium">Read text from images (OCR)</summary>
+                                    <p className="my-2 text-muted-foreground">Requires a vision model. Send one PNG or JPEG as a base64 image with the model name.</p>
+                                    <EndpointAddress label="OCR endpoint" url={`${inferenceBaseUrl}/v1/ocr`} />
+                                </details>
+                            )}
+                            {isRerank && <p className="mt-3 text-sm text-muted-foreground">
+                                Send a query and a list of documents. Each result identifies the original document by its zero-based index.
+                            </p>}
                             {isVideoGen && (
                                 <p className="mt-3 break-words text-sm text-muted-foreground">
                                     For a queued video, use the returned ID and the same key to check progress.{" "}

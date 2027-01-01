@@ -22,13 +22,15 @@ def main(argv=None):
     add("--deployment", required=True, help="exact model ID used in a verified request")
     add("--name", required=True, help="customer-facing name")
     add("--key-env", required=True, help="variable name beginning INFERIA_SERVING_ (never the key)")
-    add("--task", choices=("chat", "image", "video", "embedding", "speech", "transcription"), default="chat")
+    add("--task", choices=("chat", "ocr", "rerank", "image", "video", "embedding", "speech", "transcription"), default="chat")
     add("--context", type=int, help="total chat tokens available for input and output")
     add("--max-output", type=int, help="tokens reserved for the reply")
     add("--input-usd", type=rate, metavar="USD", help="USD per million input tokens")
     add("--output-usd", type=rate, metavar="USD", help="USD per million output tokens")
     add("--request-usd", type=rate, metavar="USD", help="USD for one successful non-chat result")
     add("--max-characters", type=int, help="maximum prompt or text length")
+    add("--max-page-tokens", type=int, help="maximum text output per OCR page")
+    add("--max-documents", type=int, help="maximum number of passages per search")
     add("--seconds", type=int, help="video duration or maximum recording length")
     add("--size", help="image or video dimensions, e.g. 1280x720")
     add("--voice", help="voice supported by the speech deployment")
@@ -50,7 +52,8 @@ def main(argv=None):
         if None in chat or not 1 <= args.max_output < args.context:
             parser.error("set --context, --max-output below context, --input-usd and --output-usd")
         if any(value is not None for value in
-               (args.request_usd, args.max_characters, args.voice, args.size, args.seconds)):
+               (args.request_usd, args.max_characters, args.voice, args.size, args.seconds,
+                args.max_page_tokens, args.max_documents)):
             parser.error("use only token limits and prices for chat")
     elif args.request_usd is None or any(value is not None for value in chat):
         parser.error("use --request-usd without chat prices or token limits")
@@ -73,6 +76,7 @@ def main(argv=None):
         else:
             offer = ServiceOffer(
                 **common, task=args.task, request_micros=args.request_usd, voice=args.voice,
+                max_page_tokens=args.max_page_tokens, max_documents=args.max_documents,
                 seconds=args.seconds, size=args.size, max_characters=args.max_characters,
             )
     except ValidationError as exc:

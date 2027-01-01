@@ -4,14 +4,18 @@ The gateway checks access to a deployment and forwards the request to its worker
 
 For each request send the **deployment name** in `model`. InferiaLLM resolves the model identifier used by the engine. Check [model support](../../docs/operations/model-support.md) before registering a service. An engine can implement a subset of the operations below.
 
-## Text and embeddings
+## Text, documents and embeddings
 
 | Method and path relative to the base | Request | Response |
 | --- | --- | --- |
 | `GET /models` | Bearer token | Visible models |
 | `POST /chat/completions` | JSON with `model`, `messages` and optional `stream` | Chat choices or server-sent events ending in `[DONE]` |
 | `POST /messages` | Anthropic-compatible messages. Use a bearer token or `x-api-key`. | Converted messages or stream |
+| `POST /ocr` | JSON with `model`, `image` (base64 PNG or JPEG) and optional `max_tokens` | `text`, `truncated` and `usage` |
+| `POST /rerank` | JSON with `model`, `query`, `documents` and optional `top_n` | `results` with zero-based `index` and `relevance_score` |
 | `POST /embeddings` | JSON with `model` and `input` | Vectors in `data` |
+
+[Read a PDF or rank passages](../../docs/operations/documents.md). OCR takes one inline image up to 8 MiB and 4,096 pixels per side. The default is 2,048 output tokens, configurable from 1 to 4,096. Check `truncated` before using the text. Output stops at 16,384 characters. Ranking accepts a query up to 4,096 characters and 1–100 passages of at most 8,192 characters each, 131,072 across all passages. By default it returns every score.
 
 For a file question, use a compatible chat deployment. This example sends a local image inline. Set `INFERIA_BASE` to the private base URL including `/inf/v1`.
 

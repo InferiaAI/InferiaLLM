@@ -208,7 +208,7 @@ async def test_happy_path_finalizes_and_sets_running():
 async def test_happy_path_builds_metadata_from_configuration():
     spec = _node_spec()
     adapter = _make_adapter(node_spec=spec)
-    deps = _make_deps(deploy=_deploy())
+    deps = _make_deps(deploy=_deploy(model_type="inference", configuration={"model_type": "rerank"}))
 
     await _run(adapter, deps)
 
@@ -217,6 +217,7 @@ async def test_happy_path_builds_metadata_from_configuration():
     assert md["model_id"] == "hf://gemma3:4b"
     assert md["model_name"] == "gemma3"
     assert md["engine"] == "ollama"
+    assert md["model_type"] == "inference"
 
 
 # ---------------------------------------------------------------------------

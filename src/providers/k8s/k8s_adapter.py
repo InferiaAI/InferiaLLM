@@ -2,7 +2,9 @@ from kubernetes import client, config
 from kubernetes.utils.quantity import parse_quantity
 from providers.k8s.profile import VllmProfile, load_profile
 from orchestration import recipes
-from orchestration.models.model_deployment.vllm_settings import revision_from, settings_for_dispatch
+from orchestration.models.model_deployment.vllm_settings import (
+    NON_CHAT_TASKS, revision_from, settings_for_dispatch,
+)
 from orchestration.provisioning.engine.base import (
     ProviderAdapter,
     AdapterType,
@@ -130,7 +132,7 @@ def _vllm_args(model_id: str, port: int, settings: Optional[Dict] = None):
         "--port", str(port),
     ]
     settings = settings or {}
-    if settings.get("model_type") == "embedding":
+    if settings.get("model_type") in ("embedding", "rerank"):
         args.extend(["--runner", "pooling"])
     if revision := revision_from(settings):
         for flag in ("--revision", "--tokenizer-revision", "--code-revision"):
@@ -586,6 +588,11 @@ class KubernetesAdapter(ProviderAdapter):
         _engine = str(md.get("engine") or "").lower()
         _model = md.get("model_id")
         profile = load_profile() if _engine == "vllm" else None
+        runtime = md.get("config")
+        if profile and isinstance(runtime, dict) and runtime.get("model_type") in NON_CHAT_TASKS:
+            # Keep placement and scaling policy. Pooling and speech encoders
+            # cannot publish or transfer the chat profile's prefix cache.
+            profile = profile.model_copy(update={"llm_d_kv_events": False, "lmcache_cpu_gb": 0})
         scaled_object = None
         if md.get("autoscale"):
             scaled_object = _scaled_object_body(

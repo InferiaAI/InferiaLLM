@@ -225,8 +225,7 @@ class ApiGatewayClient:
                     "request_type": request_type,
                 }
 
-                # Add embedding-specific fields
-                if request_type == "embedding" and input_count is not None:
+                if request_type in {"embedding", "ocr", "rerank"} and input_count is not None:
                     log_data["input_count"] = input_count
 
                 if self.accounting is not None:

@@ -9,7 +9,7 @@ from api_gateway.schemas.common import UTCDateTime
 InsightsStatusFilter = Literal["all", "success", "error"]
 InsightsGranularity = Literal["hour", "day"]
 InsightsDeploymentTypeFilter = Literal[
-    "all", "inference", "embedding", "image_generation", "video_generation", "audio_generation"
+    "all", "inference", "embedding", "image_generation", "video_generation", "audio_generation", "rerank"
 ]
 
 

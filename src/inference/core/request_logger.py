@@ -185,7 +185,7 @@ class RequestLogger:
             "total_tokens": total_tokens,
         }
 
-        if request_type == "embedding" and input_count is not None:
+        if request_type in {"embedding", "ocr", "rerank"} and input_count is not None:
             usage["input_count"] = input_count
         elif request_type.startswith("image") and n_items is not None:
             usage["image_count"] = n_items

@@ -16,13 +16,18 @@ def test_rejects_invalid_origins(origin):
 
 
 @pytest.mark.asyncio
-async def test_operator_controls_target_and_model(tmp_path, monkeypatch):
+@pytest.mark.parametrize("task", ["inference", "embedding", "rerank"])
+async def test_operator_controls_target_and_model(tmp_path, monkeypatch, task):
     path = tmp_path / "targets.yaml"
-    path.write_text("version: 1\nendpoints:\n  rack: {origin: 'https://inference', model: m, organization: a}")
+    extra = "" if task == "inference" else f", model_type: {task}"
+    path.write_text("version: 1\nendpoints:\n  rack: {origin: 'https://inference', model: m, organization: a" + extra + "}")
     monkeypatch.setenv("INFERIA_ENDPOINTS_FILE", str(path))
     adapter = ManagedEndpoint()
     spec = dict(deployment_id=str(uuid4()), engine="vllm", model_id="m", organization_id="a")
-    for change in ({"model_id": "n"}, {"organization_id": "b"}, {"engine": "wrong"}):
+    if task != "inference":
+        spec["model_type"] = task
+    other = "inference" if task != "inference" else "rerank"
+    for change in ({"model_id": "n"}, {"organization_id": "b"}, {"engine": "wrong"}, {"model_type": other}):
         with pytest.raises(ValueError):
             await adapter.provision_node(pool_id="rack", provider_resource_id="gpu", metadata={**spec, **change})
     binding = await adapter.provision_node(pool_id="rack", provider_resource_id="gpu", metadata=spec)

@@ -8,7 +8,9 @@ Use **Deployments → New deployment** to launch an [approved recipe](recipes.md
 
 | Job | Deployment type | Private request | Check in the response |
 | --- | --- | --- | --- |
-| Chat or ask about a file | Text generation | `POST /chat/completions` | Correct answer, stream ends and final token counts match |
+| Chat or ask about a file | Chat and vision | `POST /chat/completions` | Correct answer, stream ends and final token counts match |
+| [Read text from a scan](documents.md) | Chat and vision | `POST /ocr` | Text matches the page and `truncated` is false |
+| [Rank passages](documents.md) | Document reranking | `POST /rerank` | Best match appears first with the correct input index |
 | Search by meaning | Embeddings | `POST /embeddings` | Vector length matches your index |
 | Turn speech into text | Audio | `POST /audio/transcriptions` | Names, numbers and language match the recording |
 | Read text aloud | Audio | `POST /audio/speech` | Play the whole reply and confirm voice and format |
@@ -33,7 +35,7 @@ Allow existing jobs to finish before upgrading from raw provider IDs. Handles ex
 
 | What you have | How to deploy it |
 | --- | --- |
-| A complete Hugging Face checkpoint | Use `source: weights` with vLLM and the full 40-character commit. Choose `inference`, `embedding` or `audio_generation` for supported chat, pooling or transcription models. Test on the chosen GPU. |
+| A complete Hugging Face checkpoint | Use `source: weights` with vLLM and the full 40-character commit. Choose `inference`, `embedding`, `rerank` or `audio_generation` for supported chat, vision, search or transcription models. Test on the chosen GPU. |
 | Speech synthesis, image or video weights | On [GPU workers](../../apps/worker/README.md), configure a reviewed `INFERIA_IMAGE_VLLM_OMNI` by digest. Use `source: release`, `engine: vllm-omni` and `audio_generation`, `image_generation` or `video_generation`. Confirm the [image startup command](https://docs.vllm.ai/projects/vllm-omni/en/stable/getting_started/installation/gpu/) and test the specific model. A release label does not pin weights. |
 | A custom runtime, converted model or existing cluster | Start it under site control. Connect a compatible endpoint. Check authentication, paths, supported fields and the exact model ID. The site owns upgrades, health, scaling and recovery of that server. |
 

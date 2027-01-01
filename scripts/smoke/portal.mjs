@@ -108,7 +108,7 @@ async function exercise(page, lab) {
 
   step = "check service prices and customer examples";
   const { services } = await catalog.json();
-  check(services.length === 5 && await el("#service-list tr").count() === 5);
+  check(services.length === 7 && await el("#service-list tr").count() === services.length);
   await click("#services summary");
   for (const service of services) {
     await el("#service").selectOption(service.id);
@@ -118,6 +118,8 @@ async function exercise(page, lab) {
     check(!command.includes("INFERIA_SERVING_"));
     if (service.task === "speech") check(command.includes("reply.wav"));
     if (service.task === "transcription") check(command.includes("@clip.wav"));
+    if (service.task === "ocr") check(command.includes("@page.png"));
+    if (service.task === "rerank") check(command.includes('"documents":["Returns","Shipping times"]'));
   }
   await widths();
   await copy("service-command");

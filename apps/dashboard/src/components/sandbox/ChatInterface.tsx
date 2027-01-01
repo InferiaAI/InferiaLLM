@@ -6,7 +6,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { InfoHint } from "@/components/ui/info-hint";
-import { chatContent, chatFileError, chatFileTypes } from "@/lib/sandboxMedia";
+import { chatContent, chatFileError, chatFileTypes, supportsChatFiles } from "@/lib/sandboxMedia";
 import { SandboxError } from "@/lib/sandboxGateway";
 import { TextSettings, type TextOptions } from "./TextSettings";
 import { readCompletion } from "./readCompletion";
@@ -36,8 +36,7 @@ export function ChatInterface({ deployment }: { deployment: ChatDeployment }) {
   const { messages, setMessages, clear } = useSandboxChat(deployment.threadId);
   const [input, setInput] = useState("");
   const [systemPrompt, setSystemPrompt] = useState("");
-  const acceptsFiles = deployment.model_type === "inference" &&
-    ["vllm", "vllm-omni", "vllm_omni", "sglang", "openai", "generic"].includes(deployment.engine ?? "");
+  const acceptsFiles = supportsChatFiles(deployment);
   const picker = useRef<HTMLInputElement>(null);
   const [file, setFile] = useState<File>();
   const [fileError, setFileError] = useState("");

@@ -176,6 +176,8 @@ describe("Existing endpoints", () => {
   });
 
   it.each([
+    ["inference", "/ocr"],
+    ["rerank", "/rerank"],
     ["image_generation", "/images/generations"],
     ["video_generation", "/videos"],
   ])("registers %s using the base URL and upstream model ID", async (task, path) => {

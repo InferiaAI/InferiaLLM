@@ -202,6 +202,20 @@ describe("deployment navigation", () => {
     expect(screen.getByRole("combobox", { name: "Deployment" })).toHaveValue("second");
   });
 
+  it("exposes OCR for vision-compatible chat engines but keeps reranking in its own tool", async () => {
+    const vision = { ...first, model_type: "inference", engine: "openai" };
+    const rerank = { ...deployment, model_type: "rerank", engine: "vllm" };
+    get.mockResolvedValueOnce({ data: { deployments: [vision, rerank] } })
+      .mockResolvedValueOnce({ data: vision }).mockResolvedValueOnce({ data: rerank });
+    renderRoute("/dashboard/sandbox");
+    fireEvent.click(await screen.findByRole("button", { name: "Read text" }));
+    expect(screen.getByLabelText("Image to read")).toBeInTheDocument();
+    fireEvent.change(screen.getByRole("combobox", { name: "Deployment" }), { target: { value: "second" } });
+    expect(await screen.findByRole("button", { name: "Rank documents" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Read text" })).toBeNull();
+    expect(screen.queryByText("Chat for second")).toBeNull();
+  });
+
   it("offers audio through Multi-model and keeps other Sandbox selections usable", async () => {
     const audio = { ...first, model_type: "audio_generation", engine: "speaches" };
     get.mockResolvedValueOnce({ data: { deployments: [audio, deployment] } })

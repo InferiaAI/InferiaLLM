@@ -24,6 +24,7 @@ class Endpoint(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
     origin: str
     model: str = Field(min_length=1)
+    model_type: Literal["inference", "embedding", "rerank"] = "inference"
     organization: str = Field(min_length=1)
 
     @field_validator("origin")
@@ -63,7 +64,7 @@ class ManagedEndpoint(ProviderAdapter):
         is_ephemeral=True, prefers_origin_model_fetch=True,
         readiness_timeout_seconds=10, features={
             "external_scaling": True, "existing_endpoint": True,
-            "recipe_engines": ["vllm"], "recipe_types": ["inference"],
+            "recipe_engines": ["vllm"], "recipe_types": ["inference", "embedding", "rerank"],
         },
     )
 
@@ -82,8 +83,9 @@ class ManagedEndpoint(ProviderAdapter):
         target = self.targets.get(pool_id)
         if (not target or target.organization != metadata.get("organization_id")
                 or target.model != metadata.get("model_id")
+                or target.model_type != metadata.get("model_type", "inference")
                 or metadata.get("engine") != "vllm"):
-            raise ValueError("No managed vLLM endpoint for this organization, resource and model")
+            raise ValueError("No managed vLLM endpoint for this organization, resource, model and task")
         binding = f'{pool_id}:{UUID(metadata["deployment_id"])}'
         return {
             "provider": "managed", "provider_instance_id": binding,

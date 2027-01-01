@@ -72,6 +72,7 @@ class GatewayService:
             or (chat_path == "/v1/chat" and endpoint.endswith(chat_path))
             or endpoint.endswith("/messages")
             or endpoint.endswith("/embeddings")
+            or (chat_path == "/v1/rerank" and endpoint.endswith("/rerank"))
             or endpoint.endswith("/images/generations")
             or endpoint.endswith("/images/edits")
             or endpoint.endswith("/images/variations")
@@ -228,6 +229,7 @@ class GatewayService:
         resolve_names: bool = True,
         method: str = "POST",
         timeout: float | None = None,
+        max_response_bytes: int | None = None,
     ) -> httpx.Response:
         """Read a bounded media response, including multipart and binary jobs."""
         full_url = GatewayService._build_full_url(endpoint_url, path)
@@ -256,6 +258,8 @@ class GatewayService:
         # the body limit is checked, including on responses with no length.
         headers["Accept-Encoding"] = "identity"
         max_bytes = settings.upstream_max_response_bytes
+        if max_response_bytes is not None:
+            max_bytes = min(max_bytes, max_response_bytes)
         deadline = timeout or settings.upstream_http_timeout_seconds
         try:
             async with upstream_concurrency_limiter.limit(concurrency_key), asyncio.timeout(deadline):

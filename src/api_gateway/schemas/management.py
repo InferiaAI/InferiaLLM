@@ -1,6 +1,7 @@
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 from typing import Optional, List, Dict, Any, Literal
 from api_gateway.schemas.common import UTCDateTime
+from common.model_types import validate_rerank_endpoint
 
 
 # --- Organization ---
@@ -101,6 +102,14 @@ class DeploymentCreate(BaseModel):
     # Auto-replica settings
     auto_replica_enabled: bool = False
     tokens_per_second_threshold: Optional[float] = None
+
+    @model_validator(mode="after")
+    def validate_task(self):
+        if self.model_type == "rerank":
+            validate_rerank_endpoint(
+                self.provider, self.endpoint_url, has_key=bool(self.credentials_json.get("api_key"))
+            )
+        return self
 
 
 class DeploymentResponse(BaseModel):

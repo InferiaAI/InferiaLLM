@@ -25,6 +25,7 @@ ENGINE_PIPELINE_MAP = {
     "vllm": {
         "inference": _CHAT,
         "embedding": _EMBEDDING,
+        "rerank": {"text-classification", "text-ranking", "rerank", "reranking"},
         "audio_generation": {"automatic-speech-recognition"},
     },
     "vllm-omni": {**_MEDIA, "audio_generation": {"text-to-speech"}},

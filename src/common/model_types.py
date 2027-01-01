@@ -5,6 +5,7 @@ This module defines all supported model types and their capabilities.
 
 from enum import Enum
 from typing import Set, Dict, Any
+from urllib.parse import urlsplit
 
 
 class ModelType(str, Enum):
@@ -17,6 +18,7 @@ class ModelType(str, Enum):
 
     INFERENCE = "inference"
     EMBEDDING = "embedding"
+    RERANK = "rerank"
     TRAINING = "training"
     BATCH = "batch"
     IMAGE_GENERATION = "image_generation"
@@ -32,20 +34,28 @@ class ModelCapabilities:
 
     CAPABILITIES: Dict[ModelType, Dict[str, Any]] = {
         ModelType.INFERENCE: {
-            "api_endpoints": ["/v1/chat/completions", "/v1/completions"],
+            "api_endpoints": ["/v1/chat/completions", "/v1/completions", "/v1/ocr"],
             "streaming_support": True,
             "gpu_required": True,
             "supported_backends": ["vllm", "llmd", "trt", "ollama"],
             "default_backend": "vllm",
-            "description": "Large Language Models for text generation",
+            "description": "Text generation and document reading with compatible vision models",
         },
         ModelType.EMBEDDING: {
             "api_endpoints": ["/v1/embeddings"],
             "streaming_support": False,
             "gpu_required": False,  # Can run on CPU
-            "supported_backends": ["sentence-transformers", "infinity", "tei"],
+            "supported_backends": ["vllm", "sentence-transformers", "infinity", "tei"],
             "default_backend": "infinity",
             "description": "Text embedding models for vectorization",
+        },
+        ModelType.RERANK: {
+            "api_endpoints": ["/v1/rerank"],
+            "streaming_support": False,
+            "gpu_required": True,
+            "supported_backends": ["vllm", "openai", "cohere"],
+            "default_backend": "vllm",
+            "description": "Rank documents by relevance to a query",
         },
         ModelType.TRAINING: {
             "api_endpoints": [],
@@ -133,6 +143,11 @@ HF_PIPELINE_TAG_MAPPING: Dict[str, ModelType] = {
     "feature-extraction": ModelType.EMBEDDING,
     "sentence-similarity": ModelType.EMBEDDING,
     "sentence-embeddings": ModelType.EMBEDDING,
+    # A generic text classifier need not be a reranker.
+    "text-ranking": ModelType.RERANK,
+    "rerank": ModelType.RERANK,
+    "reranking": ModelType.RERANK,
+    "reranker": ModelType.RERANK,
     # Image Generation
     "text-to-image": ModelType.IMAGE_GENERATION,
     "image-to-image": ModelType.IMAGE_GENERATION,
@@ -147,7 +162,8 @@ HF_PIPELINE_TAG_MAPPING: Dict[str, ModelType] = {
     "audio-to-audio": ModelType.AUDIO_GENERATION,
     # Multimodal
     "visual-question-answering": ModelType.MULTIMODAL,
-    "image-text-to-text": ModelType.MULTIMODAL,
+    "image-text-to-text": ModelType.INFERENCE,
+    "ocr": ModelType.INFERENCE,
 }
 
 
@@ -173,6 +189,24 @@ def infer_model_type_from_hf_tags(tags: list, pipeline_tag: str = None) -> Model
 
     # Default to inference for unknown models
     return ModelType.INFERENCE
+
+
+def validate_rerank_endpoint(engine: str | None, endpoint: str | None, *, has_key: bool) -> None:
+    """Require an explicit ranking service before accepting customer documents."""
+    if (engine or "").lower() not in ModelCapabilities.get_supported_backends(ModelType.RERANK):
+        raise ValueError("Select an endpoint that accepts reranking requests")
+    try:
+        url = urlsplit(endpoint or "")
+        if (
+            not url.hostname or url.port == 0 or url.username is not None
+            or url.query or url.fragment or url.scheme not in {"http", "https"}
+            or any(c.isspace() or c == "\\" for c in endpoint or "")
+        ):
+            raise ValueError
+    except ValueError:
+        raise ValueError("Enter the ranking service URL without credentials or query parameters") from None
+    if has_key and url.scheme != "https":
+        raise ValueError("Endpoints with API keys require HTTPS")
 
 
 def get_model_type_from_string(type_str: str) -> ModelType:

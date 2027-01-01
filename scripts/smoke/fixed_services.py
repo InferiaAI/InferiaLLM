@@ -13,6 +13,8 @@ from scripts.smoke.simulator import api
 PNG = base64.b64encode(Path(__file__).with_name("bars.png").read_bytes()).decode()
 MP4 = base64.b64encode(Path(__file__).with_name("black.mp4").read_bytes()).decode()
 SERVICES = {
+    "ocr": ("inference", "openai", {"max_page_tokens": 512}),
+    "rerank": ("rerank", "openai", {"max_characters": 256, "max_documents": 8}),
     "embedding": ("embedding", "openai", {"max_characters": 128}),
     "speech": ("audio_generation", "speaches", {"max_characters": 128, "voice": "alloy"}),
     "transcription": ("audio_generation", "speaches", {"seconds": 10}),
@@ -53,6 +55,21 @@ class Fixture(BaseHTTPRequestHandler):
                 "model": data["model"], "choices": [{"message": {"role": "assistant", "content": "Received"}}],
                 "usage": {"prompt_tokens": 12, "completion_tokens": 1, "total_tokens": 13},
             })
+        if self.path == "/v1/chat/completions" and data["model"] == "lab-ocr":
+            parts = data["messages"][0]["content"]
+            if isinstance(parts, list) and any(part.get("type") == "image_url" for part in parts):
+                return self.reply({
+                    "model": data["model"],
+                    "choices": [{"message": {"role": "assistant", "content": "Test page"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 16, "completion_tokens": 2, "total_tokens": 18},
+                })
+        if self.path == "/v1/rerank" and data.get("query"):
+            # The preview uses word overlap so operators can try their own examples.
+            words = set(data["query"].casefold().split())
+            scores = [{"index": i, "relevance_score": len(words.intersection(doc.casefold().split()))}
+                      for i, doc in enumerate(data["documents"])]
+            scores.sort(key=lambda item: item["relevance_score"], reverse=True)
+            return self.reply({"results": scores[:data.get("top_n")]})
         if self.path == "/v1/audio/speech" and data.get("voice") == "alloy" and data.get("input"):
             return self.reply(silence())
         if self.path == "/v1/embeddings" and data.get("input"):
@@ -106,7 +123,6 @@ def check_services(client, origin, customer, partner):
         raise SystemExit("The model did not receive all three attachments")
     print("Verified inline image, video and audio chat input.")
 
-
     def total():
         report = api(client, "GET", "/hosted/admin/report")
         return sum(int(row["amount_micros"]) for row in report["channels"])
@@ -119,7 +135,11 @@ def check_services(client, origin, customer, partner):
             raise SystemExit("Service access differs from the published catalog")
         for service in listed:
             task, model = service["task"], service["id"]
-            if task == "transcription":
+            if task == "ocr":
+                options = {"data": {"model": model}, "files": {"file": ("page.png", base64.b64decode(PNG), "image/png")}}
+            elif task == "rerank":
+                options = {"json": {"model": model, "query": "shipping", "documents": ["Returns", "Shipping times"], "top_n": 1}}
+            elif task == "transcription":
                 options = {"data": {"model": model}, "files": {"file": ("test.wav", silence(), "audio/wav")}}
             else:
                 field = "prompt" if task in ("image", "video") else "input"
@@ -129,7 +149,11 @@ def check_services(client, origin, customer, partner):
             result = client.post(route, headers=auth, **options)
             if result.status_code != 200 or result.headers.get("X-Hosted-Charge-Micros") != "1000":
                 raise SystemExit(f"Incorrect {task} serving or metering ({result.status_code})")
-            if task == "speech":
+            if task == "ocr":
+                valid = result.json() == {"model": model, "text": "Test page", "truncated": False}
+            elif task == "rerank":
+                valid = result.json()["results"] == [{"index": 1, "relevance_score": 1.0}]
+            elif task == "speech":
                 valid = result.content == silence()
             elif task == "transcription":
                 valid = result.json() == {"text": "Audio check"}
@@ -139,6 +163,6 @@ def check_services(client, origin, customer, partner):
                 valid = result.json()["data"][0]["b64_json"] == (PNG if task == "image" else MP4)
             if not valid or client.post(route, headers=auth, **options).status_code != 409:
                 raise SystemExit(f"Incorrect {task} output or duplicate handling")
-    if total() - before != 6000:
+    if total() - before != (len(SERVICES) + 1) * 1000:
         raise SystemExit("Service receipts differ from the distributor and customer totals")
-    print("Verified five fixed-price services, partner isolation, duplicate rejection and charges.")
+    print(f"Verified {len(SERVICES)} fixed-price services, partner isolation, duplicate rejection and charges.")

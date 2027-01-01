@@ -1,7 +1,7 @@
 import json
 
 from orchestration.messaging.uri_validation import sanitize_config
-from common.model_types import ModelType, ModelCapabilities
+from common.model_types import ModelType, ModelCapabilities, infer_model_type_from_hf_tags
 from orchestration.models.model_deployment.deployment_linker import _spec_from_pending
 
 
@@ -26,6 +26,14 @@ def test_image_generation_supports_inferia_diffusion():
     assert "inferia-diffusion" in backends
     vbackends = ModelCapabilities.get_supported_backends(ModelType.VIDEO_GENERATION)
     assert "inferia-diffusion" in vbackends
+
+
+def test_document_tasks_keep_their_deployment_types():
+    assert infer_model_type_from_hf_tags(["ocr"], "image-text-to-text") == ModelType.INFERENCE
+    assert "/v1/ocr" in ModelCapabilities.get_api_endpoints(ModelType.INFERENCE)
+    assert infer_model_type_from_hf_tags(["reranker"], "text-classification") == ModelType.RERANK
+    assert infer_model_type_from_hf_tags([], "text-classification") != ModelType.RERANK
+    assert ModelCapabilities.get_api_endpoints(ModelType.RERANK) == ["/v1/rerank"]
 
 
 def test_spec_from_pending_forwards_diffusion_config_and_env():

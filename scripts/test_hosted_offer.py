@@ -110,6 +110,8 @@ def test_existing_catalog_and_symlinks_are_never_replaced(tmp_path):
     ("transcription", ["--seconds", "30"]),
     ("speech", ["--voice", "alloy", "--max-characters", "1024"]),
     ("embedding", ["--max-characters", "500"]),
+    ("ocr", ["--max-page-tokens", "2048"]),
+    ("rerank", ["--max-characters", "2048", "--max-documents", "20"]),
 ])
 def test_fixed_price_catalog_roundtrip(task, limits, capsys):
     from inferia_hosted.offer import ServiceOffer
@@ -130,3 +132,15 @@ def test_offers_reject_video_duration_outside_gateway_range(duration):
     with pytest.raises(SystemExit):
         main(ARGS[:6] + ARGS[-6:] + ["--task", "video", "--request-usd", "1",
             "--size", "1280x720", "--max-characters", "256", "--seconds", duration])
+
+
+@pytest.mark.parametrize("limits", [
+    ["ocr", "--max-page-tokens", "4097"],
+    ["ocr", "--max-page-tokens", "15"],
+    ["ocr", "--max-page-tokens", "256", "--max-documents", "2"],
+    ["rerank", "--max-documents", "33", "--max-characters", "256"],
+    ["rerank", "--max-documents", "32", "--max-characters", "4096"],
+])
+def test_document_offers_require_bounded_inputs(limits):
+    with pytest.raises(SystemExit):
+        main(ARGS[:6] + ARGS[-6:] + ["--request-usd", "1", "--task", *limits])

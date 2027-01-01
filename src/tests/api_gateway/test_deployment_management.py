@@ -16,6 +16,18 @@ def _make_user_ctx(org_id="org-001", user_id="user-001", permissions=None):
 class TestCreateDeployment:
     """Deployment creation logic."""
 
+    def test_external_rerank_endpoint(self):
+        from api_gateway.schemas.management import DeploymentCreate
+
+        service = dict(
+            name="ranking", model_name="rank", provider="vllm", model_type="rerank",
+            endpoint_url="https://service.example/v1", credentials_json={"api_key": "private"},
+        )
+        assert DeploymentCreate(**service).model_type == "rerank"
+        for invalid in ({"endpoint_url": None}, {"endpoint_url": "http://service.example"}, {"provider": "ollama"}):
+            with pytest.raises(ValueError):
+                DeploymentCreate(**{**service, **invalid})
+
     @pytest.mark.asyncio
     async def test_create_does_not_attach_legacy_policies(self):
         """Creating a deployment no longer attaches guardrail/rag/prompt_template
