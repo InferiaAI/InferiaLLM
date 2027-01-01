@@ -16,15 +16,12 @@ from orchestration.repositories.scheduler_repo import SchedulerRepository
 from orchestration.repositories.inventory_repo import InventoryRepository
 from orchestration.repositories.quota_repo import QuotaRepository
 
-from orchestration.scheduling.scheduler import SchedulerService
 from orchestration.models.model_deployment.runtime_resolver import RuntimeResolver
 from orchestration.models.model_deployment.strategies.vllm import VLLMDeploymentStrategy
 from orchestration.models.model_deployment.strategies.localai import LocalAIDeploymentStrategy
 from orchestration.models.model_deployment.strategies.worker import WorkerDeploymentStrategy
 from orchestration.workers.worker_controller.registry import WorkerRegistry
 from orchestration.workers.worker_controller.controller import WorkerController
-# from services.vllm_runtime.runtime import VLLMRuntime
-# from services.nosana_runtime.client import NosanaRuntimeClient
 
 
 def _resolve_postgres_dsn() -> str:
@@ -155,12 +152,6 @@ async def main():
     scheduler_repo = SchedulerRepository(db_pool, quota_repo=quota_repo)
 
     # ---------------- Services ----------------
-    scheduler_service = SchedulerService(
-        scheduler_repo=scheduler_repo,
-        autoscaler_repo=None,
-        job_repo=None,
-    )
-
     runtime_resolver = RuntimeResolver()
 
     vllm_strategy = VLLMDeploymentStrategy(

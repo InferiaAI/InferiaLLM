@@ -9,7 +9,7 @@ The kubernetes client is mocked. Behaviour against a live cluster (self-healing,
 a served response through the returned address) is integration territory and not
 reachable from CI, which has no cluster.
 """
-from unittest.mock import MagicMock, patch
+from unittest.mock import DEFAULT, MagicMock, patch
 
 import pytest
 
@@ -1032,8 +1032,12 @@ async def test_the_service_is_created_before_the_workload(monkeypatch):
     a = _adapter()
     a.core.read_namespaced_service.return_value = _service()
     order = []
-    a.core.create_namespaced_service.side_effect = \
-        lambda **kw: order.append("service")
+
+    def create_service(**kw):
+        order.append("service")
+        return DEFAULT
+
+    a.core.create_namespaced_service.side_effect = create_service
     a.apps.create_namespaced_stateful_set.side_effect = \
         lambda **kw: order.append("workload")
 

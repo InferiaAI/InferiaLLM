@@ -30,9 +30,11 @@ class FakeInventory:
         self.nodes: dict[str, dict] = {}
         self.purge_calls: list[str] = []
 
-    async def list_nodes(self, *, org_id, selector=None):
+    async def list_nodes(self, *, org_id, selector=None, pool_id=None):
         out = []
         for n in self.nodes.values():
+            if pool_id is not None and str(pool_id) != n["pool_id"]:
+                continue
             if selector and not all(
                 n.get("labels", {}).get(k) == v for k, v in selector.items()
             ):
@@ -209,6 +211,38 @@ class TestListNodes:
         assert r.status_code == 200
         rows = r.json()["nodes"]
         assert {n["id"] for n in rows} == {"a"}
+
+    @pytest.mark.parametrize("path", ["/v1/nodes", "/v1/nodes/"])
+    def test_pool_and_labels(self, app_and_deps, path):
+        app, inventory, *_ = app_and_deps
+        inventory.list_nodes = AsyncMock(wraps=inventory.list_nodes)
+        for node, pool, gpu in [
+            ("a", POOL, "h100"),
+            ("b", POOL, "a100"),
+            ("c", str(uuid.uuid4()), "h100"),
+        ]:
+            inventory.nodes[node] = {
+                "id": node, "pool_id": pool, "state": "ready", "labels": {"gpu": gpu}
+            }
+        client = TestClient(app, follow_redirects=False)
+        response = client.get(
+            path, headers=_user_ctx_header(), params={"pool_id": POOL, "labels": "gpu=h100"}
+        )
+        assert response.status_code == 200
+        assert [n["id"] for n in response.json()["nodes"]] == ["a"]
+        inventory.list_nodes.assert_awaited_once_with(
+            org_id=ORG, selector={"gpu": "h100"}, pool_id=uuid.UUID(POOL)
+        )
+
+    @pytest.mark.parametrize("pool_id", ["", "invalid"])
+    def test_invalid_pool_never_falls_back_to_all_nodes(self, app_and_deps, pool_id):
+        app, inventory, *_ = app_and_deps
+        inventory.list_nodes = AsyncMock()
+        r = TestClient(app).get(
+            "/v1/nodes/", headers=_user_ctx_header(), params={"pool_id": pool_id}
+        )
+        assert r.status_code == 422
+        inventory.list_nodes.assert_not_awaited()
 
     def test_malformed_selector(self, app_and_deps):
         app, *_ = app_and_deps

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from importlib.resources import files
 from uuid import UUID
 
@@ -28,6 +29,8 @@ async def migrate(dsn: str) -> None:
                 "003_reporting.sql",
                 "004_credit_history.sql",
                 "005_video_jobs.sql",
+                "006_distributor_models.sql",
+                "007_pending_limits.sql",
             ):
                 await conn.execute(migrations.joinpath(name).read_text(encoding="utf-8"))
             await conn.execute(
@@ -45,10 +48,15 @@ async def start(dsn: str) -> None:
     try:
         # A missing migration must stop paid traffic before the first request.
         await db.execute(
-            """SELECT a.held_micros, g.reference, r.settled_at, i.token_digest, d.amount_micros
+            """SELECT a.held_micros, a.model_ids, a.pending_limit, g.reference, r.settled_at,
+                      i.token_digest, d.amount_micros
                FROM inferia_hosted.accounts a, inferia_hosted.grants g,
                     inferia_hosted.requests r, inferia_hosted.invitations i,
                     inferia_hosted.daily_usage d LIMIT 0"""
+        )
+        await db.execute(
+            """SELECT p.model_ids, l.pending_limit FROM inferia_hosted.distributor_access p,
+                      inferia_hosted.pending_limit_changes l LIMIT 0"""
         )
         await db.execute(
             """SELECT request_id, account_id, channel, fingerprint, status, size, seconds,
@@ -90,14 +98,41 @@ def digest(token: str) -> bytes:
     return hashlib.sha256(token.encode()).digest()
 
 
-async def authorize(key: str) -> tuple[UUID, str]:
+@dataclass(frozen=True)
+class AuthorizedKey:
+    account_id: UUID
+    kind: str
+    key_digest: bytes = field(repr=False)
+    model_ids: frozenset[str] | None
+
+
+async def authorize(key: str) -> AuthorizedKey:
+    key_digest = digest(key)
     row = await pool().fetchrow(
-        "SELECT account_id, kind FROM inferia_hosted.accounts WHERE key_digest=$1 AND active",
-        digest(key),
+        "SELECT account_id, kind, model_ids FROM inferia_hosted.accounts WHERE key_digest=$1 AND active",
+        key_digest,
     )
     if row is None:
         raise HTTPException(401, "Invalid hosted API key")
-    return row["account_id"], row["kind"]
+    selection = row["model_ids"]
+    return AuthorizedKey(
+        row["account_id"], row["kind"], key_digest,
+        frozenset(selection) if selection is not None else None,
+    )
+
+
+async def require_access(conn, key: AuthorizedKey, model: str) -> int | None:
+    """Validate the current key and selection and return the account's pending limit."""
+    account = await conn.fetchrow(
+        """SELECT (model_ids IS NULL OR $3 = ANY(model_ids)) AS allowed, pending_limit
+           FROM inferia_hosted.accounts WHERE account_id=$1 AND active AND key_digest=$2""",
+        key.account_id, key.key_digest, model,
+    )
+    if account is None:
+        raise HTTPException(401, "Invalid hosted API key")
+    if not account["allowed"]:
+        raise HTTPException(404, "Model unavailable")
+    return account["pending_limit"]
 
 
 def _check_count(value: int) -> None:
@@ -148,7 +183,7 @@ async def _transaction(connection):
 
 
 async def reserve(
-    account_id: UUID, request_id: UUID, model: str, amount_micros: int, *, connection=None,
+    key: AuthorizedKey, request_id: UUID, model: str, amount_micros: int, *, connection=None,
 ) -> None:
     """Reserve before dispatch. A request ID is single-use, including after refunds."""
     _check_count(amount_micros)
@@ -156,17 +191,29 @@ async def reserve(
         created = await conn.fetchval(
             """INSERT INTO inferia_hosted.requests (request_id, account_id, model, reserved_micros)
                VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING true""",
-            request_id, account_id, model, amount_micros,
+            request_id, key.account_id, model, amount_micros,
         )
         if not created:
             raise HTTPException(409, "Duplicate request")
-        # The conditional UPDATE serializes concurrent spending on the account.
-        held = await conn.fetchval(
+        # The key or partner selection can change during an upload. Check both
+        # again when the account row serializes concurrent reservations.
+        held = await conn.fetchrow(
             """UPDATE inferia_hosted.accounts SET held_micros=held_micros+$2
-               WHERE account_id=$1 AND active AND balance_micros-held_micros >= $2
-               RETURNING true""", account_id, amount_micros,
+               WHERE account_id=$1 AND active AND key_digest=$3
+                 AND (model_ids IS NULL OR $4 = ANY(model_ids))
+                 AND balance_micros-held_micros >= $2
+               RETURNING pending_limit""", key.account_id, amount_micros, key.key_digest, model,
         )
-        if not held:
+        # A successful reservation holds the account lock. A fresh statement
+        # sees the preceding commit and includes this transaction's new request.
+        limit = held["pending_limit"] if held is not None else await require_access(conn, key, model)
+        if limit is not None and await conn.fetchval(
+            """SELECT true FROM inferia_hosted.requests
+               WHERE account_id=$1 AND settled_at IS NULL LIMIT 1 OFFSET $2""",
+            key.account_id, limit,
+        ):
+            raise HTTPException(429, "Account request limit reached", headers={"Retry-After": "2"})
+        if held is None:
             raise HTTPException(402, "Insufficient available credit")
 
 

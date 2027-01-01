@@ -242,14 +242,14 @@ async def _generate(client, offer, options, operation):
 
 
 async def _run(request, task):
-    account, offers = await access(request)
-    operation = operation_id(request, account)
+    offers = await access(request)
+    operation = operation_id(request, offers.key.account_id)
     try:
         with anyio.fail_after(30):
             offer, options = await _prepare(request, offers, task)
     except TimeoutError:
         raise HTTPException(408, "Request upload timed out") from None
-    await ledger.reserve(account, operation, offer.id, offer.request_micros)
+    await ledger.reserve(offers.key, operation, offer.id, offer.request_micros)
     succeeded = False
     try:
         with anyio.fail_after(120):

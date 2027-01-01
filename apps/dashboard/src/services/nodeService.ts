@@ -1,10 +1,3 @@
-/**
- * /v1/nodes/* — node-centric admin client (replaces pool-based endpoints).
- *
- * The api_gateway proxies /api/v1/nodes/<path> straight through to the
- * orchestration service's /v1/nodes/<path> router.
- */
-
 import { computeApi, toWsUrl } from "@/lib/api";
 
 export interface NodeView {
@@ -30,36 +23,18 @@ export interface NodeView {
   provider_instance_id: string | null;
 }
 
-export interface PatchLabelsRequest {
-  add?: Record<string, string>;
-  remove?: string[];
-}
-
-function serialiseSelector(selector?: Record<string, string>): string {
-  if (!selector) return "";
-  const parts = Object.entries(selector).map(([k, v]) => `${k}=${v}`);
-  return parts.length ? `?labels=${encodeURIComponent(parts.join(","))}` : "";
-}
-
-export async function listNodes(
-  selector?: Record<string, string>,
-): Promise<NodeView[]> {
-  const res = await computeApi.get<{ nodes: NodeView[] }>(
-    `/nodes/${serialiseSelector(selector)}`,
-  );
-  return res.data?.nodes ?? [];
+export async function listNodes(poolId: string, signal: AbortSignal): Promise<NodeView[]> {
+  const { data } = await computeApi.get<{ nodes: NodeView[] }>("/nodes/", {
+    params: { pool_id: poolId },
+    signal,
+  });
+  if (!Array.isArray(data?.nodes)) throw new Error("Invalid node inventory");
+  // Older controllers may ignore pool_id during a rolling upgrade.
+  return data.nodes.filter(node => node.pool_id === poolId);
 }
 
 export async function getNode(nodeId: string): Promise<NodeView> {
   const res = await computeApi.get<NodeView>(`/nodes/${nodeId}`);
-  return res.data;
-}
-
-export async function patchLabels(
-  nodeId: string,
-  body: PatchLabelsRequest,
-): Promise<NodeView> {
-  const res = await computeApi.patch<NodeView>(`/nodes/${nodeId}/labels`, body);
   return res.data;
 }
 

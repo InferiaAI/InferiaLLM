@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { InfoHint } from "@/components/ui/info-hint";
 import { Input } from "@/components/ui/input";
+import { LoadReport } from "./LoadReport";
 import { empty, estimate, example, format, isDecimal, projectSales, type Field } from "./capacityPlan";
 
 function line(label: string, value: string) {
@@ -16,10 +17,17 @@ function line(label: string, value: string) {
 export default function Capacity() {
   const [values, setValues] = useState(empty);
   const [illustrative, setIllustrative] = useState(false);
+  const [reset, setReset] = useState(0);
   const { errors: planErrors, layout, result } = estimate(values);
   const { errors: priceErrors, daily } = projectSales(values, layout?.total, result?.throughput);
   const errors = { ...planErrors, ...priceErrors };
   const hasErrors = Object.keys(planErrors).length > 0;
+
+  function startOver(sample: boolean) {
+    setIllustrative(sample);
+    setValues(sample ? example : empty);
+    setReset(n => n + 1);
+  }
 
   function field(key: Field, label: string, hint?: string) {
     const id = "capacity-" + key;
@@ -46,8 +54,8 @@ export default function Capacity() {
           <p className="text-muted-foreground">Estimate how much traffic one model can serve on identical GPU hosts.</p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button variant="outline" onClick={() => { setIllustrative(true); setValues(example); }}>Load 800-GPU example</Button>
-          <Button variant="ghost" onClick={() => { setIllustrative(false); setValues(empty); }}>Clear</Button>
+          <Button variant="outline" onClick={() => startOver(true)}>Load 800-GPU example</Button>
+          <Button variant="ghost" onClick={() => startOver(false)}>Clear</Button>
         </div>
       </header>
 
@@ -71,6 +79,7 @@ export default function Capacity() {
               {field("demand", "Peak requests/min per active user", "Divide peak requests per minute including retries by the number of active users in that minute.")}
               {field("gateway", "Gateway requests/s (optional)", "Measure the entire gateway fleet with authentication and policy checks. Leave blank for a model-only estimate.")}
             </div>
+            <LoadReport key={reset} apply={rate => setValues(current => ({ ...current, rate }))} />
           </fieldset>
         </div>
 

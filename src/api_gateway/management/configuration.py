@@ -579,13 +579,6 @@ class ProviderCredentialListResponse(BaseModel):
     credentials: List[ProviderCredentialResponse]
 
 
-def _mask_credential(value: str) -> str:
-    """Mask credential for display: show first 4 and last 4 chars."""
-    if not value or len(value) < 8:
-        return "****"
-    return f"{value[:4]}****{value[-4:]}"
-
-
 # Extract nosana credentials from the typed in-memory settings
 def _get_nosana_credentials_from_config() -> List[ProviderCredential]:
     """Extract nosana credentials from settings.providers.depin.nosana."""

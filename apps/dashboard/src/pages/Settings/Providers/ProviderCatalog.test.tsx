@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { computeApi } from "@/lib/api";
-import { ConfigService, initialProviderConfig } from "@/services/configService";
+import { ConfigService, type ProvidersConfig } from "@/services/configService";
 import ProviderList from "./ProviderList";
 import ProviderConfig from "./ProviderConfig";
 
@@ -15,6 +15,11 @@ vi.mock("@/context/AuthContext", () => ({ useAuth: () => ({
         permission === "organization:view" ? permissions.view : permissions.list,
 }) }));
 vi.mock("./EngineAmiSection", () => ({ EngineAmiSection: () => null }));
+
+const initialProviderConfig: ProvidersConfig = {
+    cloud: { aws: {} },
+    huggingface: { token: "", tokens: [] }
+};
 
 const operator = {
     display_name: "Site B", credential_mode: "operator", pool_mode: "direct",

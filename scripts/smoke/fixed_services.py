@@ -200,10 +200,21 @@ def check_video_job(client, customer, partner):
     path = "/hosted/v1/videos/jobs"
     headers = {"Authorization": "Bearer " + customer, "Idempotency-Key": "clip-retry"}
     body = {"model": "lab-video", "prompt": "A red sailboat"}
+    accounts = api(client, "GET", "/hosted/admin/directory", params={"kind": "customer"})
+    owner = next(row for row in accounts["accounts"] if row["email"] == "customer@example.com")
+    limit = f"/hosted/admin/accounts/{owner['account_id']}/limit"
+    api(client, "PUT", limit, json={"pending_limit": 1})
     job = client.post(path, headers=headers, json=body)
     if job.status_code != 202:
         raise SystemExit(f"Video submission returned {job.status_code}")
     params = {"id": job.json()["id"]}
+    retry = client.post(
+        "/hosted/v1/embeddings",
+        headers={**headers, "Idempotency-Key": "over-limit"},
+        json={"model": "lab-embedding", "input": "Test"},
+    )
+    if retry.status_code != 429 or not retry.headers.get("Retry-After"):
+        raise SystemExit("Open video did not protect the account request limit")
     replay = api(client, "POST", path, headers=headers, json=body)
     if replay["id"] != params["id"]:
         raise SystemExit("A submission retry started another job")
@@ -216,3 +227,5 @@ def check_video_job(client, customer, partner):
         if (result.status_code != 200 or result.json()["status"] != "completed"
                 or result.json()["data"][0]["b64_json"] != MP4):
             raise SystemExit("Could not retrieve the completed video")
+    api(client, "PUT", limit, json={"pending_limit": None})
+    print("Verified an open video limits other work without blocking a retry or retrieval.")

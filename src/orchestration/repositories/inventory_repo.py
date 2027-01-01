@@ -1253,12 +1253,8 @@ def _validate_labels(add: dict, remove: list[str]) -> None:
             raise ValueError(f"label remove entries must be non-empty strings: {k!r}")
 
 
-async def _list_nodes_impl(self, *, org_id, selector=None):
-    """All non-terminated compute_inventory rows attached to a pool owned by
-    org_id, optionally filtered by a label selector (AND across keys)."""
-    # Filter on owner_id only so we catch both canonical
-    # owner_type='organization' rows and the legacy createpool path which
-    # writes owner_type='user' with owner_id set to the org's UUID anyway.
+async def _list_nodes_impl(self, *, org_id, selector=None, pool_id: UUID | None = None):
+    """List non-terminated nodes in the organization, optionally narrowed by pool and labels."""
     # gpu_allocated is DERIVED LIVE from the active deployments bound to the
     # node, NOT the stored compute_inventory.gpu_allocated counter. That stored
     # counter drifts upward whenever a teardown path marks a deployment FAILED /
@@ -1292,7 +1288,10 @@ async def _list_nodes_impl(self, *, org_id, selector=None):
     args: list = [org_id]
     if selector:
         sql += " AND i.labels @> $2::jsonb "
-        args.append(__import__("json").dumps(selector))
+        args.append(json.dumps(selector))
+    if pool_id is not None:
+        args.append(pool_id)
+        sql += f" AND i.pool_id = ${len(args)} "
     sql += " ORDER BY i.created_at ASC"
     async with self.db.acquire() as conn:
         rows = await conn.fetch(sql, *args)

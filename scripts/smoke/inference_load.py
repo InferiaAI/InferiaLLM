@@ -212,7 +212,7 @@ async def phase(
                 message = f"Please echo this unique request from Inferia {nonce} number {index}"
                 first, error = await attempt(client, args.model, message)
             else:
-                first, error = await run_stream(index)
+                first, error = await run_stream(index, due)
             if error:
                 errors[error] += 1
                 return

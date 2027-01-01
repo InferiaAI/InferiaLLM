@@ -132,23 +132,15 @@ func (r *Runtime) current(id string, d *deployment) bool {
 // available. After a process or host restart we publish it only after the
 // model responds on the actual proxy address and the same ID is still live.
 func (r *Runtime) resume(parent context.Context, id string, d *deployment, replay *recipes.Plan) (err error) {
-	ctx, cancel := context.WithCancel(parent)
-	r.mu.Lock()
-	if d.state == StateStopping || ctx.Err() != nil {
-		r.mu.Unlock()
-		cancel()
-		return context.Canceled
+	ctx, finish := r.startupContext(parent, d)
+	defer finish()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	d.cancelRecovery = cancel
-	r.mu.Unlock()
 	defer func() {
-		cancel()
-		r.mu.Lock()
-		d.cancelRecovery = nil
-		if err != nil && d.state != StateStopping {
-			d.state = StateFailed
+		if err != nil {
+			r.setState(id, StateFailed)
 		}
-		r.mu.Unlock()
 	}()
 	info, err := r.cfg.Docker.Inspect(ctx, d.containerID)
 	if err != nil {

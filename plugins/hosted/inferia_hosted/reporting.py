@@ -61,7 +61,7 @@ async def directory(
     ):
         rows = await conn.fetch(
             f"""
-            SELECT account_id, email, active, kind, key_prefix,
+            SELECT account_id, email, active, kind, key_prefix, model_ids, pending_limit,
                 (balance_micros-held_micros)::text AS available_micros,
                 total_spent_micros::text, total_requests::text
             FROM inferia_hosted.accounts WHERE {condition}

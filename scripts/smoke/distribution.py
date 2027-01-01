@@ -64,3 +64,41 @@ def verify_invitations(client):
         raise SystemExit("Expected a single registration bound to the invited address")
     api(client, "PUT", url, json={"mode": "public"})
     print("Verified closed, invitation-only and public registration.")
+
+
+def verify_partner_models(client):
+    """An unfunded partner may only discover and attempt its approved models."""
+    admin = "/hosted/admin/distributors"
+    issued = api(
+        client, "POST", admin,
+        json={"email": "limited@example.com", "model_ids": ["lab-model"]},
+    )
+    account = issued["account_id"]
+    url = f"{admin}/{account}"
+    first = {"Authorization": "Bearer " + issued["api_key"]}
+    service = "/hosted/v1/services"
+    chat = "/hosted/v1/models"
+    if api(client, "GET", service, headers=first)["data"]:
+        raise SystemExit("Restricted distributor discovered an unlisted service")
+    if [m["id"] for m in api(client, "GET", chat, headers=first)["data"]] != ["lab-model"]:
+        raise SystemExit("Missing approved chat model")
+
+    api(client, "PUT", url + "/models", json={"model_ids": ["lab-embedding"]})
+    if api(client, "GET", chat, headers=first)["data"]:
+        raise SystemExit("Changing model access did not update the existing key")
+    rotated = api(client, "POST", url + "/keys/rotate")
+    if client.get(service, headers=first).status_code != 401:
+        raise SystemExit("Old distributor key still works")
+    new = {"Authorization": "Bearer " + rotated["api_key"]}
+    if [m["id"] for m in api(client, "GET", service, headers=new)["data"]] != ["lab-embedding"]:
+        raise SystemExit("Wrong distributor services after rotation")
+    denied = client.post(
+        "/hosted/v1/chat/completions", headers=new,
+        json={"model": "lab-model", "messages": [{"role": "user", "content": "Test"}]},
+    )
+    if denied.status_code != 404:
+        raise SystemExit("A restricted model must be unavailable before billing")
+    state = api(client, "GET", f"/hosted/admin/accounts/{account}")
+    if state["total_requests"] or state["held_micros"] or state["total_spent_micros"]:
+        raise SystemExit("A denied request changed the distributor ledger")
+    print("Verified distributor model changes, key rotation and denial before billing.")

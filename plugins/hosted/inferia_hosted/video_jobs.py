@@ -33,7 +33,8 @@ async def _lock(conn, job_id, account, channel):
     )
 
 
-async def _reserve(job_id, account, channel, offer, prompt, limits):
+async def _reserve(job_id, key, offer, prompt, limits):
+    account, channel = key.account_id, key.kind
     # Remember enough to detect changed terms, never the prompt itself.
     fingerprint = hashlib.sha256(job_id.bytes + prompt.encode()).digest()
     async with ledger.pool().acquire() as conn, conn.transaction():
@@ -41,6 +42,8 @@ async def _reserve(job_id, account, channel, offer, prompt, limits):
         await conn.execute("SELECT pg_advisory_xact_lock(88559239)")
         existing = await _lock(conn, job_id, account, channel)
         if existing:
+            # A retry can retrieve the result without making a new reservation.
+            await ledger.require_access(conn, key, offer.id)
             if existing["model"] != offer.id or existing["fingerprint"] != fingerprint:
                 raise HTTPException(409, "Idempotency key belongs to another request")
             return False
@@ -51,7 +54,7 @@ async def _reserve(job_id, account, channel, offer, prompt, limits):
         account_limit, total_limit = limits
         if counts["owned"] >= account_limit or counts["total"] >= total_limit:
             raise HTTPException(429, "Too many active videos", headers=RETRY)
-        await ledger.reserve(account, job_id, offer.id, offer.request_micros, connection=conn)
+        await ledger.reserve(key, job_id, offer.id, offer.request_micros, connection=conn)
         await conn.execute(
             """INSERT INTO inferia_hosted.video_jobs
                (request_id, account_id, channel, fingerprint, size, seconds)
@@ -187,10 +190,11 @@ async def _fetch(client, job, offer):
         return "failed", None
 
 
-async def _poll(client, job_id, account, offers):
+async def _poll(client, job_id, offers):
+    account, channel = offers.key.account_id, offers.key.kind
     lease = uuid4()
     async with ledger.pool().acquire() as conn, conn.transaction():
-        job = await _lock(conn, job_id, account, offers.kind)
+        job = await _lock(conn, job_id, account, channel)
         if not job:
             raise HTTPException(404, "Video job not found")
         offer = media._service(offers, job["model"], "video")
@@ -214,7 +218,7 @@ async def _poll(client, job_id, account, offers):
     status, output = await _fetch(client, job, offer)
     response, digest = output or (None, None)
     async with ledger.pool().acquire() as conn, conn.transaction():
-        current = await _lock(conn, job_id, account, offers.kind)
+        current = await _lock(conn, job_id, account, channel)
         if not current or current["lease"] != lease:
             raise HTTPException(409, "Another poll took over", headers=RETRY)
         replay = current["status"] == "completed"
@@ -248,12 +252,13 @@ async def video_job(request: Request):
     if slots.locked():
         raise HTTPException(429, "Service busy", headers=RETRY)
     async with slots:
-        account, offers = await access(request)
+        offers = await access(request)
+        key = offers.key
         client = request.app.state.hosted_client
         if request.method == "POST":
             if not request.headers.get("idempotency-key", "").strip():
                 raise HTTPException(400, "Idempotency-Key is required")
-            job_id = operation_id(request, account)
+            job_id = operation_id(request, key.account_id)
             try:
                 with anyio.fail_after(30):
                     offer, options = await media._prepare(request, offers, "video")
@@ -262,11 +267,11 @@ async def video_job(request: Request):
             if not offer.async_jobs:
                 raise HTTPException(404, "Async video unavailable")
             limits = request.app.state.hosted_video_limits
-            if await _reserve(job_id, account, offers.kind, offer, options["json"]["prompt"], limits):
-                return await _submit(client, job_id, account, offers.kind, offer, options)
+            if await _reserve(job_id, key, offer, options["json"]["prompt"], limits):
+                return await _submit(client, job_id, key.account_id, key.kind, offer, options)
         else:
             try:
                 job_id = UUID(request.query_params.get("id", ""))
             except ValueError:
                 raise HTTPException(400, "Expected a video job ID") from None
-        return await _poll(client, job_id, account, offers)
+        return await _poll(client, job_id, offers)

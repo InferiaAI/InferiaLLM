@@ -30,6 +30,9 @@ async def test_pool_paging_and_search_are_owner_scoped():
                     ('inactive', 'worker', 'organization', 'a', '{}', FALSE),
                     ('internal', 'worker', 'system', 'a', '{}', TRUE),
                     ('west_1%', 'worker', 'user', 'a', '{}', TRUE);
+                -- Search also matches IDs. A random UUID can include "a100".
+                UPDATE compute_pools SET id='00000000-0000-4000-8000-000000000106'
+                WHERE pool_name='west_1%';
             """)
 
         repo = ComputePoolRepository(pool)
@@ -47,6 +50,11 @@ async def test_pool_paging_and_search_are_owner_scoped():
         rows, total, _ = await repo.list_page("a", limit=10, offset=100, search="a100")
         assert len(rows) == 5 and total == 105
         rows, total, _ = await repo.list_page("a", limit=10, offset=0, search="WEST_1%")
+        assert [row["pool_name"] for row in rows] == ["west_1%"]
+        assert total == 1
+        rows, total, _ = await repo.list_page(
+            "a", limit=10, offset=0, search="00000000-0000-4000-8000-000000000106"
+        )
         assert [row["pool_name"] for row in rows] == ["west_1%"]
         assert total == 1
         assert await repo.list_page("a", limit=10, offset=0, search="other") == ([], 0, {})

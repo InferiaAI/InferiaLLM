@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import secrets
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 import bcrypt
@@ -15,6 +15,7 @@ from api_gateway.rbac.authorization import authz_service
 from common.rate_limit import RateLimiter
 
 from . import ledger
+from .offer import ModelId
 
 
 def no_store(response: Response):
@@ -44,6 +45,22 @@ class Payload(BaseModel):
 
 class Identity(Payload):
     email: EmailStr
+
+
+ModelSelection = Annotated[list[ModelId], Field(min_length=1, max_length=256)]
+
+
+class Distributor(Identity):
+    model_ids: ModelSelection | None = None
+
+
+class DistributorAccess(Payload):
+    # Require an explicit null to restore access to all distributor offers.
+    model_ids: ModelSelection | None
+
+
+class PendingLimit(Payload):
+    pending_limit: Annotated[int, Field(strict=True, ge=1, le=100_000)] | None
 
 
 class Credentials(Identity):
@@ -128,18 +145,18 @@ def _new_key() -> str:
     return "ihk_" + secrets.token_urlsafe(32)
 
 
-async def _create(conn, email: str, password_hash: bytes | None):
+async def _create(conn, email: str, password_hash: bytes | None, *, model_ids=None):
     key = _new_key()
     session = secrets.token_urlsafe(32) if password_hash else None
     account = await conn.fetchrow(
         f"""INSERT INTO inferia_hosted.accounts
            (account_id, email, kind, password_hash, key_digest, key_prefix,
-            session_digest, session_expires_at)
+            session_digest, session_expires_at, model_ids)
            VALUES ($1,$2,$3,$4,$5,$6,$7, CASE WHEN $7::bytea IS NOT NULL
-              THEN now() + interval '12 hours' END)
+              THEN now() + interval '12 hours' END, $8)
            ON CONFLICT (email) DO NOTHING RETURNING {_DETAILS}""",
         uuid4(), email, "customer" if password_hash else "distributor",
-        password_hash, ledger.digest(key), key[:12], ledger.digest(session) if session else None,
+        password_hash, ledger.digest(key), key[:12], ledger.digest(session) if session else None, model_ids,
     )
     if not account:
         raise HTTPException(409, "Account already registered")
@@ -309,13 +326,52 @@ async def invite(body: InvitationImport, operator_id: str = Depends(operator)):
     }
 
 
+def _validate_selection(request: Request, model_ids: list[str] | None):
+    if model_ids is None:
+        return
+    models = request.app.state.hosted_models
+    if len(set(model_ids)) != len(model_ids) or any(
+        name not in models or not models[name].distributor for name in model_ids
+    ):
+        raise HTTPException(422, "Select distinct models available to distributors")
+
+
+async def _record_access(conn, account_id, operator_id, model_ids):
+    await conn.execute(
+        """INSERT INTO inferia_hosted.distributor_access (account_id, operator_id, model_ids)
+           VALUES ($1, $2, $3)""", account_id, operator_id, model_ids,
+    )
+
+
 @admin.post("/distributors", status_code=201)
-async def distributor(body: Identity):
+async def distributor(request: Request, body: Distributor, operator_id: str = Depends(operator)):
+    if "model_ids" in body.model_fields_set and body.model_ids is None:
+        raise HTTPException(422, "Select models or omit model_ids for all distributor offers")
+    _validate_selection(request, body.model_ids)
     email = body.email.lower()
     async with ledger.pool().acquire() as conn, conn.transaction():
         await ledger.signup_mode(conn, lock=True)
         await conn.execute("DELETE FROM inferia_hosted.invitations WHERE email=$1", email)
-        return await _create(conn, email, None)
+        account = await _create(conn, email, None, model_ids=body.model_ids)
+        await _record_access(conn, account["account_id"], operator_id, body.model_ids)
+        return {**account, "model_ids": body.model_ids}
+
+
+@admin.put("/distributors/{account_id}/models")
+async def update_distributor_models(
+    account_id: UUID, request: Request, body: DistributorAccess, operator_id: str = Depends(operator),
+):
+    _validate_selection(request, body.model_ids)
+    async with ledger.pool().acquire() as conn, conn.transaction():
+        row = await conn.fetchrow(
+            """UPDATE inferia_hosted.accounts SET model_ids=$2
+               WHERE account_id=$1 AND kind='distributor' AND active
+               RETURNING account_id, model_ids""", account_id, body.model_ids,
+        )
+        if not row:
+            raise HTTPException(404, "Unknown distributor")
+        await _record_access(conn, account_id, operator_id, body.model_ids)
+        return dict(row)
 
 
 @admin.post("/distributors/{account_id}/keys/rotate")
@@ -323,7 +379,7 @@ async def rotate_distributor(account_id: UUID):
     key = _new_key()
     row = await ledger.pool().fetchrow(
         """UPDATE inferia_hosted.accounts SET key_digest=$2, key_prefix=$3
-           WHERE account_id=$1 AND kind='distributor' AND active RETURNING key_prefix""",
+           WHERE account_id=$1 AND kind='distributor' AND active RETURNING key_prefix, model_ids""",
         account_id, ledger.digest(key), key[:12],
     )
     if not row:
@@ -340,10 +396,30 @@ async def credits(body: Grant, operator_id: str = Depends(operator)):
 @admin.get("/accounts/{account_id}")
 async def lookup(account_id: UUID):
     row = await ledger.pool().fetchrow(
-        f"SELECT {_DETAILS}, active FROM inferia_hosted.accounts WHERE account_id=$1", account_id,
+        f"SELECT {_DETAILS}, active, model_ids, pending_limit FROM inferia_hosted.accounts WHERE account_id=$1",
+        account_id,
     )
     if not row:
         raise HTTPException(404, "Account not found")
+    return dict(row)
+
+
+@admin.put("/accounts/{account_id}/limit")
+async def update_pending_limit(
+    account_id: UUID, body: PendingLimit, operator_id: str = Depends(operator),
+):
+    row = await ledger.pool().fetchrow(
+        """WITH changed AS (
+              UPDATE inferia_hosted.accounts SET pending_limit=$2
+              WHERE account_id=$1 AND active RETURNING account_id, pending_limit
+           )
+           INSERT INTO inferia_hosted.pending_limit_changes (account_id, pending_limit, operator_id)
+           SELECT account_id, pending_limit, $3 FROM changed
+           RETURNING account_id, pending_limit""",
+        account_id, body.pending_limit, operator_id,
+    )
+    if not row:
+        raise HTTPException(404, "Unknown or inactive account")
     return dict(row)
 
 

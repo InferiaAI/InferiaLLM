@@ -42,10 +42,8 @@ it("encodes role and token names once on update and delete", async () => {
   await rbacService.deleteRole(name);
   expect(api.put).toHaveBeenCalledWith("/admin/roles/" + segment, { permissions: [] });
   expect(api.delete).toHaveBeenCalledWith("/admin/roles/" + segment);
-  await ConfigService.updateProviderCredential("huggingface", name, { is_active: false });
   await ConfigService.deleteHfToken(name);
   const path = "/management/config/providers/huggingface/credentials/" + segment;
-  expect(api.put).toHaveBeenCalledWith(path, { is_active: false });
   expect(api.delete).toHaveBeenCalledWith(path);
 });
 

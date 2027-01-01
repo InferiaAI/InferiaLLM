@@ -9,7 +9,7 @@ import yaml
 from fastapi import FastAPI
 from pydantic import ValidationError
 
-from inferia_hosted import proxy
+from inferia_hosted import ledger, proxy
 from inferia_hosted.offer import Offer
 
 STABLE = {"deployment": "chat-a", "service_key_env": "INFERIA_SERVING_A"}
@@ -73,10 +73,10 @@ async def test_one_dispatch_and_public_price_for_both_channels(monkeypatch, kind
     events = []
 
     async def authorize(key):
-        return account, kind
+        return ledger.AuthorizedKey(account, kind, ledger.digest(key), None)
 
     async def reserve(owner, operation, model, amount):
-        assert owner == account
+        assert owner.account_id == account
         events.append(("hold", operation, model, amount))
 
     async def settle(operation, charge, prompt, completion):
@@ -163,7 +163,8 @@ async def test_fallback_preserves_accounting(monkeypatch, stream, fault, expecte
     facade.include_router(proxy.router)
     facade.state.hosted_models = {offer.id: offer}
     reserve, settle = AsyncMock(), AsyncMock()
-    monkeypatch.setattr(proxy.ledger, "authorize", AsyncMock(return_value=(account, kind)))
+    owner = ledger.AuthorizedKey(account, kind, ledger.digest("example"), None)
+    monkeypatch.setattr(proxy.ledger, "authorize", AsyncMock(return_value=owner))
     monkeypatch.setattr(proxy.ledger, "reserve", reserve)
     monkeypatch.setattr(proxy.ledger, "settle", settle)
     monkeypatch.setenv("INFERIA_SERVING_A", "key-a")
@@ -240,7 +241,7 @@ async def test_fallback_preserves_accounting(monkeypatch, stream, fault, expecte
     assert calls.count("c.test") == int("c" in attempts)
     reserve.assert_awaited_once()
     owner, operation, name, amount = reserve.await_args.args
-    assert (owner, name, amount) == (account, "support", 1088)
+    assert (owner.account_id, name, amount) == (account, "support", 1088)
     if charge is None:
         settle.assert_not_awaited()
     elif charge:

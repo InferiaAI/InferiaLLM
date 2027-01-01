@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import pytest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 from orchestration.api.xds import (
     _parse_advertise_url,
     _build_cluster,
     _health_checks,
-    DIFFUSION_ENGINES,
     build_resources,
     configure,
 )
@@ -90,7 +89,7 @@ async def test_build_resources_grouping():
     assert rs["route_table"]["n4"] == "grp-vllm-gemma"
     assert "grp-vllm-gemma" in rs["clusters"]
 
-    # n5 is unhealthy — list_xds_nodes still returns it; xDS doesn't filter
+    # n5 is unhealthy in the simulated inventory but remains in the pooled cluster.
     assert "grp-p1-vllm-gemma" in rs["clusters"]
     # n5 sits in the same pool+engine+model group as n1/n2
     # Endpoint data is now embedded in cluster load_assignment

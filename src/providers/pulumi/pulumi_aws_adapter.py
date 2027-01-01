@@ -1,21 +1,8 @@
-"""Pulumi AWS adapter — pure functions, no DB writes.
+"""Manage AWS compute through Pulumi.
 
-Pre-refactor (May 2026), this module held a fire-and-forget asyncio task
-that ran ``stack.up()`` and wrote outputs to ``compute_pools.metadata``.
-That swallowed errors. Post-refactor (T10 of the AWS-EC2-node-allocation
-plan), the public entry point for Pulumi work is ``run_pulumi_up_sync``
-— a synchronous function that returns ``StackOutputs`` or raises a typed
-``ProvisioningError``. The reconciler (T15+) is responsible for wrapping
-calls in ``asyncio.to_thread(...)`` and writing outcomes to the
-``provisioning_jobs`` table.
-
-The ``PulumiAWSAdapter`` class still exists because the orchestrator
-constructs it for ``deprovision_node`` / ``wait_for_ready`` /
-``discover_resources`` / ``get_logs``. Its ``provision_node`` and
-``provision_cluster`` methods now raise ``NotImplementedError`` —
-callers must go through the reconciler instead. ``add_provider_node``
-in ``api/nodes.py`` is rewritten in T23 to enqueue a provisioning job
-rather than call ``provision_node`` directly.
+The reconciler runs ``run_pulumi_up_sync`` in a thread and owns job state,
+leases and retries. The adapter handles discovery, readiness, logs and
+deprovisioning.
 """
 from __future__ import annotations
 
@@ -54,154 +41,6 @@ logger = logging.getLogger(__name__)
 
 PROJECT_NAME = "inferia-aws"
 
-# Where the cloudflared sidecar (docker-compose.yml) writes the
-# ephemeral public tunnel URL. Read at provision time, NOT at startup,
-# so a control-plane restart picks up a freshly-rotated tunnel URL on
-# the next provision without needing a separate refresh path.
-_TUNNEL_URL_FILE = "/var/lib/inferia/tunnel/url"
-
-# Operator-supplied SSH authorized_keys mounted into the orchestration
-# container (see docker-compose.yml). Each line is one public
-# key; when non-empty the EC2 bootstrap installs zsh + writes the
-# keys for both `ubuntu` and `root` users.
-_SSH_AUTHORIZED_KEYS_FILE = "/var/lib/inferia/ssh/authorized_keys"
-
-
-def _resolve_ssh_authorized_keys() -> str:
-    """Read the operator-supplied authorized_keys file if present.
-
-    Returns the file contents or "" when no file (or unreadable). The
-    bootstrap_builder treats empty as "skip SSH setup entirely", so a
-    misconfigured mount degrades gracefully.
-    """
-    try:
-        with open(_SSH_AUTHORIZED_KEYS_FILE, "r", encoding="utf-8") as f:
-            return f.read()
-    except (FileNotFoundError, PermissionError, OSError):
-        return ""
-
-# Hosts the EC2 worker can NEVER reach, even though they may be set in
-# settings.control_plane_external_url (typically through docker-compose
-# defaults). Reject these upfront so we don't burn an EC2 instance only
-# to have it hang at the worker_bootstrap phase.
-_UNREACHABLE_HOSTS = (
-    "localhost",
-    "127.0.0.1",
-    "0.0.0.0",
-    "::1",
-    "inferia-app",   # docker-compose service hostname; only resolves inside the compose network
-)
-
-
-def _resolve_control_plane_url() -> Optional[str]:
-    """Determine the public URL the cloud worker should call back to.
-
-    Priority:
-      1. ``settings.control_plane_external_url`` when it points at a
-         public host (i.e. passes ``_validate_control_plane_url``).
-         Operators override via INFERIA_CONTROL_PLANE_EXTERNAL_URL.
-      2. The URL the cloudflared sidecar writes to ``/var/lib/inferia/tunnel/url``.
-    The settings default is the docker-compose service hostname
-    ``http://api-gateway:8000``; that fails validation and falls
-    through to the sidecar file automatically — so the typical dev
-    flow (just bring up the stack with cloudflared) works without
-    setting any env var.
-
-    Returns ``None`` when neither produces a public URL; the caller
-    fails the prepare phase with a helpful message.
-    """
-    explicit = (settings.control_plane_external_url or "").strip()
-    if explicit and _validate_control_plane_url(explicit) is None:
-        return explicit
-    try:
-        with open(_TUNNEL_URL_FILE, "r", encoding="utf-8") as f:
-            url = f.read().strip()
-        return url or None
-    except (FileNotFoundError, PermissionError, OSError):
-        return None
-
-
-def _validate_control_plane_url(url: Optional[str]) -> Optional[str]:
-    """Return an error message if the URL is not reachable from the public
-    internet (i.e. would leave the worker stuck at worker_bootstrap), or
-    None when it looks valid.
-
-    Catches both the obvious bad hosts (localhost, 127.0.0.1, the
-    docker-compose service names we know about) AND any unqualified
-    hostname (no dot in the host portion). Public DNS hostnames always
-    contain at least one dot — anything else is a docker / k8s service
-    name that an EC2 instance can never resolve.
-    """
-    if not url:
-        return (
-            "CONTROL_PLANE_EXTERNAL_URL is not configured. Cloud workers cannot "
-            "phone home. Either set the INFERIA_CONTROL_PLANE_EXTERNAL_URL env "
-            "var on the control plane, or start the bundled `cloudflared` "
-            "service (see docker-compose.yml) to auto-generate a public "
-            "tunnel URL."
-        )
-    lowered = url.lower()
-    if not (lowered.startswith("http://") or lowered.startswith("https://")):
-        return f"CONTROL_PLANE_EXTERNAL_URL={url!r} must include a scheme (http:// or https://)."
-    # Pull out the host portion ("host" or "host:port") between "//" and the
-    # first "/" or end-of-string.
-    after_scheme = lowered.split("//", 1)[1]
-    host_with_port = after_scheme.split("/", 1)[0]
-    host = host_with_port.split(":", 1)[0]
-    if host in _UNREACHABLE_HOSTS:
-        return (
-            f"CONTROL_PLANE_EXTERNAL_URL={url!r} points at {host!r}, which "
-            "is not reachable from a cloud EC2 instance. Use a public "
-            "hostname (ngrok / cloudflared / your routable DNS) instead."
-        )
-    # A public DNS hostname always has a dot (`example.com`,
-    # `tunnel.trycloudflare.com`); IPv4 addresses have dots too. Anything
-    # else is a docker / k8s service name and cannot be resolved from EC2.
-    # IPv6 hostnames would contain ':' which we already split out.
-    if "." not in host:
-        return (
-            f"CONTROL_PLANE_EXTERNAL_URL={url!r} uses an unqualified hostname "
-            f"({host!r}). A cloud EC2 instance cannot resolve it. Set "
-            "INFERIA_CONTROL_PLANE_EXTERNAL_URL to a public URL (e.g. via the "
-            "cloudflared sidecar in docker-compose.yml)."
-        )
-    return None
-
-# Map semantic GPU names → a sensible default EC2 instance type. Defensive
-# layer for callers (dashboards, scripts) that pass a GPU name like "T4"
-# where AWS expects an instance type like "g4dn.xlarge". A real instance
-# type always contains a '.'; everything that doesn't is treated as a GPU
-# name candidate. Choose the smallest/cheapest variant per family so this
-# is safe to apply silently on smoke tests; operators wanting bigger
-# variants pass the full instance type explicitly.
-_GPU_NAME_TO_INSTANCE: Dict[str, str] = {
-    "T4":    "g4dn.xlarge",
-    "A10G":  "g5.xlarge",
-    "L4":    "g6.xlarge",
-    "L40S":  "g6e.xlarge",
-    "V100":  "p3.2xlarge",
-    "A100":  "p4d.24xlarge",
-    "H100":  "p5.48xlarge",
-    "H200":  "p5e.48xlarge",
-}
-
-
-def _resolve_instance_type(value: str) -> tuple[str, Optional[str]]:
-    """Return (instance_type, mapped_from_gpu_name_or_None).
-
-    If `value` already looks like an EC2 instance type (contains '.'),
-    pass it through. Otherwise look it up in the GPU-name table. If the
-    name isn't recognized, return it unchanged — Pulumi will surface
-    AWS's InvalidParameterValue error in pulumi_up/failed, which the
-    new UX captures cleanly.
-    """
-    if not value or "." in value:
-        return value, None
-    mapped = _GPU_NAME_TO_INSTANCE.get(value.upper())
-    if mapped:
-        return mapped, value
-    return value, None
-
 
 class ProvisionError(Exception):
     """Surface-safe provisioning error (no internal stack text).
@@ -228,17 +67,6 @@ async def load_providers_config() -> ProvidersConfig:
         data = await config_manager.load_config(db) or {}
     raw = data.get("providers") or {}
     return ProvidersConfig.model_validate(raw)
-
-
-# ---------------------------------------------------------------------------
-# Pure Pulumi-up entry point (T10).
-#
-# The reconciler calls ``run_pulumi_up_sync`` from inside
-# ``asyncio.to_thread(...)``. It owns the DB writes, retry policy, and
-# lease ownership; this function only knows how to drive ``pulumi up``
-# and translate AWS errors into the typed exception hierarchy from
-# ``orchestration.state_machine.errors``.
-# ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -504,30 +332,13 @@ class PulumiAWSAdapter(PulumiProvisioningBase, ProviderAdapter):
         self._db = db
 
     async def provision_node(self, **_kwargs: Any) -> Dict[str, Any]:
-        """Deprecated since T10. The reconciler owns provisioning.
-
-        Callers used to hit this and watch lifecycle_state via the DB.
-        After T10, ``run_pulumi_up_sync`` (module-level) is the only
-        Pulumi entry point and the reconciler in
-        ``services/provisioning/`` drives it. T23 rewrites the only
-        production caller (``api/nodes.py::add_provider_node``) to
-        enqueue a provisioning job instead.
-        """
         raise NotImplementedError(
-            "PulumiAWSAdapter.provision_node was removed in T10. "
-            "Enqueue a provisioning job via the reconciler instead "
-            "(see services/orchestration/services/provisioning/). The "
-            "module-level helper run_pulumi_up_sync is the only "
-            "Pulumi entry point now."
+            "To provision an EC2 worker, enqueue a provisioning job via the reconciler."
         )
 
     async def provision_cluster(self, **_kwargs: Any) -> Dict[str, Any]:
-        """Deprecated since T10. The single-node-per-pool model is now
-        handled end-to-end by the reconciler — no separate cluster
-        codepath. See ``provision_node`` docstring."""
         raise NotImplementedError(
-            "PulumiAWSAdapter.provision_cluster was removed in T10. "
-            "Enqueue a provisioning job via the reconciler instead."
+            "To provision EC2 workers, enqueue provisioning jobs via the reconciler."
         )
 
     async def _select_stack(self, pool_id: str) -> Any:
