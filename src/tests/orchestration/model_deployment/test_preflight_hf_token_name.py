@@ -145,6 +145,7 @@ async def test_preflight_named_token_resolved_and_passed_to_checks(app):
     assert mock_info.call_args.args[1] == resolved
     mock_fmt.assert_called_once()
     assert mock_fmt.call_args.args[2] == resolved
+    assert mock_fmt.call_args.kwargs["hf_info"] is mock_info.return_value
     for helper in (mock_info, mock_fmt, mock_access):
         assert helper.call_args.kwargs["revision"] == "a" * 40
 

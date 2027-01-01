@@ -18,7 +18,8 @@ class HostedExtension:
             return
         import httpx
         from fastapi.responses import FileResponse
-        from . import accounts, proxy, reporting
+        from . import accounts, media, proxy, reporting
+        from .offer import SERVICE_PATHS
 
         original = app.router.lifespan_context
 
@@ -32,6 +33,7 @@ class HostedExtension:
                 except Exception:
                     raise RuntimeError("Invalid hosted model catalog or serving credentials") from None
                 application.state.hosted_hash_slots = asyncio.Semaphore(4)
+                application.state.hosted_service_slots = asyncio.Semaphore(config.service_concurrency())
                 await ledger.start(config.database_url())
                 try:
                     async with httpx.AsyncClient(
@@ -45,6 +47,7 @@ class HostedExtension:
         app.router.lifespan_context = lifespan
         app.include_router(accounts.router)
         app.include_router(proxy.router)
+        app.include_router(media.router)
         app.include_router(reporting.router)
 
         assets = Path(__file__).parent / "static"
@@ -77,6 +80,8 @@ class HostedExtension:
             ("GET", "/hosted/"), ("GET", "/hosted/logo.svg"),
             ("GET", "/hosted/app.js"), ("GET", "/hosted/style.css"),
             ("GET", "/hosted/catalog"), ("GET", "/hosted/v1/models"),
+            ("GET", "/hosted/v1/services"),
+            *(("POST", "/hosted" + path) for path in SERVICE_PATHS.values()),
             ("POST", "/hosted/v1/chat/completions"), ("POST", "/hosted/signup"),
             ("POST", "/hosted/login"), ("POST", "/hosted/logout"),
             ("GET", "/hosted/account"), ("POST", "/hosted/keys/rotate"),

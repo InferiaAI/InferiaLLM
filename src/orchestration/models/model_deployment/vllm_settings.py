@@ -122,6 +122,10 @@ def _parse(configuration: Any) -> tuple[dict, list[str]]:
         if value is False and target != "enable_prefix_caching" and key not in nested:
             continue
         settings.setdefault(target, value)
+    if settings.get("model_type") in ("embedding", "audio_generation"):
+        if settings.get("enable_prefix_caching"):
+            errors.append("prefix caching requires a generative chat recipe")
+        settings["enable_prefix_caching"] = False
     return settings, errors
 
 
@@ -155,6 +159,11 @@ async def settings_for_dispatch(
     if scheme not in ("", "hf"):  # only Hugging Face can be asked
         if "revision" in settings:
             raise ValueError("revision requires a Hugging Face model")
+        return settings
+    if "max_model_len" not in settings and settings.get("model_type") in (
+        "embedding", "audio_generation", "image_generation", "video_generation",
+    ):
+        # These tasks use model-specific limits, never the chat GPU profile.
         return settings
     if "revision" in settings:
         native = await fetch_native_max_len(model_id, hf_token, revision=settings["revision"])

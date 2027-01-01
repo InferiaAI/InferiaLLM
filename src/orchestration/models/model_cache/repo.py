@@ -1,7 +1,19 @@
 """ModelCacheRepo — asyncpg-backed repository for the model_cache table."""
 from __future__ import annotations
 
+import json
 from uuid import UUID
+
+
+def manifest_files(row: dict) -> dict:
+    """Read a cached file manifest with either asyncpg JSON codec."""
+    files = row.get("file_meta")
+    if isinstance(files, str):
+        try:
+            files = json.loads(files)
+        except json.JSONDecodeError:
+            return {}
+    return files if isinstance(files, dict) else {}
 
 
 class ModelCacheRepo:
@@ -160,8 +172,6 @@ class ModelCacheRepo:
         pinned: bool | None = None,
     ) -> None:
         """Record what the mirror needs to answer HF metadata offline."""
-        import json
-
         sets = ['commit_sha=$2', 'file_meta=$3::jsonb']
         args = [UUID(str(cache_id)), commit_sha, json.dumps(file_meta)]
         if pinned is not None:

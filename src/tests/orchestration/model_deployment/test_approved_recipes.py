@@ -112,6 +112,24 @@ def test_review_and_launch_exact_settings(site, plan):
     assert req.gpu_per_replica == 2
 
 
+@pytest.mark.parametrize("task", [
+    "embedding", "audio_generation", "image_generation", "video_generation",
+])
+def test_reviewed_task_reaches_runtime(site, plan, task):
+    plan["model_type"] = task
+    if task in ("image_generation", "video_generation"):
+        plan.update(engine="inferia-diffusion", source="release")
+        del plan["hf_token_name"], plan["settings"]
+    site.path.write_text(json.dumps({"version": 1, "recipes": [plan]}))
+    reply = site.client.post("/deployment/deploy-recipe", json=review(site))
+    assert reply.status_code == 200, reply.text
+    req = site.dispatch.await_args.args[0]
+    assert req.model_type == req.configuration["config"]["model_type"] == task
+    checked = site.preflight.await_args.args[0]
+    assert checked.model_type == task
+    assert checked.revision == (plan["revision"] if plan["engine"] == "vllm" else None)
+
+
 def test_review_is_scoped_and_does_not_accept_runtime_overrides(site, plan):
     launch = review(site)
     foreign = {"x-organization-id": "another"}
@@ -189,6 +207,9 @@ def test_invalid_catalog_never_falls_back(site, plan):
     [
         {"settings": {"env": {"HF_TOKEN": "forbidden"}}},
         {"settings": {"trust_remote_code": True}},
+        {"model_type": "video_generation"},
+        {"model_type": "image_generation"},
+        {"model_type": "embedding", "settings": {"enable_prefix_caching": True}},
         {"settings": {"max_num_seqs": 3, "max_num_batched_tokens": 2}},
         {"model": "../escape"},
         {"revision": "main"},

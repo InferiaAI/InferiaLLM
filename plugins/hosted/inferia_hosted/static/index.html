@@ -95,6 +95,28 @@
         <button id="reload" hidden>Reload models</button>
       </div>
       <p id="catalog-status" role="status">Loading models…</p>
+      <div id="services" hidden>
+        <h3>Price per result</h3>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Services priced per result">
+          <table>
+            <thead><tr><th>Model</th><th>Service</th><th>Region</th><th>Per request</th><th>USD</th></tr></thead>
+            <tbody id="service-list"></tbody>
+          </table>
+        </div>
+        <details>
+          <summary>Use a service</summary>
+          <label for="service">Service and model</label>
+          <select id="service"></select>
+          <p id="service-help"></p>
+          <p>Set <code>INFERIA_API_KEY</code> on your server. Each call reserves the listed price until the result is ready.</p>
+          <div class="terminal">
+            <div class="bar"><strong>curl</strong><button data-copy="service-command">Copy code</button></div>
+            <pre id="service-command" tabindex="0"></pre>
+          </div>
+        </details>
+      </div>
+      <h3 id="chat-title" hidden>Chat</h3>
+      <p id="chat-units" hidden>Prices in USD per million tokens.</p>
       <div class="table-wrap" tabindex="0" role="region" aria-label="Model prices" id="prices" hidden>
         <table>
           <thead><tr><th>Model</th><th>Region</th><th>Input price</th><th>Output price</th><th>Max input</th><th>Max output</th></tr></thead>

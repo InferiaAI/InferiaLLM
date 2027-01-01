@@ -35,7 +35,10 @@ import { useSearchParams } from "react-router-dom";
 
 const deploymentTabs = [
     { value: "all", name: "All" },
-    { value: "inference", name: "Inference" },
+    { value: "inference", name: "Text" },
+    { value: "image_generation", name: "Images" },
+    { value: "video_generation", name: "Video" },
+    { value: "audio_generation", name: "Audio" },
     { value: "embedding", name: "Embeddings" },
 ] as const;
 const presetMinutes = { "15m": 15, "30m": 30, "1h": 60, "5h": 300, "24h": 1440, "7d": 10080, "30d": 43200 };
@@ -136,7 +139,7 @@ function createInitialStateFromParams(searchParams: URLSearchParams, defaultStar
 
     return {
         ...baseState,
-        deploymentType: deploymentType === "embedding" || deploymentType === "all" ? deploymentType : baseState.deploymentType,
+        deploymentType: deploymentTabs.find(tab => tab.value === deploymentType)?.value ?? baseState.deploymentType,
         timePreset:
             timePreset && (Object.hasOwn(presetMinutes, timePreset) || timePreset === "custom")
                 ? timePreset as TimePreset
@@ -333,6 +336,11 @@ function Usage({ scope }: { scope: string }) {
         .filter(query => query.isError);
 
     const isEmbedding = deploymentType === "embedding";
+    const showStreams = deploymentType === "inference" || (deploymentType === "all" && !!summary?.ttft_ms?.samples);
+    const showTokens = isEmbedding || showStreams || (deploymentType === "all" && !!summary?.totals.total_tokens);
+    const durationHelp = deploymentType === "video_generation"
+        ? "Gateway requests only. Queued jobs can finish later."
+        : "Average from start to finish";
     const models = new Set(filters?.models);
     if (model) models.add(model);
     const filteredDeployments = useMemo(() => {
@@ -371,7 +379,7 @@ function Usage({ scope }: { scope: string }) {
     }, [chartData, granularity, range]);
 
     const totalItems = logs?.pagination.total ?? 0;
-    const historyColumns = 7 + Number(showIps) + (isEmbedding ? 0 : 2);
+    const historyColumns = 6 + Number(showIps) + Number(showTokens) + (showStreams ? 2 : 0);
     const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
 
     const isInitialLoading =
@@ -392,8 +400,8 @@ function Usage({ scope }: { scope: string }) {
         if (!logs?.items.length) return;
         const headers = [
             "Timestamp", "Request ID", "Deployment ID", "Model", ...(showIps ? ["IP Address"] : []),
-            "Prompt Tokens", "Completion Tokens", "Total Tokens",
-            ...(isEmbedding ? [] : ["Time to first token (ms)", "Estimated output speed (tokens/s)", "Full request rate (tokens/s)"]),
+            ...(showTokens ? ["Prompt Tokens", "Completion Tokens", "Total Tokens"] : []),
+            ...(showStreams ? ["Time to first token (ms)", "Estimated output speed (tokens/s)", "Full request rate (tokens/s)"] : []),
             "Total duration (ms)", "Status",
         ];
         const rows = logs.items.map((log) => [
@@ -402,10 +410,8 @@ function Usage({ scope }: { scope: string }) {
             log.deployment_id,
             log.model,
             ...(showIps ? [log.ip_address || ""] : []),
-            log.prompt_tokens,
-            log.completion_tokens,
-            log.total_tokens,
-            ...(isEmbedding ? [] : [log.ttft_ms ?? "", outputSpeed(log) ?? "", log.tokens_per_second ?? ""]),
+            ...(showTokens ? [log.prompt_tokens, log.completion_tokens, log.total_tokens] : []),
+            ...(showStreams ? [log.ttft_ms ?? "", outputSpeed(log) ?? "", log.tokens_per_second ?? ""] : []),
             log.latency_ms ?? "",
             log.status_code,
         ]);
@@ -416,7 +422,7 @@ function Usage({ scope }: { scope: string }) {
         link.download = `insights-logs-${new Date().toISOString().split("T")[0]}.csv`;
         link.click();
         URL.revokeObjectURL(link.href);
-    }, [logs, showIps, isEmbedding]);
+    }, [logs, showIps, showTokens, showStreams]);
 
     return (
         <div className="space-y-6">
@@ -425,7 +431,7 @@ function Usage({ scope }: { scope: string }) {
                 <InfoHint label="Recorded traffic">Counts cover requests recorded for a deployment. Requests rejected earlier may be missing. The period averages include idle time.</InfoHint>
             </div>
 
-            <div className="flex border-b" role="group" aria-label="Deployment type">
+            <div className="flex flex-wrap border-b" role="group" aria-label="Deployment type">
                 {deploymentTabs.map(({ value, name }) => (
                     <button key={value} type="button" aria-pressed={deploymentType === value}
                         onClick={() => dispatch({ type: "SET_DEPLOYMENT_TYPE", payload: value })}
@@ -598,7 +604,7 @@ function Usage({ scope }: { scope: string }) {
                     <button className="underline" onClick={() => failedReports.forEach(query => void query.refetch())}>Retry report</button>
                 </div>
             ) : <>
-            {summary && !isEmbedding && (
+            {summary && showStreams && (
                 <div className="grid gap-3 lg:grid-cols-2">
                     <StreamMetric title="Time to first token" unit="ms"
                         samples={summary.ttft_ms?.samples ?? 0} average={summary.ttft_ms?.avg}
@@ -613,7 +619,7 @@ function Usage({ scope }: { scope: string }) {
                 </div>
             )}
             {summary && (
-                <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                <div className={cn("grid gap-3", showTokens ? "sm:grid-cols-2 xl:grid-cols-4" : "sm:grid-cols-3")}>
                     <MetricCard icon={Activity} title="Requests" value={formatNumber(summary.totals.requests, 0)}
                         subtitle={summary.totals.streaming_requests == null
                             ? `${formatNumber(summary.totals.successful_requests, 0)} successful`
@@ -621,17 +627,17 @@ function Usage({ scope }: { scope: string }) {
                     <MetricCard icon={TrendingUp} title="Success rate"
                         value={share(summary.totals.successful_requests, summary.totals.requests)}
                         subtitle={`${formatNumber(summary.totals.failed_requests, 0)} failed` + (failures ? " · " + failures : "")} />
-                    <MetricCard icon={Layers3} title="Tokens" value={formatNumber(summary.totals.total_tokens, 0)}
+                    {showTokens && <MetricCard icon={Layers3} title="Tokens" value={formatNumber(summary.totals.total_tokens, 0)}
                         subtitle={isEmbedding ? "Processed" : `${formatNumber(summary.totals.prompt_tokens, 0)} in · ${formatNumber(summary.totals.completion_tokens, 0)} out` +
-                            (summary.totals.streaming_requests == null ? "" : ` · ${measure(summary.throughput.tokens_per_second, "output tokens/s")} overall`)} />
+                            (summary.totals.streaming_requests == null ? "" : ` · ${measure(summary.throughput.tokens_per_second, "output tokens/s")} overall`)} />}
                     <MetricCard icon={Gauge} title="Total duration"
                         value={summary.latency_ms.samples ? measure(summary.latency_ms.avg, "ms") : "—"}
-                        subtitle={!isEmbedding && summary.throughput.avg_tokens_per_second > 0
+                        subtitle={showStreams && summary.throughput.avg_tokens_per_second > 0
                             ? `Full request · ${measure(summary.throughput.avg_tokens_per_second, "tokens/s")}`
-                            : "Average from start to finish"} />
+                            : durationHelp} />
                 </div>
             )}
-            {summary && status === "all" && !ip && <ServiceTargets summary={summary} streams={!isEmbedding} />}
+            {summary && status === "all" && !ip && <ServiceTargets summary={summary} streams={showStreams} />}
 
             {isInitialLoading && (
                 <div className="grid gap-4 lg:grid-cols-2">
@@ -654,9 +660,11 @@ function Usage({ scope }: { scope: string }) {
                         <ChartCard title="Request outcomes" subtitle={granularity === "hour" ? "Hourly requests" : "Daily requests · UTC"}>
                             <IntervalChart data={volume} metric="requests" />
                         </ChartCard>
-                        <ChartCard title="Token usage" subtitle={granularity === "hour" ? "Hourly tokens" : "Daily tokens · UTC"}>
+                        {showTokens ? <ChartCard title="Token usage" subtitle={granularity === "hour" ? "Hourly tokens" : "Daily tokens · UTC"}>
                             <IntervalChart data={volume} metric={isEmbedding ? "embeddings" : "tokens"} />
-                        </ChartCard>
+                        </ChartCard> : <ChartCard title="Average request duration" subtitle={durationHelp}>
+                            <Trend data={chartData} field="avg_latency_ms" unit="ms" granularity={granularity} />
+                        </ChartCard>}
                     </div>}
 
                     {(!model || showIps) && <div className={cn("grid gap-4", !model && showIps && "lg:grid-cols-2")}>
@@ -685,12 +693,12 @@ function Usage({ scope }: { scope: string }) {
                                         <th className="px-4 py-3 text-left font-medium">Time</th>
                                         <th className="px-4 py-3 text-left font-medium">Requests</th>
                                         <th className="px-4 py-3 text-left font-medium">Success %</th>
-                                        {!isEmbedding && <>
+                                        {showStreams && <>
                                             <th className="px-4 py-3 text-left font-medium">Avg. first token</th>
                                             <th className="px-4 py-3 text-left font-medium">Avg. output speed</th>
                                         </>}
                                         <th className="px-4 py-3 text-left font-medium">Avg. total duration</th>
-                                        <th className="px-4 py-3 text-left font-medium">Total Tokens</th>
+                                        {showTokens && <th className="px-4 py-3 text-left font-medium">Total Tokens</th>}
                                     </tr>
                                 </thead>
                                 <tbody className="divide-y">
@@ -701,12 +709,12 @@ function Usage({ scope }: { scope: string }) {
                                             </td>
                                             <td className="px-4 py-3">{formatNumber(bucket.requests, 0)}</td>
                                             <td className="px-4 py-3">{share(bucket.successful_requests, bucket.requests)}</td>
-                                            {!isEmbedding && <>
+                                            {showStreams && <>
                                                 <td className="px-4 py-3 tabular-nums">{measure(bucket.avg_ttft_ms, "ms")}</td>
                                                 <td className="px-4 py-3 tabular-nums">{measure(bucket.avg_decode_tokens_per_second, "tokens/s")}</td>
                                             </>}
                                             <td className="px-4 py-3 tabular-nums">{measure(bucket.avg_latency_ms, "ms")}</td>
-                                            <td className="px-4 py-3">{formatNumber(bucket.total_tokens, 0)}</td>
+                                            {showTokens && <td className="px-4 py-3">{formatNumber(bucket.total_tokens, 0)}</td>}
                                         </tr>
                                     ))}
                                 </tbody>
@@ -758,8 +766,8 @@ function Usage({ scope }: { scope: string }) {
                                 <th className="px-4 py-3 text-left font-medium">Deployment</th>
                                 <th className="px-4 py-3 text-left font-medium">Model</th>
                                 {showIps && <th className="px-4 py-3 text-left font-medium">IP</th>}
-                                <th className="px-4 py-3 text-left font-medium">{isEmbedding ? "Tokens" : "Tokens (In/Out)"}</th>
-                                {!isEmbedding && <>
+                                {showTokens && <th className="px-4 py-3 text-left font-medium">{isEmbedding ? "Tokens" : "Tokens (In/Out)"}</th>}
+                                {showStreams && <>
                                     <th className="px-4 py-3 text-left font-medium">First token</th>
                                     <th className="px-4 py-3 text-left font-medium">Output speed</th>
                                 </>}
@@ -782,13 +790,13 @@ function Usage({ scope }: { scope: string }) {
                                     </td>
                                     <td className="px-4 py-3">{log.model}</td>
                                     {showIps && <td className="px-4 py-3 font-mono text-xs">{log.ip_address || "-"}</td>}
-                                    <td className="px-4 py-3 font-mono text-xs">
+                                    {showTokens && <td className="px-4 py-3 font-mono text-xs">
                                         {isEmbedding
                                             ? formatNumber(log.total_tokens, 0)
                                             : `${formatNumber(log.total_tokens, 0)} (${formatNumber(log.prompt_tokens, 0)}/${formatNumber(log.completion_tokens, 0)})`
                                         }
-                                    </td>
-                                    {!isEmbedding && <>
+                                    </td>}
+                                    {showStreams && <>
                                         <td className="whitespace-nowrap px-4 py-3 tabular-nums">{measure(log.ttft_ms, "ms")}</td>
                                         <td className="whitespace-nowrap px-4 py-3 tabular-nums">{measure(outputSpeed(log), "tokens/s")}</td>
                                     </>}

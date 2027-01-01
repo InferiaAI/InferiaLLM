@@ -47,7 +47,7 @@ class WorkerAdapter(ProviderAdapter):
         features={
             "self_registered_nodes": True,
             "pinned_weights": True,
-            "recipe_engines": ["vllm", "ollama", "infinity", "inferia-diffusion", "triton"],
+            "recipe_engines": ["vllm", "vllm-omni", "ollama", "infinity", "inferia-diffusion", "triton"],
             "agent_based": True,
             "no_cloud_credentials": True,
         },

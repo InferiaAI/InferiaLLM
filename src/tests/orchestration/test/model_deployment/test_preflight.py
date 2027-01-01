@@ -15,6 +15,62 @@ from orchestration.models.model_deployment.preflight import (
 )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("files, error", [
+    (["model.safetensors"], None),
+    (["pytorch_model.bin"], None),
+    (["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"], None),
+    (["model-00001-of-00002.safetensors"], "Missing weight shards"),
+    (["model-00002-of-00001.bin"], "Inconsistent"),
+    (["model-00001-of-00002.bin", "model-00002-of-00003.bin"], "Inconsistent"),
+    (["model-1-of-999999999.bin"], "Missing weight shards"),
+    (["model.gguf"], "GGUF"),
+    (["adapter_model.safetensors", "training_args.bin"], "base model"),
+    (["other/model.safetensors"], "No model weights"),
+])
+async def test_snapshot_files_checked_without_a_second_fetch(files, error):
+    info = {"siblings": [{"rfilename": name} for name in ["config.json", *files]]}
+    with patch("orchestration.models.model_deployment.preflight.httpx.AsyncClient") as client:
+        result = await check_model_format("org/model", "vllm", hf_info=info)
+    client.assert_not_called()
+    assert not result.skipped
+    assert result.compatible is (error is None)
+    if error:
+        assert error in result.error
+
+
+@pytest.mark.asyncio
+async def test_model_format_rejects_another_commit():
+    result = await check_model_format(
+        "org/model", "vllm", hf_info={"sha": "a" * 40}, revision="b" * 40
+    )
+    assert not result.compatible and "revision" in result.error
+
+
+@pytest.mark.parametrize("engine, task, tag, compatible", [
+    ("vllm", "inference", "image-text-to-text", True),
+    ("vllm", "inference", "audio-text-to-text", True),
+    ("vllm", "inference", "automatic-speech-recognition", False),
+    ("vllm", "embedding", "feature-extraction", True),
+    ("vllm", "embedding", "text-generation", False),
+    ("vllm", "audio_generation", "automatic-speech-recognition", True),
+    ("vllm", "audio_generation", "text-to-speech", False),
+    ("vllm", "image_generation", "text-to-image", False),
+    ("vllm-omni", "image_generation", "text-to-image", True),
+    ("vllm-omni", "video_generation", "text-to-video", True),
+    ("vllm-omni", "audio_generation", "text-to-speech", True),
+    ("vllm-omni", "audio_generation", "automatic-speech-recognition", False),
+    ("vllm-omni", "embedding", "feature-extraction", False),
+    ("inferia-diffusion", "image_generation", "text-to-image", True),
+    ("inferia-diffusion", "video_generation", "text-to-video", True),
+    ("inferia-diffusion", "video_generation", "text-to-image", False),
+])
+def test_task_and_model_must_match(engine, task, tag, compatible):
+    result = check_pipeline_compatibility({"pipeline_tag": tag}, engine, task)
+    assert result.compatible is compatible
+    assert not result.skipped
+
+
 def _mock_client(status_code=200, side_effect=None):
     """Helper to create a mocked httpx.AsyncClient."""
     mock_resp = MagicMock()

@@ -99,6 +99,23 @@ describe("operator overview", () => {
     expect(chart.getAttribute("aria-valuetext")).toContain("No token speed measured, 0 requests");
   });
 
+  it("shows load and success without first-token targets for media-only traffic", async () => {
+    performanceReport.mockResolvedValueOnce({
+      start_time: "2026-01-01T00:00:00Z", end_time: "2026-01-01T01:00:00Z", interval_seconds: 60,
+      models: ["studio"], targets: { success_pct: 99, first_token_ms: 350, first_token_pct: 95, on_time_streams: 0 },
+      buckets: [{ bucket_start: "2026-01-01T00:00:00Z", requests: 30, failed_requests: 1, streaming_requests: 0,
+        ttft_samples: 0, on_time_streams: 0, p95_ttft_ms: null, prompt_tokens: 0, completion_tokens: 0 }],
+    });
+    mount();
+    await screen.findByText("Requests per second");
+    expect(screen.getByText("Success rate", { selector: "dt" })).toBeInTheDocument();
+    expect(screen.queryByText(/token/i)).toBeNull();
+    const chart = screen.getByRole("slider");
+    fireEvent.keyDown(chart, { key: "Home" });
+    expect(chart.getAttribute("aria-valuetext")).toContain("30 requests · 1 failed");
+    expect(chart.getAttribute("aria-valuetext")).not.toContain("token");
+  });
+
   it("keeps a selected model available in a quiet window and shows no invented rates", async () => {
     mount();
     await screen.findByText("12,482");

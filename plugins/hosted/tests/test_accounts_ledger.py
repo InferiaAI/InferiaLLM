@@ -205,7 +205,7 @@ async def test_distributor_admin_boundary_and_idempotent_topups(client):
     account_id = data["account_id"]
     assert data["kind"] == "distributor"
     assert "session_token" not in data
-    assert await ledger.account_kind(UUID(account_id)) == "distributor"
+    assert await ledger.authorize(data["api_key"]) == (UUID(account_id), "distributor")
     rotated = await client.post(f"admin/distributors/{account_id}/keys/rotate", headers=admin)
     assert rotated.status_code == 200
     assert (await client.get("v1/models", headers=auth(data["api_key"]))).status_code == 401
@@ -584,3 +584,159 @@ async def test_reports_and_statement_count_once_and_never_expose_secrets(client)
     await ledger.settle(third, 20, 10, 10)
     await ledger.migrate(config.database_url())
     assert int((await summary())["distributor"]["amount_micros"]) == int(before["distributor"]["amount_micros"]) + 35
+
+
+@pytest.mark.asyncio
+async def test_fixed_price_service_admission_scope_and_refunds(client, gateway, monkeypatch):
+    from inferia_hosted.offer import ServiceOffer
+
+    offer = ServiceOffer(
+        id="vectors", name="Vector service", task="embedding", max_characters=16, request_micros=17,
+        region="lab", country_code="US", service_key_env="INFERIA_SERVING_LAB_KEY",
+        public=True, distributor=False,
+    )
+    gateway.state.hosted_models[offer.id] = offer
+    customer = (await client.post("signup", json={**identity(), "password": "consumer-test-passphrase"})).json()
+    account_id = UUID(customer["account_id"])
+    headers = auth(customer["api_key"])
+    partner = (await client.post("admin/distributors", json=identity(), headers=auth("operator"))).json()
+    private = auth(partner["api_key"])
+    path = "v1/embeddings"
+    payload = {"model": "vectors", "input": "example"}
+    assert (await client.get("v1/services")).status_code == 401
+    assert (await client.get("v1/services", headers=private)).json()["data"] == []
+    assert (await client.post(path, json=payload, headers=private)).status_code == 404
+    catalog = await client.get("catalog")
+    assert "service_key_env" not in catalog.text and "test-service-key" not in catalog.text
+    assert catalog.json()["services"][0]["request_micros"] == 17
+    assert (await client.get("v1/services", headers=headers)).json()["data"] == catalog.json()["services"]
+    assert len((await client.get("v1/models", headers=headers)).json()["data"]) == 1
+    assert (await client.post(path, json=payload, headers=headers)).status_code == 402
+    await ledger.grant(account_id, 100, uuid4().hex, "operator")
+    calls = []
+
+    async def upstream(request):
+        assert request.url.path == "/inf/v1/embeddings" and request.url.host == "127.0.0.1"
+        assert request.headers["authorization"] == "Bearer test-service-key"
+        assert await ledger.pool().fetchval(
+            "SELECT held_micros FROM inferia_hosted.accounts WHERE account_id=$1", account_id
+        ) == 17
+        calls.append(request)
+        mode = json.loads(request.content)["input"]
+        if mode == "timeout":
+            raise httpx.ReadTimeout("private host details")
+        if mode == "busy":
+            return httpx.Response(429, text="private upstream details")
+        if mode == "invalid":
+            return httpx.Response(200, json={"data": [{"embedding": [True]}]})
+        return httpx.Response(200, json={"data": [{"embedding": [0.1, -0.2]}], "secret": "private"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as fake:
+        monkeypatch.setattr(gateway.state, "hosted_client", fake)
+        for invalid in ({"input": "a" * 17}, {"input": ["one", "two"]}, {"url": "https://example.org"}):
+            assert (await client.post(path, json={**payload, **invalid}, headers=headers)).status_code == 400
+        assert (await client.post("v1/audio/speech", json=payload, headers=headers)).status_code == 404
+        assert not calls
+        first = {**headers, "Idempotency-Key": "once"}
+        response = await client.post(path, json=payload, headers=first)
+        assert response.status_code == 200
+        assert response.headers["X-Hosted-Charge-Micros"] == "17"
+        assert response.headers["Cache-Control"] == "no-store" and "private" not in response.text
+        assert (await client.post(path, json=payload, headers=first)).status_code == 409
+        for mode, status in (("timeout", 504), ("busy", 429), ("invalid", 502)):
+            failure = await client.post(path, json={**payload, "input": mode}, headers=headers)
+            assert failure.status_code == status and "private" not in failure.text
+        assert len(calls) == 4
+        state = (await client.get("account", headers=auth(customer["session_token"]))).json()
+        assert (state["available_micros"], state["held_micros"], state["total_spent_micros"]) == (83, 0, 17)
+
+
+@pytest.mark.asyncio
+async def test_video_polls_only_its_own_job_and_accepts_no_remote_urls(client, gateway, monkeypatch):
+    from scripts.smoke.fixed_services import MP4
+    from inferia_hosted.offer import ServiceOffer
+
+    offer = ServiceOffer(
+        id="film", name="Film", task="video", max_characters=100, size="1280x720", seconds=4,
+        request_micros=4000, region="lab", country_code="US",
+        service_key_env="INFERIA_SERVING_LAB_KEY", public=False, distributor=True,
+    )
+    gateway.state.hosted_models[offer.id] = offer
+    user = (await client.post("admin/distributors", json=identity(), headers=auth("operator"))).json()
+    headers = auth(user["api_key"])
+    account_id = UUID(user["account_id"])
+    assert (await client.get("catalog")).json()["services"] == []
+    await ledger.grant(account_id, 15000, uuid4().hex, "operator")
+    paths = []
+
+    async def engine(request):
+        paths.append(request.url.path)
+        if request.method == "GET":
+            assert request.url.params["model"] == "film"
+            return httpx.Response(200, json={"status": "completed", "data": [{"b64_json": MP4}]})
+        data = json.loads(request.content)
+        assert data["size"] == "1280x720" and data["seconds"] == 4
+        if data["prompt"] == "remote":
+            return httpx.Response(200, json={"data": [{"url": "https://example.org/result"}]})
+        if data["prompt"] == "truncated":
+            return httpx.Response(200, json={"data": [{"b64_json": MP4[:32]}]})
+        return httpx.Response(200, json={"id": data["prompt"], "status": "queued"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(engine)) as fake:
+        monkeypatch.setattr(gateway.state, "hosted_client", fake)
+        for prompt in ("../other", "remote", "truncated", "job123"):
+            reply = await client.post("v1/videos/generations", headers=headers, json={"model": "film", "prompt": prompt})
+            assert reply.status_code == (200 if prompt == "job123" else 502)
+        assert reply.json()["data"] == [{"b64_json": MP4}]
+        assert paths == ["/inf/v1/videos/generations"] * 4 + ["/inf/v1/videos/job123"]
+        assert await ledger.pool().fetchval(
+            "SELECT balance_micros-held_micros FROM inferia_hosted.accounts WHERE account_id=$1", account_id
+        ) == 11000
+
+
+@pytest.mark.parametrize("setting", ["0", "65", "-1", "1.5", ""])
+def test_invalid_fixed_price_concurrency_is_rejected(monkeypatch, setting):
+    monkeypatch.setenv("INFERIA_HOSTED_SERVICE_CONCURRENCY", setting)
+    with pytest.raises(ValueError):
+        config.service_concurrency()
+
+
+@pytest.mark.asyncio
+async def test_fixed_service_upload_and_pressure_limits(client, gateway, monkeypatch):
+    from inferia_hosted.offer import ServiceOffer
+    from inferia_hosted import media
+
+    offer = ServiceOffer(
+        id="notes", name="Notes", task="transcription", seconds=5, request_micros=800,
+        region="lab", country_code="US", service_key_env="INFERIA_SERVING_LAB_KEY",
+        public=True, distributor=False,
+    )
+    gateway.state.hosted_models[offer.id] = offer
+    customer = (await client.post("signup", json={**identity(), "password": "consumer-test-passphrase"})).json()
+    headers = auth(customer["api_key"])
+    path = "v1/audio/transcriptions"
+    invalid = dict(headers=headers, data={"model": "notes"}, files={"file": ("a.wav", b"invalid", "audio/wav")})
+    assert (await client.post(path, **invalid)).status_code == 400
+    monkeypatch.setattr(media, "MAX_UPLOAD", 128)
+    assert (await client.post(path, **invalid)).status_code == 413
+    monkeypatch.setattr(gateway.state, "hosted_service_slots", asyncio.Semaphore(0))
+    assert (await client.post(path, **invalid)).status_code == 429
+    assert (await client.get("v1/models", headers=headers)).status_code == 200
+    account = (await client.get("account", headers=auth(customer["session_token"]))).json()
+    assert not account["recent_requests"] and not account["held_micros"]
+
+
+def test_wav_bounds_and_metadata():
+    import io
+    import wave
+    from common.media import pcm_wave
+
+    audio = io.BytesIO()
+    with wave.open(audio, "wb") as wav:
+        wav.setparams((1, 2, 8000, 0, "NONE", ""))
+        wav.writeframes(bytes(32000))
+    sample = audio.getvalue()
+    assert pcm_wave(sample + b"discard me", 2) == sample
+    for data, seconds in [(sample, 1), (sample[:-1], 2), (sample[:12] + bytes(48), 2)]:
+        with pytest.raises(ValueError):
+            pcm_wave(data, seconds)

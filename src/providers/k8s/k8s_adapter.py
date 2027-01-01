@@ -130,6 +130,8 @@ def _vllm_args(model_id: str, port: int, settings: Optional[Dict] = None):
         "--port", str(port),
     ]
     settings = settings or {}
+    if settings.get("model_type") == "embedding":
+        args.extend(["--runner", "pooling"])
     if revision := revision_from(settings):
         for flag in ("--revision", "--tokenizer-revision", "--code-revision"):
             args.extend([flag, revision])
@@ -206,6 +208,9 @@ def _scaled_object_body(
     max_replicas = target("max_replicas", default_max, maximum)
     if max_replicas < minimum:
         raise ValueError("autoscale_max_replicas is below the operator minimum")
+    window = profile.warm_window_utc if profile else None
+    if window and window.replicas > max_replicas:
+        raise ValueError("Scheduled warm replicas exceed autoscale_max_replicas")
     per_replica = target("in_flight_per_replica", _DEFAULT_IN_FLIGHT_PER_REPLICA, 100)
     p95_target = target("p95_seconds", _DEFAULT_P95_TARGET_SECONDS, 300)
     min_samples = target("min_samples", _DEFAULT_MIN_SAMPLES, 1000)
@@ -261,6 +266,8 @@ def _scaled_object_body(
                 "ignoreNullValues": "false",
             },
         })
+        if window:
+            body["spec"]["triggers"].append(window.trigger())
     return body
 
 

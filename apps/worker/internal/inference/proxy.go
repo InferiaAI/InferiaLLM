@@ -89,6 +89,16 @@ func NewProxy(cfg Config) fiber.Handler {
 
 		// Build upstream URL.
 		path := c.Path()
+		// Preserve the authenticated /v1 surface. Only the private hop to
+		// legacy diffusion containers needs their extra video prefix.
+		video := strings.HasPrefix(path, "/v1/videos/")
+		var recipe, model string
+		if cfg.Metrics != nil || video {
+			recipe, model, _, _, _, _ = cfg.Runtime.DeploymentInfo(deploymentID)
+		}
+		if video && recipe == "inferia-diffusion" {
+			path = "/generate" + path
+		}
 		query := string(c.Request().URI().QueryString())
 		url := strings.TrimRight(base, "/") + path
 		if query != "" {
@@ -115,7 +125,6 @@ func NewProxy(cfg Config) fiber.Handler {
 		// Count the request until the upstream body closes, including SSE.
 		var finish func()
 		if cfg.Metrics != nil {
-			recipe, model, _, _, _, _ := cfg.Runtime.DeploymentInfo(deploymentID)
 			complete := cfg.Metrics.BeginRequest(deploymentID, recipe, model)
 			start := time.Now()
 			finish = sync.OnceFunc(func() { complete(time.Since(start).Milliseconds()) })

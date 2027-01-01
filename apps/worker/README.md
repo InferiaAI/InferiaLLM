@@ -84,11 +84,18 @@ The bundled [Compose file](docker-compose.yml) and [.env.sample](.env.sample) ta
 
 ## Model recipes
 
-The [worker registry](internal/runtime/recipes/recipes.go) chooses the engine image and container port. The standard vLLM recipe matches the [core profile](../../src/orchestration/recipes/engines.yaml) at `docker.io/vllm/vllm-openai:v0.22.1` on port 8000. The worker's vLLM Omni recipe uses `v0.11.0rc1` on port 8000. The dashboard's separate Omni job template uses `v0.23.0` on port 8091. Changing a dashboard image field does not change the worker's built-in recipes. TEI and SGLang have no recipe in this worker release.
+The [worker registry](internal/runtime/recipes/recipes.go) chooses the engine image and container port. The standard vLLM recipe matches the [core profile](../../src/orchestration/recipes/engines.yaml) at `docker.io/vllm/vllm-openai:v0.22.1` on port 8000. TEI and SGLang have no recipe in this worker release.
 
 The worker uses the GPU family, memory and device count to size batches, context and parallelism. When the controller supplies the checkpoint's native context limit, the worker caps `max_model_len` at that limit. The engine reads the checkpoint's precision and quantization metadata unless you explicitly set `dtype`, `quantization` or `kv_cache_dtype`. Check model and GPU compatibility before overriding them.
 
 For example, set `{"max_num_batched_tokens": 4096, "enable_prefix_caching": false}` in the deployment configuration to limit tokens per batch and disable the worker's default prefix caching. See the [vLLM 0.22.1 CLI](https://docs.vllm.ai/en/v0.22.1/cli/serve/) for supported values. Confirm memory fit and latency on your hardware before rollout.
+
+### Image, video and speech generation
+
+1. Choose a [vLLM-Omni CUDA image](https://docs.vllm.ai/projects/vllm-omni/en/stable/getting_started/installation/gpu/) that supports your model. Use an image without a default entrypoint. The worker runs `vllm serve <owner/repo> --omni --host 0.0.0.0 --port 8000` and checks `/health`.
+2. Set `INFERIA_IMAGE_VLLM_OMNI=registry.example.com/team/omni@sha256:<64 lowercase hex digits>` in each GPU worker's environment. Replace the example with your verified image reference and recreate the workers. For automatic AWS provisioning, set the same variable in the control plane and the provisioning process before adding hosts. Existing hosts keep their original settings.
+3. Approve a recipe with `engine: vllm-omni`, `source: release` and one of `image_generation`, `video_generation` or `audio_generation` as its model type. Use a public Hugging Face model with built-in support. The release label identifies your configuration. It does not pin the weights. Models requiring remote code or extra startup flags need a separately managed endpoint.
+4. Run one request for the selected task on the target GPU before opening access. For speech synthesis, use a voice the model supports. For transcription, use a compatible speech recognition model with the standard vLLM recipe.
 
 ## Drain active streams
 

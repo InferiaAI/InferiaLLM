@@ -4,7 +4,7 @@ Tests for provider error sanitization in the Inference service.
 Verifies that:
 1. Upstream provider error bodies are NOT forwarded to API callers
 2. Generic error messages are returned instead
-3. Full error details are still logged server-side
+3. Server logs record the status without any echoed prompts or media
 """
 
 import pytest
@@ -183,11 +183,11 @@ class TestStreamUpstreamErrorSanitization:
 
 
 class TestErrorsStillLogged:
-    """Verify full error details are logged even though they're not returned."""
+    """Keep failures observable without storing echoed private input."""
 
     @pytest.mark.asyncio
-    async def test_http_error_logs_full_details(self):
-        """Full provider error body must be logged for debugging."""
+    async def test_http_error_logs_status_only(self):
+        """A provider may echo raw media in a failed response."""
         mock_response = MagicMock()
         mock_response.status_code = 500
         mock_response.text = "Secret provider error details"
@@ -222,7 +222,5 @@ class TestErrorsStillLogged:
                     engine="vllm",
                 )
 
-            # Logger should have received the full error body
-            mock_logger.error.assert_called_once()
-            log_message = mock_logger.error.call_args[0][0]
-            assert "Secret provider error details" in log_message
+            mock_logger.error.assert_called_once_with("Provider returned HTTP %s", 500)
+            assert "Secret provider error details" not in str(mock_logger.mock_calls)

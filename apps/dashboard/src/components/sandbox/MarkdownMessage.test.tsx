@@ -60,6 +60,12 @@ describe("MarkdownMessage", () => {
     expect(link).not.toHaveAttribute("node");
   });
 
+  it("shows alt text without fetching images embedded in a model reply", () => {
+    render(<MarkdownMessage content={"![Photo](https://example.org/photo.png)"} />);
+    expect(screen.queryByRole("img")).toBeNull();
+    expect(screen.getByText("Photo")).toBeInTheDocument();
+  });
+
   it("renders GFM tables", () => {
     render(<MarkdownMessage content={"| A | B |\n|---|---|\n| 1 | 2 |"} />);
     expect(screen.getByRole("table")).toBeInTheDocument();

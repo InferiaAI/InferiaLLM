@@ -1,235 +1,190 @@
-"""Video generation/edit/extension/status request handlers."""
+"""Video jobs for diffusion and OpenAI-compatible video servers."""
 
-import logging
+import base64
+import hmac
+import json
+import re
+import secrets
 import time
-from typing import Dict, List, Optional
+from functools import partial
 
-import httpx
-from fastapi import BackgroundTasks, HTTPException
+import jwt
+from fastapi import HTTPException
 
-from inference.config import settings
+from inference.config import Settings, settings
 from ..pipeline import Pipeline, RequestContext
-from ..providers import get_adapter
-from ..worker_routing import echo_requested_model, envoy_route_headers, provider_auth
-from ..request_logger import RequestLogger
+from ..rate_limiter import rate_limiter
 from ..service import GatewayService
+from .media import generate, media_json, media_output
 
-logger = logging.getLogger(__name__)
+_JOB_ID = re.compile(r"[A-Za-z0-9_-]{1,160}")
+_ACTIVE = {"queued", "pending", "processing", "in_progress", "running"}
+_NATIVE = {"openai", "vllm-omni"}
+# Never sign with the public development default. A local, unconfigured
+# process loses its handles on restart. Replicas share INTERNAL_API_KEY.
+_LOCAL_SECRET = secrets.token_bytes(32)
+
+
+def _signing_key(ctx: RequestContext) -> bytes:
+    # Scope jobs to the authorized account/key and the approved deployment.
+    # Replicas can validate an ID without holding a local table of running jobs.
+    if not ctx.user_context_id or not ctx.deployment_id:
+        raise HTTPException(502, "Incomplete video deployment context")
+    scope = [
+        "video-job-v1",
+        ctx.org_id,
+        ctx.user_context_id,
+        ctx.sandbox,
+        ctx.deployment_id,
+        ctx.model,
+        ctx.body["model"],
+        ctx.engine,
+    ]
+    key = settings.api_gateway_internal_key
+    secret = (
+        key.encode()
+        if key and key != Settings.model_fields["api_gateway_internal_key"].default
+        else _LOCAL_SECRET
+    )
+    return hmac.digest(secret, json.dumps(scope, default=str).encode(), "sha256")
+
+
+def _read_job(ctx: RequestContext, token: str) -> str:
+    if len(token) <= 600:
+        try:
+            data = jwt.decode(
+                token, _signing_key(ctx), algorithms=["HS256"], options={"require": ["exp", "job"]}
+            )
+            if isinstance(data["job"], str) and _JOB_ID.fullmatch(data["job"]):
+                return data["job"]
+        except jwt.PyJWTError:
+            pass
+    raise HTTPException(404, "Video job not found")
+
+
+def _video_path(ctx: RequestContext, operation: str = "video_generation") -> str:
+    # Worker authentication only covers /v1/*. The worker adds the legacy
+    # diffusion prefix on the private hop to its model container.
+    path = ctx.adapter.get_endpoint_path(operation)
+    return path.removeprefix("/generate") if ctx.deployment.get("inference_token") else path
+
+
+async def _request(ctx: RequestContext, path: str, **options):
+    # Accept either a service origin, a versioned API base or the create URL.
+    endpoint = re.sub(
+        r"(?:/generate)?/v1(?:/videos(?:/(?:generations|edits|extensions))?)?$",
+        "",
+        ctx.endpoint_url.rstrip("/"),
+    )
+    return await GatewayService.call_upstream_raw(
+        endpoint,
+        path,
+        ctx.provider_headers,
+        **options,
+        concurrency_key=ctx.concurrency_key,
+        resolve_names=ctx.resolve_names,
+        timeout=settings.upstream_video_timeout_seconds,
+    )
+
+
+async def _result(
+    ctx: RequestContext, item: dict, job: str | None = None, handle: str | None = None
+) -> dict:
+    status = item.get("status")
+    if status in ("failed", "cancelled", "canceled"):
+        return {"status": "failed", "error": "Video generation failed"}
+    if status is not None and (
+        not isinstance(status, str) or status not in _ACTIVE | {"completed"}
+    ):
+        raise HTTPException(502, "Unrecognized video status")
+    job_id = item.get("id", job)
+    if job_id is not None and (
+        not isinstance(job_id, str) or not _JOB_ID.fullmatch(job_id) or (job and job_id != job)
+    ):
+        raise HTTPException(502, "Invalid video job ID")
+    value = (
+        item.get("b64_json")
+        or item.get("video")
+        or item.get("output")
+        or item.get("video_url")
+        or item.get("url")
+    )
+    if status in _ACTIVE or (job_id and status is None and not value):
+        if not job_id:
+            raise HTTPException(502, "Missing video job ID")
+        handle = handle or jwt.encode(
+            {"job": job_id, "exp": int(time.time()) + 86400},
+            _signing_key(ctx),
+            algorithm="HS256",
+        )
+        return {"status": "processing" if status == "running" else status or "queued", "id": handle}
+
+    if ctx.engine in _NATIVE and job_id and not value:
+        content = await _request(ctx, f"/v1/videos/{job_id}/content", method="GET")
+        if (
+            content.headers.get("content-type", "").partition(";")[0].lower()
+            not in {"video/mp4", "application/octet-stream"}
+            or content.content[4:8] != b"ftyp"
+        ):
+            raise HTTPException(502, "Expected an MP4 video")
+        output = {"b64_json": base64.b64encode(content.content).decode("ascii")}
+    else:
+        output = media_output(value, "video")
+    return {"status": "completed", "data": [output]}
+
+
+async def _send(ctx: RequestContext, operation: str, uploads: dict) -> dict:
+    count = ctx.body.get("n", 1)
+    if ctx.engine in _NATIVE:
+        if operation != "video_generation" or count != 1:
+            raise HTTPException(400, "This video provider supports single generations only")
+        # Force multipart even for text-only input. Never pass a URL as a reference.
+        files = {
+            k: (None, str(ctx.body[k]))
+            for k in ("model", "prompt", "size", "seconds")
+            if k in ctx.body
+        }
+        response = await _request(ctx, "/v1/videos", files={**files, **uploads})
+    else:
+        response = await _request(
+            ctx, _video_path(ctx, operation), json_body=ctx.adapter.transform_request(ctx.body)
+        )
+    result = media_json(response)
+    if "data" not in result:
+        return await _result(ctx, result)
+    items = result["data"]
+    if (
+        not isinstance(items, list)
+        or not 0 < len(items) <= count
+        or not all(isinstance(item, dict) for item in items)
+    ):
+        raise HTTPException(502, "Invalid video results")
+    outputs = [await _result(ctx, item) for item in items]
+    if len(outputs) == 1:
+        return outputs[0]
+    return {"data": [item["data"][0] if "data" in item else item for item in outputs]}
 
 
 class VideoHandler:
-    @staticmethod
-    async def handle_generation(
-        api_key: str,
-        body: Dict,
-        background_tasks: BackgroundTasks,
-        ip_address: Optional[str] = None,
-        sandbox: bool = False,
-    ):
-        if not body.get("model") or not body.get("prompt"):
-            raise HTTPException(status_code=400, detail="Model and prompt are required")
-        return await VideoHandler._handle(
-            api_key=api_key,
-            body=body,
-            background_tasks=background_tasks,
-            ip_address=ip_address,
-            sandbox=sandbox,
-            request_type="video_generation",
-            extra_payload_fields=[],
-        )
+    handle_generation = staticmethod(partial(generate, "video_generation", _send))
+    handle_edit = staticmethod(partial(generate, "video_edit", _send))
+    handle_extension = staticmethod(partial(generate, "video_extension", _send))
 
     @staticmethod
-    async def handle_edit(
-        api_key: str,
-        body: Dict,
-        background_tasks: BackgroundTasks,
-        ip_address: Optional[str] = None,
-        sandbox: bool = False,
-    ):
-        if not body.get("model"):
-            raise HTTPException(status_code=400, detail="Model is required")
-        if not body.get("video"):
-            raise HTTPException(
-                status_code=400,
-                detail="'video' (base64) is required for video edits",
-            )
-        return await VideoHandler._handle(
-            api_key=api_key,
-            body=body,
-            background_tasks=background_tasks,
-            ip_address=ip_address,
-            sandbox=sandbox,
-            request_type="video_edit",
-            extra_payload_fields=["video"],
-        )
-
-    @staticmethod
-    async def handle_extension(
-        api_key: str,
-        body: Dict,
-        background_tasks: BackgroundTasks,
-        ip_address: Optional[str] = None,
-        sandbox: bool = False,
-    ):
-        if not body.get("model"):
-            raise HTTPException(status_code=400, detail="Model is required")
-        if not body.get("video"):
-            raise HTTPException(
-                status_code=400,
-                detail="'video' (base64) is required for video extensions",
-            )
-        if not body.get("prompt"):
-            raise HTTPException(
-                status_code=400,
-                detail="'prompt' is required for video extensions",
-            )
-        return await VideoHandler._handle(
-            api_key=api_key,
-            body=body,
-            background_tasks=background_tasks,
-            ip_address=ip_address,
-            sandbox=sandbox,
-            request_type="video_extension",
-            extra_payload_fields=["video"],
-        )
-
-    @staticmethod
-    async def _handle(
-        *,
-        api_key: str,
-        body: Dict,
-        background_tasks: BackgroundTasks,
-        ip_address: Optional[str],
-        sandbox: bool,
-        request_type: str,
-        extra_payload_fields: List[str],
-    ):
-        ctx = RequestContext(
-            api_key=api_key,
-            body=body,
-            model=body.get("model", ""),
-            sandbox=sandbox,
-            ip_address=ip_address,
-            background_tasks=background_tasks,
-            start_time=time.time(),
-        )
-
+    async def handle_status(api_key: str, video_id: str, model: str, sandbox: bool = False):
+        ctx = RequestContext(api_key=api_key, model=model, body={"model": model}, sandbox=sandbox)
         await Pipeline.resolve_context(ctx, model_type="video_generation")
-        await Pipeline.check_rate_limit(ctx)
-        await Pipeline.check_quota(ctx)
         Pipeline.resolve_provider(ctx, default_engine="inferia-diffusion")
-
-        provider_payload = ctx.adapter.transform_request(body.copy())
-
-        for field in extra_payload_fields:
-            if field in body:
-                provider_payload[field] = body[field]
-
-        status_code = 200
-        n_videos = body.get("n", 1)
-
-        try:
-            video_path = ctx.adapter.get_endpoint_path(request_type)
-            response_data = await GatewayService.call_upstream(
-                ctx.endpoint_url,
-                provider_payload,
-                ctx.provider_headers,
-                ctx.engine,
-                path=video_path,
-                concurrency_key=ctx.concurrency_key,
-                resolve_names=ctx.resolve_names,
-                timeout=settings.upstream_video_timeout_seconds,
-            )
-
-            return echo_requested_model(response_data, ctx.model)
-        except HTTPException as e:
-            status_code = e.status_code
-            raise
-        except Exception:
-            status_code = 500
-            raise
-        finally:
-            await RequestLogger.log_response(
-                background_tasks,
-                deployment_id=ctx.deployment_id,
-                user_id=ctx.user_context_id,
-                org_id=ctx.org_id,
-                model=ctx.model,
-                request_payload=body,
-                start_time=ctx.start_time,
-                request_type=request_type,
-                applied_policies=ctx.applied_policies,
-                log_payloads=ctx.log_payloads,
-                ip_address=ip_address,
-                status_code=status_code,
-                n_items=n_videos,
-            )
-
-    @staticmethod
-    async def handle_status(
-        api_key: str,
-        video_id: str,
-        model: str,
-        sandbox: bool = False,
-    ):
-        """Get video generation status — single pass-through."""
-        context = await GatewayService.resolve_context(
-            api_key, model, model_type="video_generation", sandbox=sandbox
-        )
-        if not context.get("valid"):
-            raise HTTPException(
-                status_code=404, detail=context.get("error", "Deployment not found")
-            )
-
-        deployment = context["deployment"]
-        engine = deployment.get("engine", "inferia-diffusion")
-        adapter = get_adapter(engine)
-
-        provider_key, extra_headers = provider_auth(deployment, engine)
-        provider_headers = adapter.get_headers(provider_key)
-        provider_headers.update(extra_headers)
-
-        endpoint_url = deployment.get("endpoint", "")
-        envoy_url, envoy_headers = envoy_route_headers(deployment, settings.envoy_url)
-        if envoy_url:
-            endpoint_url = envoy_url
-            provider_headers.update(envoy_headers)
-        elif not endpoint_url or not endpoint_url.startswith(("http://", "https://")):
-            raise HTTPException(
-                status_code=502,
-                detail="Video endpoint URL is invalid or missing",
-            )
-
-        status_url = f"{endpoint_url.rstrip('/')}/generate/v1/videos/{video_id}"
-        try:
-            status_url, client = await GatewayService._checked_url(
-                status_url, GatewayService.resolves_names_for(deployment)
-            )
-        except ValueError as e:
-            logger.error(f"Upstream validation failed: {e}")
-            raise HTTPException(status_code=502, detail="Invalid upstream configuration")
-
-        try:
-            resp = await client.get(
-                status_url, headers=provider_headers, timeout=30.0
-            )
-            resp.raise_for_status()
-            status_data = resp.json()
-
-            status = status_data.get("status", "unknown")
-            if status == "failed":
-                raise HTTPException(
-                    status_code=500,
-                    detail=status_data.get("error", "Video generation failed"),
-                )
-
-            return adapter.transform_response(status_data)
-        except httpx.HTTPStatusError as e:
-            if e.response.status_code == 404:
-                return {"status": "processing", "id": video_id}
-            raise HTTPException(status_code=e.response.status_code, detail=str(e))
-        except HTTPException:
-            raise
-        except Exception as e:
-            logger.error(f"Error checking video status: {e}")
-            raise HTTPException(status_code=502, detail=str(e))
+        job = _read_job(ctx, video_id)
+        # A poll should never exhaust a low-RPM model's generation allowance.
+        allowed, wait = rate_limiter.check_limit(f"video:{ctx.deployment_id}:{job}", 60)
+        if not allowed:
+            raise HTTPException(429, "Too many polls", headers={"Retry-After": str(int(wait) + 1)})
+        path = _video_path(ctx).rsplit("/", 1)[0] + "/" + job
+        response = await _request(ctx, path, method="GET")
+        result = media_json(response)
+        if isinstance(result.get("data"), list) and len(result["data"]) == 1:
+            item = result["data"][0]
+            if isinstance(item, dict):
+                result = {**result, **item}
+        return await _result(ctx, result, job, video_id)

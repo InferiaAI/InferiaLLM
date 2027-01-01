@@ -106,6 +106,23 @@ async function exercise(page, lab) {
   await el("#switch").waitFor();
   await widths();
 
+  step = "check service prices and customer examples";
+  const { services } = await catalog.json();
+  check(services.length === 5 && await el("#service-list tr").count() === 5);
+  await click("#services summary");
+  for (const service of services) {
+    await el("#service").selectOption(service.id);
+    const command = await text("#service-command");
+    check(service.request_micros === 1000 && command.includes(service.id));
+    check(command.includes(lab.url + service.path.slice(1)) && command.includes("INFERIA_API_KEY"));
+    check(!command.includes("INFERIA_SERVING_"));
+    if (service.task === "speech") check(command.includes("reply.wav"));
+    if (service.task === "transcription") check(command.includes("@clip.wav"));
+  }
+  await widths();
+  await copy("service-command");
+  await click("#services summary");
+
   step = "create a customer and save the one-time key";
   await enter(randomUUID() + "@example.com", randomUUID(), true);
   const first = await saveKey();

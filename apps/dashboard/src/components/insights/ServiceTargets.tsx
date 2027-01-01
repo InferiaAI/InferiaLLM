@@ -29,7 +29,7 @@ export function ServiceTargets({ summary, streams }: { summary: InsightsSummaryR
             </dl>
             <details className="text-xs leading-5 text-muted-foreground">
                 <summary className="cursor-pointer">How to use these targets</summary>
-                <p className="mt-2">These site objectives (SLOs) cover the selected period and deployments. Success counts logged responses below HTTP 400. Only successful streams with a measured first token count toward the time target.</p>
+                <p className="mt-2">These site objectives (SLOs) cover the selected period and deployments. Success counts logged responses below HTTP 400.{streams && " Only successful streams with a measured first token count toward the time target."}</p>
                 <p>If a target is missed, check waiting requests and available GPUs. Review the recipe’s scaling limits before adding capacity. Changing a reporting target does not change capacity.</p>
                 <p>For a customer agreement (SLA), also measure timeouts, rejected requests and interrupted streams at the client. Keep the agreed exclusions and remedies with the contract.</p>
             </details>

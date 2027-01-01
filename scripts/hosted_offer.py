@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare one hosted chat offer offline. Prices are USD per million tokens."""
+"""Prepare one hosted offer offline. Set token prices for chat or a fixed price per result."""
 import argparse
 import os
 import re
@@ -19,13 +19,19 @@ def rate(text: str) -> int:
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     add = parser.add_argument
-    add("--deployment", required=True, help="exact model ID used in a verified chat request")
+    add("--deployment", required=True, help="exact model ID used in a verified request")
     add("--name", required=True, help="customer-facing name")
     add("--key-env", required=True, help="variable name beginning INFERIA_SERVING_ (never the key)")
-    add("--context", type=int, required=True, help="total tokens available for input and output")
-    add("--max-output", type=int, required=True, help="tokens reserved for the reply")
-    add("--input-usd", type=rate, required=True, metavar="USD")
-    add("--output-usd", type=rate, required=True, metavar="USD")
+    add("--task", choices=("chat", "image", "video", "embedding", "speech", "transcription"), default="chat")
+    add("--context", type=int, help="total chat tokens available for input and output")
+    add("--max-output", type=int, help="tokens reserved for the reply")
+    add("--input-usd", type=rate, metavar="USD", help="USD per million input tokens")
+    add("--output-usd", type=rate, metavar="USD", help="USD per million output tokens")
+    add("--request-usd", type=rate, metavar="USD", help="USD for one successful non-chat result")
+    add("--max-characters", type=int, help="maximum prompt or text length")
+    add("--seconds", type=int, help="video duration or maximum recording length")
+    add("--size", help="image or video dimensions, e.g. 1280x720")
+    add("--voice", help="voice supported by the speech deployment")
     add("--country", required=True, help="two-letter country code, uppercase")
     add("--region", required=True, help="serving location shown to customers")
     add("--channel", required=True, choices=("public", "distributor", "both"))
@@ -33,38 +39,55 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     try:
-        from inferia_hosted.offer import Offer
+        from inferia_hosted.offer import Offer, ServiceOffer
     except ModuleNotFoundError as exc:
         if exc.name not in {"inferia_hosted", "inferia_hosted.offer"}:
             raise
         parser.error("install the hosted plugin from this checkout with python -m pip install ./plugins/hosted")
 
-    if not 1 <= args.max_output < args.context:
-        parser.error("reserve at least one token each for the prompt and reply")
+    chat = (args.context, args.max_output, args.input_usd, args.output_usd)
+    if args.task == "chat":
+        if None in chat or not 1 <= args.max_output < args.context:
+            parser.error("set --context, --max-output below context, --input-usd and --output-usd")
+        if any(value is not None for value in
+               (args.request_usd, args.max_characters, args.voice, args.size, args.seconds)):
+            parser.error("use only token limits and prices for chat")
+    elif args.request_usd is None or any(value is not None for value in chat):
+        parser.error("use --request-usd without chat prices or token limits")
     if any(not text.strip() or not text.isprintable() for text in (args.name, args.region)):
         parser.error("name and region must be nonempty single-line text")
 
     try:
-        offer = Offer(
+        common = dict(
             id=args.deployment, name=args.name.strip(), service_key_env=args.key_env,
-            max_input_tokens=args.context, max_output_tokens=args.max_output, shared_context=True,
-            input_micros_per_million=args.input_usd, output_micros_per_million=args.output_usd,
             country_code=args.country, region=args.region.strip(),
             public=args.channel in {"public", "both"},
             distributor=args.channel in {"distributor", "both"},
         )
+        if args.task == "chat":
+            offer = Offer(
+                **common, max_input_tokens=args.context, max_output_tokens=args.max_output,
+                shared_context=True, input_micros_per_million=args.input_usd,
+                output_micros_per_million=args.output_usd,
+            )
+        else:
+            offer = ServiceOffer(
+                **common, task=args.task, request_micros=args.request_usd, voice=args.voice,
+                seconds=args.seconds, size=args.size, max_characters=args.max_characters,
+            )
     except ValidationError as exc:
         options = {
             "id": "deployment", "service_key_env": "key-env",
             "max_input_tokens": "context", "max_output_tokens": "max-output",
             "input_micros_per_million": "input-usd", "output_micros_per_million": "output-usd",
             "country_code": "country",
+            "request_micros": "request-usd", "max_characters": "max-characters",
         }
         issue = exc.errors(include_input=False, include_url=False)[0]
-        field = issue["loc"][0]
+        field = issue["loc"][0] if issue["loc"] else "task"
         parser.error(f"--{options.get(field, field)} {issue['msg']}")
 
-    catalog = yaml.safe_dump([offer.model_dump()], allow_unicode=True, sort_keys=False)
+    catalog = yaml.safe_dump([offer.model_dump(exclude_none=True)], allow_unicode=True, sort_keys=False)
     if args.output is None:
         print(catalog, end="")
         return

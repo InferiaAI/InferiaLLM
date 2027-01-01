@@ -29,7 +29,9 @@ function objective(good: number, count: number, target: number) {
   };
 }
 
-function Summary({ report }: { report: PerformanceReport }) {
+type ReportView = { report: PerformanceReport; requestsOnly: boolean };
+
+function Summary({ report, requestsOnly }: ReportView) {
   const { targets, buckets, p50_decode_tokens_per_second: median } = report;
   const sum = (key: "requests" | "failed_requests" | "ttft_samples" | "prompt_tokens" | "completion_tokens") =>
     buckets.reduce((total, item) => total + item[key], 0);
@@ -40,15 +42,17 @@ function Summary({ report }: { report: PerformanceReport }) {
       help: "Recorded requests only. Rejections before the gateway logs a deployment are excluded." },
     { label: "Success rate", ...objective(requests - failures, requests, targets.success_pct),
       help: "The share of logged requests with a status below 400. For customer agreements, also check timeouts and rejections at the client." },
+  ];
+  if (!requestsOnly) metrics.push(
     { label: "First token within " + duration(targets.first_token_ms),
       ...objective(targets.on_time_streams, sum("ttft_samples"), targets.first_token_pct),
       help: "Only successful streams with a measured first token count toward this target. Each stream counts once, even during busy intervals." },
     { label: "Output tokens", value: number.format(sum("completion_tokens")),
       detail: median == null ? number.format(sum("prompt_tokens")) + " input tokens" : "Median " + rate(median) + " tokens/s",
       help: "Total tokens generated across requests. Counts may be estimated if the provider omits them. Median speed measures a typical successful stream after its first token, including time to finish. It requires at least two output tokens." },
-  ];
+  );
   return (
-    <dl className="grid grid-cols-2 border-b lg:grid-cols-4">
+    <dl className={cn("grid grid-cols-2 border-b", !requestsOnly && "lg:grid-cols-4")}>
       {metrics.map(({ label, value, detail, help, missed }, index) => (
         <div key={label} className={cn("min-w-0 px-4 py-4 sm:px-5", index > 0 && "lg:border-l", index % 2 && "border-l", index > 1 && "border-t lg:border-t-0")}>
           <dt className="flex min-h-6 items-center gap-1 text-xs sm:text-[13px] text-muted-foreground">
@@ -109,11 +113,12 @@ const loads = {
   on_time_streams: "On-time starts",
 } as const;
 
-function Timeline({ report }: { report: PerformanceReport }) {
+function Timeline({ report, requestsOnly }: ReportView) {
   const { buckets, interval_seconds: seconds } = report;
   const [active, setActive] = useState<number>();
   const [perToken, setPerToken] = useState(false);
-  const [load, setLoad] = useState<keyof typeof loads>("requests");
+  const [selectedLoad, setLoad] = useState<keyof typeof loads>("requests");
+  const load = requestsOnly ? "requests" : selectedLoad;
   const start = Date.parse(report.start_time);
   const interval = seconds * 1000;
   const count = Math.round((Date.parse(report.end_time) - start) / interval);
@@ -155,34 +160,37 @@ function Timeline({ report }: { report: PerformanceReport }) {
   return (
     <div className="p-4 pb-5 sm:p-5">
       <div className="relative">
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex items-center gap-1">
-            <Select aria-label="Stream timing" className="sm:w-60 sm:text-[13px]" value={latencyKey}
-              onChange={e => setPerToken(e.target.value === "p95_tpot_ms")}>
-              <option value="p95_ttft_ms">Time to first token · p95</option>
-              {report.p95_tpot_ms !== undefined && <option value="p95_tpot_ms">Time per token · p95</option>}
-            </Select>
-            <InfoHint label="Stream timing">
-              {perToken ? "For each successful stream, we divide the time after the first token by the remaining output tokens, including time to finish."
-                : "We measure how long successful streams wait for their first token."}
-              {" "}About 95% of measured streams were this fast or faster. The summary covers the selected period. Points show individual intervals. Gaps mean no measurements.
-            </InfoHint>
+        {!requestsOnly && <>
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-center gap-1">
+              <Select aria-label="Stream timing" className="sm:w-60 sm:text-[13px]" value={latencyKey}
+                onChange={e => setPerToken(e.target.value === "p95_tpot_ms")}>
+                <option value="p95_ttft_ms">Time to first token · p95</option>
+                {report.p95_tpot_ms !== undefined && <option value="p95_tpot_ms">Time per token · p95</option>}
+              </Select>
+              <InfoHint label="Stream timing">
+                {perToken ? "For each successful stream, we divide the time after the first token by the remaining output tokens, including time to finish."
+                  : "We measure how long successful streams wait for their first token."}
+                {" "}About 95% of measured streams were this fast or faster. The summary covers the selected period. Points show individual intervals. Gaps mean no measurements.
+              </InfoHint>
+            </div>
+            <span className="text-xs tabular-nums text-muted-foreground">{active == null ? heading : speed}</span>
           </div>
-          <span className="text-xs tabular-nums text-muted-foreground">{active == null ? heading : speed}</span>
-        </div>
-        <Plot values={points.map(p => p?.[latencyKey] ?? null)} selected={active} line
-          empty={perToken ? "No output token speeds measured" : "No first tokens measured in this period"}/>
-        <div className="mt-7 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-          <div className="relative z-10 flex items-center gap-1">
-            <Select aria-label="Traffic per second" className="sm:w-60 sm:text-[13px]" value={load}
-              onChange={e => setLoad(e.target.value as keyof typeof loads)}>
-              {Object.entries(loads).map(([key, label]) => <option key={key} value={key}>{label} per second</option>)}
-            </Select>
-            <InfoHint label="Traffic per second">
-              Each bar shows a rate over {seconds} seconds. The average includes idle time.
-              Output counts all recorded output tokens. On-time starts count successful streams that received a first token within {duration(report.targets.first_token_ms)}.
-            </InfoHint>
-          </div>
+          <Plot values={points.map(p => p?.[latencyKey] ?? null)} selected={active} line
+            empty={perToken ? "No output token speeds measured" : "No first tokens measured in this period"}/>
+        </>}
+        <div className={cn("flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between", !requestsOnly && "mt-7")}>
+          {requestsOnly ? <h3 className="text-sm font-medium">Requests per second</h3> :
+            <div className="relative z-10 flex items-center gap-1">
+              <Select aria-label="Traffic per second" className="sm:w-60 sm:text-[13px]" value={load}
+                onChange={e => setLoad(e.target.value as keyof typeof loads)}>
+                {Object.entries(loads).map(([key, label]) => <option key={key} value={key}>{label} per second</option>)}
+              </Select>
+              <InfoHint label="Traffic per second">
+                Each bar shows a rate over {seconds} seconds. The average includes idle time.
+                Output counts all recorded output tokens. On-time starts count successful streams that received a first token within {duration(report.targets.first_token_ms)}.
+              </InfoHint>
+            </div>}
           <span className="text-xs tabular-nums text-muted-foreground">{traffic}</span>
         </div>
         <Plot values={rates} selected={active} empty={noTiming ? "No first tokens measured" : "No " + loads[load].toLowerCase() + " in this period"}/>
@@ -190,7 +198,7 @@ function Timeline({ report }: { report: PerformanceReport }) {
           <span hidden={active != null}>{time(0)}</span><span className="mx-auto text-foreground">{active == null ? time(count / 2) : stamp}</span><span hidden={active != null}>{time(count)}</span>
         </div>
         {buckets.length > 0 && <div role="slider" tabIndex={0} aria-label="Inspect performance by time" aria-valuemin={0} aria-valuemax={count - 1}
-          aria-valuenow={index} aria-valuetext={active == null ? "Use arrow keys to inspect intervals" : [stamp, speed, traffic].join(", ")}
+          aria-valuenow={index} aria-valuetext={active == null ? "Use arrow keys to inspect intervals" : [stamp, ...(requestsOnly ? [] : [speed]), traffic].join(", ")}
           className="absolute bottom-7 left-14 right-0 top-20 cursor-crosshair touch-pan-y sm:top-12"
           onPointerDown={inspect} onPointerMove={inspect}
           onPointerLeave={event => { if (event.pointerType === "mouse") setActive(undefined); }}
@@ -212,8 +220,12 @@ function Timeline({ report }: { report: PerformanceReport }) {
 }
 
 export function ModelPerformance({ report }: { report: PerformanceReport }) {
+  // A media job has no first token. Use observed traffic, including models
+  // outside the short list of recent deployments on the overview page.
+  const requestsOnly = report.buckets.length > 0 && report.buckets.every(bucket =>
+    !bucket.streaming_requests && !bucket.ttft_samples && !bucket.prompt_tokens && !bucket.completion_tokens);
   return <section aria-label="Request metrics" className="border bg-card">
-    <Summary report={report}/>
-    <Timeline report={report}/>
+    <Summary report={report} requestsOnly={requestsOnly}/>
+    <Timeline report={report} requestsOnly={requestsOnly}/>
   </section>;
 }

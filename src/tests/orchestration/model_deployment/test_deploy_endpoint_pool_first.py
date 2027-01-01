@@ -699,11 +699,62 @@ async def test_deploy_vllm_nosana_pool_no_ami_id_not_gated(app_and_pool, monkeyp
     assert kw["pool_meta"] is not None
 
 
+@pytest.mark.parametrize("task", ["image_generation", "video_generation", "audio_generation"])
+async def test_omni_approved_worker_release(app_and_pool, monkeypatch, tmp_path, task):
+    from orchestration.recipes import approved
+    from orchestration.workers.worker_controller.protocol import CommandResultBody
+
+    app, pool = app_and_pool
+    pool_id = await _seed_pool(pool, provider="on_prem")
+    org_id = await _pool_org(pool, pool_id)
+    await _seed_node(pool, pool_id)
+    recipe = approved.ApprovedRecipe(
+        id="media", name="Studio", engine="vllm-omni", provider="worker",
+        pool_id=pool_id, source="release", revision="media-1", gpu_per_replica=1,
+        model="org/media", model_type=task,
+    )
+    path = tmp_path / "recipes.json"
+    path.write_text(approved.Catalog(version=1, recipes=[recipe]).model_dump_json())
+    monkeypatch.setenv(approved.CATALOG_ENV, str(path))
+    preflight = AsyncMock(return_value=deployment_server.PreflightResponse(ready=True, checks=[]))
+    monkeypatch.setattr(deployment_server, "deployment_preflight", preflight)
+    app.state.worker_controller.load_model.return_value = CommandResultBody(
+        in_reply_to="x", status="ok", detail="", endpoint_url="http://127.0.0.1:9000",
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            "/deployment/deploy-recipe",
+            json={"pool_id": str(pool_id), "recipe_id": recipe.id, "digest": recipe.digest, "model_name": "studio"},
+            headers=_org_header(org_id),
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "RUNNING"
+    assert preflight.await_args.args[0].model_type == task
+    assert preflight.await_args.args[0].revision is None
+    spec = app.state.worker_controller.load_model.await_args.kwargs["spec"]
+    assert spec["recipe"] == "vllm-omni"
+    assert spec["model"]["artifact_uri"] == "hf://org/media"
+    assert spec["config"]["model_type"] == task
+
+
+@pytest.mark.parametrize("provider", ["worker", "aws"])
+async def test_omni_refused_before_unconfigured_provisioning(app_and_pool, monkeypatch, provider):
+    monkeypatch.delenv("INFERIA_IMAGE_VLLM_OMNI", raising=False)
+    app, pool = app_and_pool
+    pool_id = await _seed_pool(pool, provider=provider)
+    org_id = await _pool_org(pool, pool_id)
+    body = {**_deploy_payload(pool_id), "engine": "vllm-omni"}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/deployment/deploy", json=body, headers=_org_header(org_id))
+    assert response.status_code == 422, response.text
+    assert ("approved worker release" if provider == "worker" else "INFERIA_IMAGE_VLLM_OMNI") in response.text
+    async with pool.acquire() as c:
+        assert not await c.fetchval("SELECT COUNT(*) FROM compute_inventory WHERE pool_id=$1", pool_id)
+
+
 @pytest.mark.parametrize("engine", ["vllm-omni"])
 async def test_deploy_vllm_omni_on_nosana_returns_422(app_and_pool, engine):
-    """vllm-omni is AWS-only: deploying it to a non-AWS (nosana) pool must be
-    rejected with 422 before any provisioning happens.  inferia-diffusion is
-    no longer gated here — Nosana etc. handle it via the adapter."""
+    """Direct providers without an Omni launcher are rejected before placement."""
     app, pool = app_and_pool
     pool_id = await _seed_pool(
         pool, provider="nosana", instance_type="nosana-gpu", region="global",
@@ -737,10 +788,11 @@ async def test_deploy_vllm_omni_on_nosana_returns_422(app_and_pool, engine):
 
 
 @pytest.mark.parametrize("engine", ["vllm-omni", "inferia-diffusion"])
-async def test_deploy_aws_only_engine_on_aws_no_ami_succeeds(app_and_pool, engine):
+async def test_deploy_site_engine_on_aws_no_ami_succeeds(app_and_pool, engine, monkeypatch):
     """On an AWS pool, vllm-omni / inferia-diffusion deploy WITHOUT an ami_id
     (they deploy like sglang/ollama — no engine AMI). ColdStart on an empty
     pool → 202 PENDING_NODE, i.e. validation passed."""
+    monkeypatch.setenv("INFERIA_IMAGE_VLLM_OMNI", "mirror.example/omni@sha256:" + "a" * 64)
     app, pool = app_and_pool
     pool_id = await _seed_pool(pool)  # provider defaults to aws
     org_id = await _pool_org(pool, pool_id)
@@ -818,7 +870,7 @@ async def test_deploy_hf_token_name_injects_hf_token(app_and_pool):
 
     # Seed a ready node so we get a warm-path DEPLOYING and can introspect
     # the load_model call's spec.env for HF_TOKEN.
-    node_id = await _seed_ready_node(pool, pool_id, gpu_total=4)
+    await _seed_ready_node(pool, pool_id, gpu_total=4)
 
     from orchestration.workers.worker_controller.protocol import (
         CommandResultBody,

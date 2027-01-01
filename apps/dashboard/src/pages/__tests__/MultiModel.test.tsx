@@ -42,6 +42,19 @@ beforeEach(() => {
 });
 
 describe("multi-model configuration", () => {
+  it("only offers compatible deployments at each voice stage", async () => {
+    api.get.mockImplementation(async (path, opts) => {
+      if (path === "/model-sets") return { data: { items: [], total: 0 } };
+      const workers = [{ ...speech[0], engine: "vllm-omni" },
+        { ...speech[0], engine: "vllm", name: "recognition", id: "transcription" }];
+      return { data: { items: opts.params.get("kind") === "inference" ? chat : workers, more: false } };
+    });
+    mount();
+    await screen.findByRole("option", { name: "recognition" });
+    expect(screen.getByLabelText("Speech to text")).not.toHaveTextContent("voice");
+    expect(screen.getByLabelText("Text to speech")).not.toHaveTextContent("recognition");
+    expect(screen.getByLabelText("Text to speech")).toHaveTextContent("voice");
+  });
   it("keeps speech and chat choices separate and excludes test data from saves", async () => {
     mount();
     await screen.findByRole("option", { name: "first" });

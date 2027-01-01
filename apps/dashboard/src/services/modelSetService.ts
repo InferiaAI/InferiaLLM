@@ -5,7 +5,7 @@ import type { Deployment } from "@/hooks/useReadyDeployments";
 
 export type SavedSet = Config & { id: string; version: number };
 type Kind = "inference" | "audio_generation";
-type Option = Pick<Deployment, "id" | "name" | "model_type" | "status">;
+type Option = Pick<Deployment, "id" | "name" | "model_type" | "status" | "engine">;
 const path = "/model-sets";
 export const pageSize = 25;
 

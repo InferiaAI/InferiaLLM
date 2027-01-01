@@ -129,7 +129,7 @@ async def _validate_deployments(db: AsyncSession, org_id: str, config: ModelSetC
         chat.add(config.secondary_id)
     audio = {i for i in (config.transcription_id, config.speech_id) if i}
     rows = await db.execute(
-        select(Deployment.id, Deployment.model_type)
+        select(Deployment.id, Deployment.model_type, Deployment.engine)
         .where(
             Deployment.org_id == org_id,
             Deployment.auto_replica_parent_id.is_(None),
@@ -138,13 +138,19 @@ async def _validate_deployments(db: AsyncSession, org_id: str, config: ModelSetC
         .order_by(Deployment.id)
         .with_for_update(read=True)
     )
-    types = dict(rows.all())
+    deployments = rows.all()
+    types = {ident: kind for ident, kind, _ in deployments}
     if any(types.get(i) != "inference" for i in chat) or any(
         types.get(i) != "audio_generation" for i in audio
     ):
         raise HTTPException(
             422, "Choose deployments of the required types in this organization"
         )
+    for ident, _, engine in deployments:
+        if ident == config.transcription_id and (engine or "").lower() in {"vllm-omni", "vllm_omni"}:
+            raise HTTPException(422, "Choose a model that can transcribe recordings")
+        if ident == config.speech_id and (engine or "").lower() == "vllm":
+            raise HTTPException(422, "Choose a model that can produce speech")
 
 
 async def _load(

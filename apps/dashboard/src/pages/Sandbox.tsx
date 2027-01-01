@@ -2,14 +2,17 @@ import { useAuth } from "@/context/AuthContext";
 import { Select } from "@/components/ui/select";
 import { useState, useRef, useEffect } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { computeApi, INFERENCE_URL } from "@/lib/api";
+import { computeApi } from "@/lib/api";
 import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Loader2, Bot, User, Trash2, Settings2, ChevronDown } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { AudioInterface } from "@/components/sandbox/AudioInterface";
+import { MediaOutput } from "@/components/sandbox/MediaOutput";
 import { MediaInterface } from "@/components/sandbox/MediaInterface";
 import { cn } from "@/lib/utils";
-import { getToken } from "@/lib/tokenStore";
+import { SandboxError } from "@/lib/sandboxGateway";
+import { useSandboxTask } from "@/hooks/useSandboxTask";
 import { ChatInterface } from "@/components/sandbox/ChatInterface";
 import { useSandboxChat } from "@/hooks/useSandboxChat";
 import type { ChatMessage } from "@/lib/sandboxChatStore";
@@ -114,17 +117,10 @@ export default function Sandbox() {
           {effectiveCategory === "inference" && (
             <ChatInterface deployment={{ ...selectedDeployment, threadId }} />
           )}
-          {effectiveCategory === "audio" && (
-            <div className="space-y-3 p-5 text-sm">
-              <p>Select <strong className="break-all">{selectedDeployment.name}</strong> for speech to text or text to speech in a voice agent.</p>
-              <Link to="/dashboard/multi-model" className="console-primary">Open Multi-model</Link>
-            </div>
-          )}
+          {effectiveCategory === "audio" && <AudioInterface key={selectedDeployment.engine} model={selectedDeployment.modelName} engine={selectedDeployment.engine} />}
           {effectiveCategory === "embedding" && <EmbeddingInterface deployment={selectedDeployment} />}
           {effectiveCategory === "image" && selectedDeployment.engine === "vllm-omni" && (
-            <div className="flex h-[max(24rem,calc(100dvh-14rem))] flex-col sm:h-[max(24rem,calc(100dvh-12rem))]">
-              <OmniImageInterface deployment={selectedDeployment} threadId={threadId} />
-            </div>
+            <OmniInterface deployment={selectedDeployment} threadId={threadId} />
           )}
           {(effectiveCategory === "video" || (effectiveCategory === "image" && selectedDeployment.engine !== "vllm-omni")) && (
             <MediaInterface key={effectiveCategory} deployment={selectedDeployment} kind={effectiveCategory} />
@@ -137,45 +133,30 @@ export default function Sandbox() {
 
 function EmbeddingInterface({ deployment }: { deployment: Deployment }) {
   const [input, setInput] = useState("");
-  const [embeddings, setEmbeddings] = useState<number[] | null>(null);
-  const [isLoading, setIsLoading] = useState(false);
   const [copied, setCopied] = useState(false);
-  const request = useRef<AbortController | null>(null);
-  useEffect(() => () => request.current?.abort(), []);
+  const { pending: isLoading, error, result: embeddings, run } = useSandboxTask<number[]>();
 
-  const handleGenerate = async () => {
-    if (!input.trim() || request.current) return;
-    const controller = new AbortController();
-    request.current = controller;
-    setIsLoading(true);
+  function handleGenerate() {
+    if (!input.trim()) return;
+    setCopied(false);
+    void run(async ({ post }) => {
+      const response = await post("embeddings", { model: deployment.modelName, input: input.trim() });
+      const embedding = (await response.json())?.data?.[0]?.embedding;
+      if (!Array.isArray(embedding) || !embedding.length || !embedding.every(Number.isFinite)) {
+        throw new SandboxError("The model returned no valid embedding.");
+      }
+      return embedding;
+    });
+  }
+
+  const handleCopy = async () => {
+    if (!embeddings) return;
     try {
-      const inferenceBaseUrl = INFERENCE_URL.replace(/\/$/, "");
-      const token = getToken();
-      const response = await fetch(`${inferenceBaseUrl}/v1/embeddings`, {
-        method: "POST",
-        signal: controller.signal,
-        headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}`, "x-sandbox": "true" },
-        body: JSON.stringify({ model: deployment.modelName, input: input.trim() }),
-      });
-      if (!response.ok) throw new Error(`API Error: ${response.status}`);
-      const data = await response.json();
-      controller.signal.throwIfAborted();
-      const embedding = data.data?.[0]?.embedding;
-      if (embedding) setEmbeddings(embedding);
-      else throw new Error("No embedding returned");
-    } catch (error) {
-      if (!controller.signal.aborted) toast.error(error instanceof Error ? error.message : "Failed");
-    } finally {
-      request.current = null;
-      setIsLoading(false);
-    }
-  };
-
-  const handleCopy = () => {
-    if (embeddings) {
-      navigator.clipboard.writeText(JSON.stringify(embeddings));
+      await navigator.clipboard.writeText(JSON.stringify(embeddings));
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
+    } catch {
+      toast.error("Could not copy the embedding.");
     }
   };
 
@@ -190,6 +171,7 @@ function EmbeddingInterface({ deployment }: { deployment: Deployment }) {
           {embeddings && <span className="text-xs text-muted-foreground">{embeddings.length} dimensions</span>}
         </div>
       </div>
+      {error && <p role="alert" className="text-sm">{error}</p>}
       <div className="overflow-y-auto">
         {embeddings && (
           <div className="space-y-2">
@@ -207,6 +189,25 @@ function EmbeddingInterface({ deployment }: { deployment: Deployment }) {
   );
 }
 
+function OmniInterface({ deployment, threadId }: { deployment: Deployment; threadId: string | null }) {
+  const [chat, setChat] = useState(false);
+  const canChat = deployment.model_type === "inference";
+  return <>
+    {canChat && <div className="flex border-b">
+      {["Images", "Chat"].map((name, index) => <Button type="button" key={name} variant="ghost"
+        aria-pressed={chat === Boolean(index)} onClick={() => setChat(Boolean(index))}
+        className="border-b-2 border-transparent text-muted-foreground aria-pressed:border-foreground aria-pressed:text-foreground">
+        {name}
+      </Button>)}
+    </div>}
+    {canChat && chat
+      ? <ChatInterface deployment={{ ...deployment, threadId: threadId && threadId + ":chat" }} />
+      : <div className="flex h-[max(24rem,calc(100dvh-14rem))] flex-col sm:h-[max(24rem,calc(100dvh-12rem))]">
+          <OmniImageInterface deployment={deployment} threadId={threadId} />
+        </div>}
+  </>;
+}
+
 interface OmniParams {
   height: number;
   width: number;
@@ -219,9 +220,10 @@ interface OmniParams {
 // Legacy Omni deployments use chat. The gateway resolves image_generation
 // deployments only through its images API, even when the engine is the same.
 function OmniImageInterface({ deployment, threadId }: { deployment: Deployment; threadId: string | null }) {
+  const isImageModel = deployment.model_type === "image_generation";
   const { messages, send, clear, isLoading } = useSandboxChat(threadId, {
     modelName: deployment.modelName,
-    isImageModel: deployment.model_type === "image_generation",
+    isImageModel,
   });
   const [prompt, setPrompt] = useState("");
   const [showParams, setShowParams] = useState(false);
@@ -257,8 +259,7 @@ function OmniImageInterface({ deployment, threadId }: { deployment: Deployment; 
     setConfirmClear(false);
     setPrompt("");
     const extraBody: Record<string, unknown> = {
-      height: params.height,
-      width: params.width,
+      ...(isImageModel ? { size: params.width + "x" + params.height } : { height: params.height, width: params.width }),
       num_inference_steps: params.steps,
       true_cfg_scale: params.cfgScale,
     };
@@ -421,11 +422,7 @@ function OmniImageMessage({ message }: { message: ChatMessage }) {
         {isUser ? (
           <p className="whitespace-pre-wrap text-sm">{message.content}</p>
         ) : message.imageUrl ? (
-          <img
-            src={message.imageUrl}
-            alt="Generated"
-            className="max-w-full "
-          />
+          <MediaOutput kind="image" url={message.imageUrl} label="Generated" />
         ) : (
           <p className="text-sm italic text-muted-foreground">
             {message.content || "No image generated"}
@@ -437,9 +434,13 @@ function OmniImageMessage({ message }: { message: ChatMessage }) {
 }
 
 function getCategoryFromModelType(modelType?: string, engine?: string, workloadType?: string): ModelCategory {
-  if (modelType === "audio_generation" || engine === "speaches") return "audio";
-  if (modelType === "embedding" || engine === "infinity" || engine === "tei") return "embedding";
-  if (modelType === "video_generation" || workloadType === "video") return "video";
-  if (modelType === "image_generation" || engine === "inferia-diffusion" || engine === "vllm-omni") return "image";
+  if (modelType === "audio_generation") return "audio";
+  if (modelType === "image_generation") return "image";
+  if (modelType === "video_generation") return "video";
+  if (modelType === "embedding") return "embedding";
+  if (engine === "speaches") return "audio";
+  if (engine === "infinity" || engine === "tei") return "embedding";
+  if (workloadType === "video") return "video";
+  if (engine === "inferia-diffusion" || engine === "vllm-omni") return "image";
   return "inference";
 }

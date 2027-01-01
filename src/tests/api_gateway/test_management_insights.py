@@ -422,6 +422,9 @@ async def test_filters_endpoint_returns_deployments_and_models(monkeypatch, enab
     assert response.ip_addresses == (["203.0.113.10", "203.0.113.11"] if enabled else [])
     assert db.execute.await_count == (3 if enabled else 2)
     assert response.status_options == ["all", "success", "error"]
+    assert response.deployment_types == [
+        "all", "inference", "embedding", "image_generation", "video_generation", "audio_generation"
+    ]
     for call in db.execute.await_args_list[1:]:
         sql = str(call.args[0])
         assert "inference_logs.created_at >=" in sql

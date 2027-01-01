@@ -104,22 +104,23 @@ def hf_import(root: Path, dest: Path, files: list[dict]) -> dict:
     pairs so identical content always yields the same commit.
     """
     file_meta: dict[str, dict] = {}
-    recorded_commit: str | None = None
+    metadata = {f["path"]: _hf_recorded_metadata(root, f["path"]) for f in files}
+    commits = {commit for commit, _ in metadata.values()}
+    if len(commits) > 1:
+        raise ValueError("Mixed or incomplete model revisions. Stage one complete snapshot.")
     digest_pairs: list[tuple[str, str]] = []
 
     for f in files:
         rel = f["path"]
         src = root / rel
-        commit, etag = _hf_recorded_metadata(root, rel)
-        if commit and recorded_commit is None:
-            recorded_commit = commit
+        _, etag = metadata[rel]
         if etag is None:
             etag = _sha256(src)
             digest_pairs.append((rel, etag))
         link_or_copy(src, dest / rel)
         file_meta[rel] = {"size": f["size"], "etag": etag}
 
-    commit_sha = recorded_commit
+    commit_sha = next(iter(commits), None)
     if commit_sha is None:
         # Any file without recorded metadata was hashed above; hash the rest
         # so the synthesised commit covers the whole model.

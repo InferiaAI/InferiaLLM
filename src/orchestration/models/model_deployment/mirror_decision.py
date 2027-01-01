@@ -11,12 +11,13 @@ from urllib.parse import urlparse
 
 from orchestration.messaging.uri_validation import validate_hf_revision
 from orchestration.models.model_cache import deps as cache_deps
+from orchestration.models.model_cache.repo import manifest_files
+from orchestration.models.model_deployment.artifacts import HF_RECIPES, transformer_snapshot_error
 from orchestration.models.model_deployment.vllm_settings import VLLM_ENGINES, revision_from
 
-_HF_RECIPES = ("vllm", "tei", "infinity", "inferia-diffusion")
 _MIRROR_STATES = ("cached", "downloading", "pending")
 # Recipes whose weights come through the CP cache; anything else loads its own.
-MIRRORED_RECIPES = _HF_RECIPES + ("ollama",)
+MIRRORED_RECIPES = HF_RECIPES + ("ollama",)
 
 
 def derive_cache_key(recipe: str, artifact_uri: str, revision: str | None = None) -> tuple[str, str, str]:
@@ -52,7 +53,7 @@ def apply_mirror_to_spec(
     """
     recipe = (recipe or "").lower()
     base = mirror_base.rstrip("/")
-    if recipe in _HF_RECIPES:
+    if recipe in HF_RECIPES:
         env = spec.setdefault("env", {})
         env["HF_ENDPOINT"] = base + "/hf"
         # huggingface_hub sends HF_TOKEN as the bearer to HF_ENDPOINT; the
@@ -103,12 +104,14 @@ async def blocking_uncached_model(
     )
     if choose_fetch_source(row) != "mirror":
         return model_id
-    # HF is served offline only from recorded metadata, which an import writes
-    # and a download does not; the mirror would answer with no X-Repo-Commit.
+    # Offline Hugging Face requests use the recorded commit and file manifest.
     if source == "hf" and row.get("status") == "cached":
         commit = row.get("commit_sha")
         if not commit or (revision != "main" and commit != revision):
             return model_id
+        if revision != "main" and recipe.lower() == "vllm":
+            if transformer_snapshot_error(manifest_files(row)):
+                return model_id
     # A download in flight has not written its files yet.
     if (
         cache_paths is not None

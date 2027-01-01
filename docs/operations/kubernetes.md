@@ -133,7 +133,7 @@ Create a Kubernetes pool under **Compute pools**. Give its UUID to the infrastru
 
 Under **Deployments → New deployment → Deploy a recipe**, select the pool, review the approved revision and scaling targets, name the deployment and select **Deploy**. Automation uses the [operator API](../../src/orchestration/API.md#deploy-and-verify) to retrieve the reviewed ID and digest before submitting `POST /api/v1/deployment/deploy-recipe`. Keep the recipe's replica cap inside the cluster profile bounds.
 
-The profile requires KEDA to accept the ScaledObject on creation. A failed create or Service lookup triggers workload cleanup. A successful create alone does not verify that metrics are arriving. The HPA uses the higher recommendation from two triggers.
+The profile requires KEDA to accept the ScaledObject on creation. A failed create or Service lookup triggers workload cleanup. A successful create alone does not verify that metrics are arriving. The HPA uses the highest recommendation from the configured triggers.
 
 - The engine trigger counts [running and waiting requests](https://docs.vllm.ai/en/v0.22.1/usage/metrics/) across pods of this StatefulSet. Two running and five queued with a target of three requests per replica call for three replicas before HPA stabilization, tolerance and capacity limits. If either gauge is missing for an observed engine, the query returns no value and KEDA reports a scaler error. An entirely undiscovered pod can escape both gauges. Compare scrape targets with the pod inventory. Use a Prometheus source scoped to the serving cluster.
 - The gateway trigger uses in-flight requests when p95 completion time and sample count exceed their thresholds in the last two minutes. With the example settings this requires p95 over 10 seconds and more than two estimated completions. These guards apply only to this trigger.
@@ -148,6 +148,23 @@ kubectl -n "$K8S_NAMESPACE" describe scaledobject "$WORKLOAD"
 ```
 
 Set `WORKLOAD` to the generated StatefulSet name before the second command. Confirm the intended number of ready replicas and a Ready scaler. Check Prometheus targets against the pod inventory. Scrape failure alerts only cover discovered targets. Compare both ScaledObject queries in Prometheus against `vllm:num_requests_running` and `vllm:num_requests_waiting` during a controlled test. Check access through `POST /inf/v1/chat/completions` using a scoped API key and the deployment name.
+
+### Prepare for a daily peak
+
+If traffic normally rises at 08:00 UTC and the slowest measured start takes 15 minutes, request extra capacity early. For the [32-GPU fleet](fleet.md), add this block to the operator profile before deploying.
+
+```yaml
+warm_window_utc:
+  start: "07:40"
+  end: "11:00"
+  replicas: 12
+```
+
+This raises the requested minimum from four to twelve replicas every day. Demand can still raise it to 24. After 11:00 the usual demand signals and scale-down delay apply. Times use UTC and can cross midnight. The window applies to every autoscaled workload using this profile. Check the combined GPU and storage budget. A recipe ceiling below the window is rejected.
+
+The [KEDA cron trigger](https://keda.sh/docs/2.19/scalers/cron/) shares the existing scaler. Check desired and ready counts before traffic arrives. Leave the window out for demand-only operation. Keep at least one warm replica because the engine demand signal needs running pods.
+
+### Test the targets
 
 In staging, increase concurrency on one replica with representative prompt lengths, output lengths and cache hit rates. Measure p50, p95 and p99 first-token, inter-token and completion latency, tokens per second, errors and queue recovery. Choose `in_flight_per_replica` below the concurrency where a target first fails. Use [capacity planning](capacity.md) to check the floor, ceiling and failure reserve. Test a ten-minute steady run, a one-minute burst at twice the target rate, pod loss, missing metrics, failed startup and scale-in with active streams. Extend the test beyond cold-start and stabilization times. Confirm Alertmanager delivers and clears a test alert.
 

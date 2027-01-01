@@ -8,6 +8,10 @@ import httpx
 
 from orchestration.messaging.uri_validation import validate_hf_revision
 from orchestration.models.model_cache import deps as cache_deps
+from orchestration.models.model_deployment.artifacts import (
+    ENGINE_PIPELINE_MAP,
+    transformer_snapshot_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -80,30 +84,11 @@ async def fetch_native_max_len(
 # Engines that require config.json (transformers-based)
 ENGINES_REQUIRING_CONFIG_JSON = {"vllm", "sglang", "tei", "infinity"}
 
-# Engines that work with GGUF files
-ENGINES_SUPPORTING_GGUF = {"ollama", "localai", "llama.cpp"}
-
 # Engines that use their own model registry (not HuggingFace)
 # These use model_name:tag format and should skip HF checks
 ENGINES_WITH_OWN_REGISTRY = {"ollama", "localai"}
 
 OLLAMA_REGISTRY_BASE = "https://ollama.com"
-
-# Engine → expected pipeline_tag mapping
-ENGINE_PIPELINE_MAP = {
-    "vllm": {"text-generation"},
-    "sglang": {"text-generation"},
-    "tei": {"feature-extraction", "sentence-similarity"},
-    "infinity": {"feature-extraction", "sentence-similarity"},
-    "localai": {
-        "text-generation",
-        "text-to-image",
-        "text-to-video",
-        "feature-extraction",
-    },
-    "inferia-diffusion": {"text-to-image", "text-to-video"},
-    "ollama": {"text-generation"},
-}
 
 # Approximate VRAM per parameter in bytes (BF16/FP16 = 2 bytes/param)
 BYTES_PER_PARAM_FP16 = 2.0
@@ -196,71 +181,32 @@ async def check_model_format(
     engine: str,
     hf_token: Optional[str] = None,
     *, revision: str | None = None,
+    hf_info: dict | None = None,
 ) -> FormatCheckResult:
-    """
-    Check if a HuggingFace model's format is compatible with the target engine.
-    vLLM/TEI/Infinity require config.json; Ollama/LocalAI can use GGUF files.
-    Fails open if HF API is unreachable.
-    """
-    engine_lower = engine.lower() if engine else ""
-
-    # If engine doesn't require config.json, skip
-    if engine_lower not in ENGINES_REQUIRING_CONFIG_JSON:
-        return FormatCheckResult(compatible=True, skipped=True)
-    if not cache_deps.egress_allowed():
-        return FormatCheckResult(compatible=True, skipped=True)
-
-    url = _hf_model_url(model_id, revision)
-    headers = {}
-    if hf_token:
-        headers["Authorization"] = f"Bearer {hf_token}"
-
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(url, headers=headers)
-
-            if resp.status_code != 200:
-                return FormatCheckResult(compatible=True, skipped=True)
-
-            data = resp.json()
-            siblings = data.get("siblings", [])
-            filenames = [s.get("rfilename", "") for s in siblings]
-
-            has_config = "config.json" in filenames
-            has_gguf = any(f.endswith(".gguf") for f in filenames)
-
-            if has_config:
-                return FormatCheckResult(
-                    compatible=True,
-                    has_config_json=True,
-                    has_gguf=has_gguf,
-                    files=filenames,
-                )
-
-            # No config.json — incompatible with this engine
-            if has_gguf:
-                suggestion = (
-                    f"Model '{model_id}' only contains GGUF files and is not compatible "
-                    f"with {engine}. Use Ollama or LocalAI engine instead, or choose "
-                    f"the original (non-quantized) model."
-                )
-            else:
-                suggestion = (
-                    f"Model '{model_id}' does not contain a config.json file "
-                    f"required by {engine}."
-                )
-
-            return FormatCheckResult(
-                compatible=False,
-                error=suggestion,
-                has_config_json=False,
-                has_gguf=has_gguf,
-                files=filenames,
-            )
-
-    except Exception as e:
-        logger.warning("HF format check failed for %s: %s", model_id, e)
-        return FormatCheckResult(compatible=True, skipped=True)
+    """Inspect the same revision as the pipeline and memory checks."""
+    if (engine or "").lower() not in ENGINES_REQUIRING_CONFIG_JSON:
+        return FormatCheckResult(skipped=True)
+    if hf_info is None:
+        hf_info = await fetch_hf_model_info(model_id, hf_token, revision=revision)
+    if not isinstance(hf_info, dict):
+        return FormatCheckResult(skipped=True)
+    if revision and hf_info.get("sha") and hf_info["sha"] != revision:
+        return FormatCheckResult(compatible=False, error="Model metadata refers to a different revision.")
+    siblings = hf_info.get("siblings")
+    if not isinstance(siblings, list):
+        return FormatCheckResult(skipped=True)
+    filenames = [
+        item["rfilename"] for item in siblings
+        if isinstance(item, dict) and isinstance(item.get("rfilename"), str)
+    ]
+    error = transformer_snapshot_error(filenames)
+    return FormatCheckResult(
+        compatible=error is None,
+        error=error,
+        has_config_json="config.json" in filenames,
+        has_gguf=any(f.lower().endswith(".gguf") for f in filenames),
+        files=filenames,
+    )
 
 
 # ── Ollama / own-registry model check ────────────────────────────────
@@ -334,7 +280,8 @@ async def fetch_hf_model_info(
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.get(url, headers=headers)
             if resp.status_code == 200:
-                return resp.json()
+                data = resp.json()
+                return data if isinstance(data, dict) else None
     except Exception as e:
         logger.warning("Failed to fetch HF model info for %s: %s", model_id, e)
     return None
@@ -482,19 +429,28 @@ class PipelineCheckResult:
 def check_pipeline_compatibility(
     hf_info: Optional[Dict[str, Any]],
     engine: str,
-    model_type: str = "inference",
+    model_type: str | None = None,
 ) -> PipelineCheckResult:
     """Check if the model's pipeline_tag matches the target engine."""
     if not hf_info:
         return PipelineCheckResult(compatible=True, skipped=True)
 
     engine_lower = engine.lower() if engine else ""
-    expected_tags = ENGINE_PIPELINE_MAP.get(engine_lower)
-    if not expected_tags:
+    tasks = ENGINE_PIPELINE_MAP.get(engine_lower)
+    if not tasks:
         return PipelineCheckResult(compatible=True, skipped=True)
 
+    # Older clients omit the task. Default chat engines to chat and
+    # dedicated engines to their supported task(s).
+    if model_type is None and "inference" in tasks:
+        model_type = "inference"
+    expected_tags = (
+        tasks.get(model_type) if model_type is not None else set().union(*tasks.values())
+    )
+    if not expected_tags:
+        return PipelineCheckResult(compatible=False, error=f"{engine} does not serve the selected model type.")
     pipeline_tag = hf_info.get("pipeline_tag")
-    if not pipeline_tag:
+    if not isinstance(pipeline_tag, str) or not pipeline_tag:
         return PipelineCheckResult(compatible=True, skipped=True)
 
     if pipeline_tag in expected_tags:
@@ -508,9 +464,11 @@ def check_pipeline_compatibility(
         "text-to-video": "video generation",
         "image-to-video": "video generation",
         "sentence-similarity": "embeddings",
+        "automatic-speech-recognition": "speech transcription",
+        "text-to-speech": "speech synthesis",
     }
     model_purpose = friendly.get(pipeline_tag, pipeline_tag)
-    engine_purpose = ", ".join(friendly.get(t, t) for t in expected_tags)
+    engine_purpose = ", ".join(sorted({friendly.get(t, t) for t in expected_tags}))
 
     return PipelineCheckResult(
         compatible=False,

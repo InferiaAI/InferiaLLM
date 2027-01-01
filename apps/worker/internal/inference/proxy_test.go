@@ -285,3 +285,41 @@ func TestProxy_AbortsOnCtxCancel(t *testing.T) {
 	// We're not asserting the exact status — Fiber may close — only that the
 	// proxy did not hang the test.
 }
+
+type diffusionRuntime struct{ *fakeRuntime }
+
+func (r diffusionRuntime) DeploymentInfo(string) (string, string, string, time.Duration, time.Duration, bool) {
+	return "inferia-diffusion", "model", "running", 0, 0, true
+}
+
+func TestProxyDiffusionVideoPrefix(t *testing.T) {
+	up := startUpstream(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.URL.Path)
+	})
+	defer up.Close()
+	rt := &fakeRuntime{endpoints: map[string]string{"dep": up.URL}}
+	for _, tc := range []struct {
+		runtime            EndpointResolver
+		method, path, want string
+	}{
+		{diffusionRuntime{rt}, "POST", "/v1/videos/generations", "/generate/v1/videos/generations"},
+		{diffusionRuntime{rt}, "GET", "/v1/videos/job1", "/generate/v1/videos/job1"},
+		{diffusionRuntime{rt}, "POST", "/v1/images/generations", "/v1/images/generations"},
+		{rt, "GET", "/v1/videos/job1/content", "/v1/videos/job1/content"},
+	} {
+		app := fiber.New()
+		app.Use(NewProxy(Config{
+			Runtime:  tc.runtime,
+			Resolver: PathResolver{Resolver: func(*fiber.Ctx) string { return "dep" }},
+		}))
+		resp, err := app.Test(httptest.NewRequest(tc.method, tc.path, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || string(body) != tc.want {
+			t.Errorf("%s %s: got %q, want %q (%v)", tc.method, tc.path, body, tc.want, err)
+		}
+	}
+}

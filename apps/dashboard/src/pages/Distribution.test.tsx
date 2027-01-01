@@ -108,6 +108,7 @@ describe("Distribution", () => {
     render(<Distribution />);
     fireEvent.click(await screen.findByText("Distributors"));
     await screen.findByText("partner@example.com");
+    expect(screen.getByText("https://serve.example.com/api/hosted/v1/services")).toBeInTheDocument();
     expect(screen.getByText("https://serve.example.com/api/hosted/v1/models")).toBeInTheDocument();
     expect(screen.getByText("https://serve.example.com/api/hosted/v1/chat/completions")).toBeInTheDocument();
     expect(screen.getByText("partner-model")).toBeInTheDocument();

@@ -33,6 +33,91 @@ func TestSiteEngineSelection(t *testing.T) {
 	}
 }
 
+func TestVLLMNonChatTasks(t *testing.T) {
+	r, err := Get("vllm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range []string{"embedding", "audio_generation"} {
+		t.Run(task, func(t *testing.T) {
+			in := BuildInput{
+				DeploymentID: "d", ArtifactURI: "hf://org/model", GPUIndices: []int{0},
+				HostPort: 18000, Config: map[string]any{"model_type": task},
+			}
+			plan, err := r.BuildPlan(in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, flag := range []string{"--max-model-len", "--max-num-seqs", "--max-num-batched-tokens", "--enable-prefix-caching"} {
+				if slices.Contains(plan.Cmd, flag) {
+					t.Errorf("chat flag %s in %v", flag, plan.Cmd)
+				}
+			}
+			if !slices.Contains(plan.Cmd, "--no-enable-prefix-caching") ||
+				strings.Contains(strings.Join(plan.Cmd, " "), "--runner pooling") != (task == "embedding") {
+				t.Errorf("wrong runner or caching in %v", plan.Cmd)
+			}
+			in.Config["max_model_len"] = 512
+			plan, err = r.BuildPlan(in)
+			if err != nil || !strings.Contains(strings.Join(plan.Cmd, " "), "--max-model-len 512") {
+				t.Errorf("explicit limit lost: %v, %v", plan.Cmd, err)
+			}
+			in.Config["enable_prefix_caching"] = true
+			if _, err := r.BuildPlan(in); err == nil {
+				t.Error("expected incompatible prefix caching to fail")
+			}
+		})
+	}
+}
+
+func TestOmniRequiresSiteImageAndUsesOmniCLI(t *testing.T) {
+	for _, image := range []string{"", "mirror.example/omni:latest"} {
+		t.Setenv("INFERIA_IMAGE_VLLM_OMNI", image)
+		if _, err := Get("vllm-omni"); err == nil || slices.Contains(Names(), "vllm-omni") {
+			t.Fatal("Omni requires an immutable site image")
+		}
+	}
+	t.Setenv("INFERIA_IMAGE_VLLM_OMNI", testEngine)
+	r, err := Get("vllm-omni")
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := BuildInput{
+		DeploymentID: "test", ArtifactURI: "hf://org/model", GPUIndices: []int{1}, HostPort: 18000,
+		Env: map[string]string{"HF_TOKEN": "token", "HF_ENDPOINT": "https://mirror/hf", "PYTHONPATH": "/tmp"},
+	}
+	for _, task := range []string{"image_generation", "video_generation", "audio_generation"} {
+		in.Config = map[string]any{"model_type": task, "max_model_len": 8192, "image": "other:latest"}
+		plan, err := r.BuildPlan(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if plan.Image != testEngine || plan.ReadyPath != "/health" || plan.ReadinessTimeout != diffusionReadinessTimeout ||
+			plan.ContainerPort != 8000 || plan.HostPort != 18000 || !slices.Equal(plan.GPUIndices, in.GPUIndices) ||
+			strings.Join(plan.Cmd, " ") != "vllm serve org/model --omni --host 0.0.0.0 --port 8000" {
+			t.Fatalf("unexpected Omni plan: %q %v", plan.Image, plan.Cmd)
+		}
+		if len(plan.Env) != 2 || plan.Env["HF_TOKEN"] != "token" || plan.Env["HF_ENDPOINT"] != in.Env["HF_ENDPOINT"] {
+			t.Fatal("expected only mirror credentials")
+		}
+	}
+	for _, cfg := range []map[string]any{
+		{"revision": strings.Repeat("a", 40)}, {"trust_remote_code": true}, {"model_type": "embedding"},
+	} {
+		in.Config = cfg
+		if _, err := r.BuildPlan(in); err == nil {
+			t.Error("accepted unsupported Omni settings")
+		}
+	}
+	in.Config = nil
+	for _, uri := range []string{"s3://bucket/model", "hf://--help", "hf://org/model:tag", "hf://../model"} {
+		in.ArtifactURI = uri
+		if _, err := r.BuildPlan(in); err == nil {
+			t.Errorf("accepted %s", uri)
+		}
+	}
+}
+
 func TestPinnedEngineImages(t *testing.T) {
 	for engine, tag := range map[string]string{
 		"vllm":     "docker.io/vllm/vllm-openai:v0.22.1",
@@ -82,6 +167,7 @@ func TestTritonRequiresSiteRepositoryImage(t *testing.T) {
 func TestRegistry_KnownRecipes(t *testing.T) {
 	t.Setenv("INFERIA_IMAGE_TRITON", testEngine)
 	t.Setenv("INFERIA_IMAGE_INFERIA_DIFFUSION", testEngine)
+	t.Setenv("INFERIA_IMAGE_VLLM_OMNI", testEngine)
 	want := []string{"vllm", "ollama", "vllm-omni", "infinity", "triton", "inferia-diffusion"}
 	for _, name := range want {
 		if _, err := Get(name); err != nil {
@@ -102,6 +188,7 @@ func TestRegistry_UnknownRecipe(t *testing.T) {
 func TestRegistry_Names_Sorted(t *testing.T) {
 	t.Setenv("INFERIA_IMAGE_TRITON", testEngine)
 	t.Setenv("INFERIA_IMAGE_INFERIA_DIFFUSION", testEngine)
+	t.Setenv("INFERIA_IMAGE_VLLM_OMNI", testEngine)
 	names := Names()
 	if len(names) != 6 {
 		t.Fatalf("got %d names", len(names))
@@ -492,6 +579,7 @@ func TestPrepareAllowsZeroGPUsForCpuFriendlyEngines(t *testing.T) {
 func TestPrepareRejectsZeroGPUsForGpuOnlyEngines(t *testing.T) {
 	t.Setenv("INFERIA_IMAGE_TRITON", testEngine)
 	t.Setenv("INFERIA_IMAGE_INFERIA_DIFFUSION", testEngine)
+	t.Setenv("INFERIA_IMAGE_VLLM_OMNI", testEngine)
 	// vllm is GPU-only: must still reject zero GPUIndices.
 	r, err := Get("vllm")
 	if err != nil {
@@ -746,27 +834,26 @@ func TestDiffusionBuildPlan_ReadinessTimeoutGenerous(t *testing.T) {
 }
 
 func TestVLLMCheckpointControlsPrecision(t *testing.T) {
-	for _, recipe := range []string{"vllm", "vllm-omni"} {
-		r, _ := Get(recipe)
-		for _, gpu := range []string{"Tesla T4", "NVIDIA L4", "NVIDIA L40S", "NVIDIA A100", "NVIDIA H100", "NVIDIA H200", "NVIDIA GH200"} {
-			in := BuildInput{
-				DeploymentID: "plain", ArtifactURI: "hf://org/prequantized-AWQ",
-				GPUName: gpu, GPUIndices: []int{0}, HostPort: 19000,
-				Config: map[string]any{"native_max_model_len": float64(2048)},
+	const recipe = "vllm"
+	r, _ := Get(recipe)
+	for _, gpu := range []string{"Tesla T4", "NVIDIA L4", "NVIDIA L40S", "NVIDIA A100", "NVIDIA H100", "NVIDIA H200", "NVIDIA GH200"} {
+		in := BuildInput{
+			DeploymentID: "plain", ArtifactURI: "hf://org/prequantized-AWQ",
+			GPUName: gpu, GPUIndices: []int{0}, HostPort: 19000,
+			Config: map[string]any{"native_max_model_len": float64(2048)},
+		}
+		plan, err := r.BuildPlan(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		args := strings.Join(plan.Cmd, " ")
+		for _, arg := range []string{"--quantization", "--dtype", "--kv-cache-dtype", "--native-max-model-len"} {
+			if strings.Contains(args, arg) {
+				t.Errorf("%s %s: unexpected %s: %s", recipe, gpu, arg, args)
 			}
-			plan, err := r.BuildPlan(in)
-			if err != nil {
-				t.Fatal(err)
-			}
-			args := strings.Join(plan.Cmd, " ")
-			for _, arg := range []string{"--quantization", "--dtype", "--kv-cache-dtype", "--native-max-model-len"} {
-				if strings.Contains(args, arg) {
-					t.Errorf("%s %s: unexpected %s: %s", recipe, gpu, arg, args)
-				}
-			}
-			if !strings.Contains(args, "--max-model-len 2048") || !strings.Contains(args, "--enable-prefix-caching") {
-				t.Error(args)
-			}
+		}
+		if !strings.Contains(args, "--max-model-len 2048") || !strings.Contains(args, "--enable-prefix-caching") {
+			t.Error(args)
 		}
 	}
 }
@@ -811,27 +898,26 @@ func TestVLLMExplicitSettingsSurviveWorkerDispatch(t *testing.T) {
 
 func TestVLLMRevision(t *testing.T) {
 	sha := strings.Repeat("0abc", 10)
-	for _, recipe := range []string{"vllm", "vllm-omni"} {
-		r, _ := Get(recipe)
-		in := BuildInput{DeploymentID: "pinned", ArtifactURI: "hf://org/m", GPUIndices: []int{0}, HostPort: 19000}
-		plan, err := r.BuildPlan(in)
-		if err != nil || strings.Contains(strings.Join(plan.Cmd, " "), "revision") || plan.PinnedModel != "" {
-			t.Fatalf("legacy %s: %v, %v", recipe, plan, err)
+	const recipe = "vllm"
+	r, _ := Get(recipe)
+	in := BuildInput{DeploymentID: "pinned", ArtifactURI: "hf://org/m", GPUIndices: []int{0}, HostPort: 19000}
+	plan, err := r.BuildPlan(in)
+	if err != nil || strings.Contains(strings.Join(plan.Cmd, " "), "revision") || plan.PinnedModel != "" {
+		t.Fatalf("legacy %s: %v, %v", recipe, plan, err)
+	}
+	in.Config = map[string]any{"revision": sha}
+	plan, err = r.BuildPlan(in)
+	if err != nil || plan.PinnedModel != in.ArtifactURI+"@"+sha {
+		t.Fatalf("pinned %s: %v, %v", recipe, plan, err)
+	}
+	for _, flag := range []string{"--revision", "--tokenizer-revision", "--code-revision"} {
+		if strings.Count(strings.Join(plan.Cmd, " "), flag+" "+sha) != 1 {
+			t.Errorf("%s %s missing or repeated: %v", recipe, flag, plan.Cmd)
 		}
-		in.Config = map[string]any{"revision": sha}
-		plan, err = r.BuildPlan(in)
-		if err != nil || plan.PinnedModel != in.ArtifactURI+"@"+sha {
-			t.Fatalf("pinned %s: %v, %v", recipe, plan, err)
-		}
-		for _, flag := range []string{"--revision", "--tokenizer-revision", "--code-revision"} {
-			if strings.Count(strings.Join(plan.Cmd, " "), flag+" "+sha) != 1 {
-				t.Errorf("%s %s missing or repeated: %v", recipe, flag, plan.Cmd)
-			}
-		}
-		in.ArtifactURI = "s3://bucket/model"
-		if _, err := r.BuildPlan(in); err == nil {
-			t.Fatal("accepted a Hugging Face revision for a non-HF model")
-		}
+	}
+	in.ArtifactURI = "s3://bucket/model"
+	if _, err := r.BuildPlan(in); err == nil {
+		t.Fatal("accepted a Hugging Face revision for a non-HF model")
 	}
 }
 

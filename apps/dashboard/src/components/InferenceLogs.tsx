@@ -149,28 +149,29 @@ export default function InferenceLogs({ deploymentId }: InferenceLogsProps) {
                                     <span className="font-mono">{formatMs(log.latency_ms)}</span>
                                 </div>
 
-                                {/* TTFT */}
-                                <div className="hidden md:flex items-center gap-1.5 text-muted-foreground" title="TTFT (Time to First Token)">
-                                    <span className="text-[10px] uppercase tracking-wide">TTFT</span>
-                                    <span className="font-mono">{formatMs(log.ttft_ms)}</span>
-                                </div>
+                                {log.is_streaming && log.ttft_ms != null && (
+                                    <div className="hidden md:flex items-center gap-1.5 text-muted-foreground" title="TTFT (Time to First Token)">
+                                        <span className="text-[10px] uppercase tracking-wide">TTFT</span>
+                                        <span className="font-mono">{formatMs(log.ttft_ms)}</span>
+                                    </div>
+                                )}
+                                {log.total_tokens > 0 && <>
+                                    {/* Full request rate */}
+                                    <div className="hidden lg:flex items-center gap-1.5 text-muted-foreground" title="Full request rate, including the initial wait">
+                                        <Zap className="w-3.5 h-3.5" />
+                                        <span className="font-mono">
+                                            {formatTokensPerSecond(log.tokens_per_second)}
+                                        </span>
+                                    </div>
 
-                                {/* Full request rate */}
-                                <div className="hidden lg:flex items-center gap-1.5 text-muted-foreground" title="Full request rate, including the initial wait">
-                                    <Zap className="w-3.5 h-3.5" />
-                                    <span className="font-mono">
-                                        {formatTokensPerSecond(log.tokens_per_second)}
-                                    </span>
-                                </div>
-
-                                {/* Tokens */}
-                                <div className="flex items-center gap-1.5 text-muted-foreground" title="Token Usage">
-                                    <Hash className="w-3.5 h-3.5" />
-                                    <span className="font-mono text-xs">
-                                        {formatTokenBreakdown(log)}
-                                    </span>
-                                </div>
-
+                                    {/* Tokens */}
+                                    <div className="flex items-center gap-1.5 text-muted-foreground" title="Token Usage">
+                                        <Hash className="w-3.5 h-3.5" />
+                                        <span className="font-mono text-xs">
+                                            {formatTokenBreakdown(log)}
+                                        </span>
+                                    </div>
+                                </>}
                                 {/* Expand Icon */}
                                 {expandedId === log.id ? (
                                     <ChevronUp className="w-4 h-4 text-muted-foreground" />
@@ -198,22 +199,26 @@ export default function InferenceLogs({ deploymentId }: InferenceLogsProps) {
                                     <div className="text-xs text-muted-foreground mb-1">Total Duration</div>
                                     <div className="font-medium">{formatMs(log.latency_ms)}</div>
                                 </div>
-                                <div>
-                                    <div className="text-xs text-muted-foreground mb-1">Time to first token</div>
-                                    <div className="font-medium">{formatMs(log.ttft_ms)}</div>
-                                </div>
-                                <div>
-                                    <div className="text-xs text-muted-foreground mb-1">Full request rate</div>
-                                    <div className="font-medium">
-                                        {formatTokensPerSecond(log.tokens_per_second)}
+                                {log.is_streaming && log.ttft_ms != null && (
+                                    <div>
+                                        <div className="text-xs text-muted-foreground mb-1">Time to first token</div>
+                                        <div className="font-medium">{formatMs(log.ttft_ms)}</div>
                                     </div>
-                                </div>
-                                <div>
-                                    <div className="text-xs text-muted-foreground mb-1">Token Usage</div>
-                                    <div className="font-medium">
-                                        {formatTokenBreakdown(log)}
+                                )}
+                                {log.total_tokens > 0 && <>
+                                    <div>
+                                        <div className="text-xs text-muted-foreground mb-1">Full request rate</div>
+                                        <div className="font-medium">
+                                            {formatTokensPerSecond(log.tokens_per_second)}
+                                        </div>
                                     </div>
-                                </div>
+                                    <div>
+                                        <div className="text-xs text-muted-foreground mb-1">Token Usage</div>
+                                        <div className="font-medium">
+                                            {formatTokenBreakdown(log)}
+                                        </div>
+                                    </div>
+                                </>}
                             </div>
 
                             {/* Applied Policies */}

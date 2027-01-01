@@ -535,23 +535,26 @@ def test_the_operators_proxies_are_always_allowed():
 @pytest.mark.asyncio
 async def test_video_status_checks_its_upstream():
     """The status poll is a GET whose JSON goes back to the caller."""
-    from inference.core.handlers.video import VideoHandler
+    from inference.core.handlers.video import VideoHandler, _result
+    from inference.core.pipeline import Pipeline, RequestContext
 
-    context = {"valid": True, "deployment": {
-        "engine": "inferia-diffusion", "endpoint": "http://2852039166/latest?",
+    context = {"valid": True, "user_id_context": "user", "deployment": {
+        "id": "dep", "engine": "inferia-diffusion", "endpoint": "http://2852039166/latest?",
     }}
     with (
         patch("inference.core.handlers.video.GatewayService.resolve_context",
               AsyncMock(return_value=context)),
-        patch("inference.core.handlers.video.settings") as s,
         patch("inference.core.service.http_client") as hc,
     ):
-        s.envoy_url = None
+        ctx = RequestContext(api_key="sk-x", model="m", body={"model": "m"})
+        await Pipeline.resolve_context(ctx, model_type="video_generation")
+        Pipeline.resolve_provider(ctx)
+        video = await _result(ctx, {"id": "vid", "status": "queued"})
         with pytest.raises(HTTPException) as exc:
-            await VideoHandler.handle_status("sk-x", "vid", "m")
+            await VideoHandler.handle_status("sk-x", video["id"], "m")
 
     assert exc.value.status_code == 502
-    hc.get_client.return_value.get.assert_not_called()
+    hc.get_client.assert_not_called()
 
 
 @pytest.mark.asyncio

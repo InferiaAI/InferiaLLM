@@ -83,24 +83,14 @@ def digest(token: str) -> bytes:
     return hashlib.sha256(token.encode()).digest()
 
 
-async def authorize(key: str) -> UUID:
-    account_id = await pool().fetchval(
-        "SELECT account_id FROM inferia_hosted.accounts WHERE key_digest=$1 AND active",
+async def authorize(key: str) -> tuple[UUID, str]:
+    row = await pool().fetchrow(
+        "SELECT account_id, kind FROM inferia_hosted.accounts WHERE key_digest=$1 AND active",
         digest(key),
     )
-    if account_id is None:
+    if row is None:
         raise HTTPException(401, "Invalid hosted API key")
-    return account_id
-
-
-async def account_kind(account_id: UUID) -> str:
-    kind = await pool().fetchval(
-        "SELECT kind FROM inferia_hosted.accounts WHERE account_id=$1 AND active",
-        account_id,
-    )
-    if kind is None:
-        raise HTTPException(401, "Inactive hosted account")
-    return kind
+    return row["account_id"], row["kind"]
 
 
 def _check_count(value: int) -> None:

@@ -39,6 +39,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 
 from . import deps
+from .repo import manifest_files
 
 router = APIRouter(prefix="/hf", tags=["hf-mirror"])
 
@@ -61,17 +62,6 @@ def _hf_headers() -> dict:
 
 
 _COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
-
-
-def _file_meta(row: dict) -> dict:
-    """``file_meta`` as a dict, whichever way the driver returned it."""
-    fm = row.get("file_meta") or {}
-    if isinstance(fm, str):
-        try:
-            return json.loads(fm)
-        except json.JSONDecodeError:
-            return {}
-    return fm if isinstance(fm, dict) else {}
 
 
 async def _served_locally(repo: str, rev: str) -> dict | None:
@@ -157,7 +147,7 @@ async def head_file(repo: str, rev: str, filename: str) -> Response:
     # the file it already has on disk.
     row = await _served_locally(repo, rev)
     if row is not None:
-        files = _file_meta(row)
+        files = manifest_files(row)
         meta = files.get(filename)
         if meta:
             return Response(
@@ -276,7 +266,7 @@ async def model_revision(repo: str, rev: str) -> Response:
     row = await _served_locally(repo, rev)
     if row is None:
         return await _proxy_api(f"models/{repo}/revision/{rev}")
-    meta = _file_meta(row)
+    meta = manifest_files(row)
     return Response(
         content=json.dumps({
             "id": repo,
@@ -300,7 +290,7 @@ async def model_tree(repo: str, rev: str) -> Response:
     if row is None:
         return await _proxy_api(f"models/{repo}/tree/{rev}")
     entries = []
-    for path, m in sorted(_file_meta(row).items()):
+    for path, m in sorted(manifest_files(row).items()):
         size = int(m.get("size", 0))
         oid = str(m.get("etag", ""))
         entry = {"type": "file", "path": path, "size": size, "oid": oid}

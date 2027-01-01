@@ -11,8 +11,9 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from orchestration.models.model_deployment.vllm_settings import invalid_settings
 from orchestration.messaging.uri_validation import validate_hf_revision
+from orchestration.models.model_deployment.artifacts import ENGINE_PIPELINE_MAP, HF_RECIPES
+from orchestration.models.model_deployment.vllm_settings import invalid_settings
 
 CATALOG_ENV = "INFERIA_DEPLOYMENT_RECIPES_FILE"
 Slug = Annotated[str, Field(pattern=r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")]
@@ -126,10 +127,15 @@ class ApprovedRecipe(BaseModel):
             self.engine != "vllm" and self.pinned_weights
         ):
             raise ValueError("Select a supported runtime for the model source")
+        tasks = ENGINE_PIPELINE_MAP.get(self.engine)
+        if self.source != "endpoint" and tasks and self.model_type not in tasks:
+            raise ValueError("Select a model type supported by this runtime")
+        if self.source != "endpoint" and self.engine in HF_RECIPES and ":" in self.model:
+            raise ValueError("Use a model repository without a tag")
         if self.pinned_weights:
             validate_hf_revision(self.revision)
-            if ":" in self.model:
-                raise ValueError("Use a model repository without a tag")
+            if self.model_type != "inference" and self.settings.enable_prefix_caching:
+                raise ValueError("Prefix caching requires a generative chat recipe")
         elif self.settings.model_dump(exclude_none=True) or self.hf_token_name:
             raise ValueError(
                 "Runtime settings and named tokens require pinned vLLM weights"

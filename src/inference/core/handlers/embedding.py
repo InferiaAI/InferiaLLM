@@ -35,7 +35,8 @@ class EmbeddingHandler:
 
         # Validation
         input_data = body.get("input")
-        if not ctx.model or not input_data:
+        if (not isinstance(ctx.model, str) or not ctx.model.strip()
+                or not isinstance(input_data, (str, list)) or not input_data):
             raise HTTPException(status_code=400, detail="Model and input are required")
 
         # Pipeline

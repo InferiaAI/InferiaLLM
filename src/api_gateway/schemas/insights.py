@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import List, Literal, Optional
+from typing import List, Literal, Optional, get_args
 
 from pydantic import BaseModel, Field
 
@@ -8,7 +8,9 @@ from api_gateway.schemas.common import UTCDateTime
 
 InsightsStatusFilter = Literal["all", "success", "error"]
 InsightsGranularity = Literal["hour", "day"]
-InsightsDeploymentTypeFilter = Literal["all", "inference", "embedding"]
+InsightsDeploymentTypeFilter = Literal[
+    "all", "inference", "embedding", "image_generation", "video_generation", "audio_generation"
+]
 
 
 class InsightsFilterParams(BaseModel):
@@ -173,5 +175,5 @@ class InsightsFiltersResponse(BaseModel):
         default_factory=lambda: ["all", "success", "error"]
     )
     deployment_types: List[InsightsDeploymentTypeFilter] = Field(
-        default_factory=lambda: ["all", "inference", "embedding"]
+        default_factory=lambda: list(get_args(InsightsDeploymentTypeFilter))
     )
