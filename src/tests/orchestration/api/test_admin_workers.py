@@ -8,6 +8,7 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+import yaml
 from fastapi import FastAPI
 
 import httpx as _httpx
@@ -138,6 +139,36 @@ def minted(monkeypatch):
 
 
 class TestMintToken:
+    @pytest.mark.parametrize("same_host", [True, False])
+    def test_network_mode(self, app_and_deps, monkeypatch, same_host):
+        monkeypatch.setenv("APP_PORT", "18000")
+        app, *_ = app_and_deps
+        result = TestClient(app).post(
+            "/v1/admin/workers/tokens",
+            json={"pool_id": POOL_ID, "same_host": same_host},
+            headers={"X-Organization-ID": ORG, "Authorization": "Bearer deployment:create"},
+        )
+        assert result.status_code == 200
+        data = result.json()
+        assert data["same_host"] is same_host
+        compose = yaml.safe_load(data["compose_snippet"])
+        worker = compose["services"]["worker"]
+        env = data["env_snippet"]
+        if same_host:
+            assert "ports" not in worker and "INFERENCE_PORT=" not in env
+            assert worker["networks"] == ["platform"]
+            assert compose["networks"]["platform"] == {
+                "external": True, "name": "${WORKER_NETWORK:-deploy_inferia-net}",
+            }
+            assert "WORKER_NETWORK=deploy_inferia-net\n" in env
+            assert "CONTROL_PLANE_URL=http://inferia-app:18000/api\n" in env
+            assert "WORKER_ADVERTISE_URL=http://inferia-worker:8080\n" in env
+        else:
+            assert "networks" not in compose and "WORKER_NETWORK=" not in env
+            assert worker["ports"] == ["${INFERENCE_PORT}:8080"]
+            assert "INFERENCE_PORT=8080\n" in env
+            assert "CONTROL_PLANE_URL=https://control.example.com/api\n" in env
+
     @pytest.mark.parametrize("repo, policy", [
         ("inferia-worker", "never"),
         ("registry.example.com/team/worker", "missing"),

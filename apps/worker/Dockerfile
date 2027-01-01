@@ -17,7 +17,10 @@ ARG TARGETARCH=amd64
 RUN sh package.sh "$TARGETARCH" /out
 
 # ----- runtime -----
-FROM gcr.io/distroless/static-debian12:latest@sha256:d75cdd72874d4790092fcb1b058493ecf6bb5bf2b2b897045b00ff01d91843f2
+# The NVIDIA runtime injects a dynamically linked nvidia-smi and driver
+# libraries. The Go worker itself is static. Model containers run CUDA.
+FROM gcr.io/distroless/cc-debian13:latest@sha256:d3060f1f46d2e4b2e11b5dfc1244df4402ec9f3e3cc2ecca5eae6bd1ee76890a
+ENV NVIDIA_DRIVER_CAPABILITIES=utility
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 
 # The worker needs:

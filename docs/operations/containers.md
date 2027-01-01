@@ -11,7 +11,11 @@ docker compose config --services
 ./setup.sh --build
 ```
 
-Save the generated administrator password securely and rotate it after first login. Protect `.env`, the model cache and any state volumes. Restrict access to the published app port and put TLS and access controls on the public ingress. If you use `--env-file PATH`, keep passing it to setup. For direct Compose commands set `INFERIA_ENV_FILE` to the same absolute path and pass `--env-file "$INFERIA_ENV_FILE"`. A plain `docker compose config` may print secrets.
+Read `SUPERADMIN_PASSWORD` privately from the generated environment file, save it securely and rotate it after first login. Protect `.env`, the model cache and any state volumes. Restrict access to the published app port and put TLS and access controls on the public ingress. If you use `--env-file PATH`, keep passing it to setup. For direct Compose commands set `INFERIA_ENV_FILE` to the same absolute path and pass `--env-file "$INFERIA_ENV_FILE"`. A plain `docker compose config` may print secrets.
+
+For an ordinary upgrade, run `./setup.sh --build` with the existing file. Use `--force` only when regenerating settings. It rotates the session signing key and internal API key, so users must sign in again and services must restart together. It keeps database credentials, worker identities, compute providers, enabled plugins and custom settings. Explicit setup options replace their corresponding settings. A new public URL updates addresses previously derived from the old origin. Review any custom addresses separately.
+
+Keep one assignment per line. Setup preserves existing quoting and stops before replacing a file it cannot safely read. Changing bootstrap credentials does not reset an existing user’s password.
 
 ## Publish only the ports you need
 

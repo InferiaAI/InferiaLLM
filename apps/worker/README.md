@@ -10,12 +10,17 @@ Before requesting a registration token, build the worker on the GPU host from th
 
 ```sh
 docker build -t inferia-worker:local apps/worker
+docker run --rm --network none --gpus all inferia-worker:local check-gpu
 ```
+
+Compare the name, count and memory of the cards with the host inventory. This check needs no registration token, network or Docker socket. If it fails, verify `nvidia-smi` on the host and the [NVIDIA runtime](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/docker-specialized.html) before enrolling. A device count alone cannot size a model. Skip this check on CPU-only hosts.
 
 The default Compose bundle uses this local image and disables pulling it. If you manage several hosts, you can [publish a worker image](#publish-a-worker-image) instead.
 
-1. In **Compute Pools**, open a worker pool and choose **Workers → Add worker**. Generate a token for one host and save the supplied `.env` and `compose.yaml` together in a private directory on that host. The `inferiallm worker compose` command can also generate this directory.
-2. Set a unique `NODE_NAME`. Check that the worker can reach `CONTROL_PLANE_URL` (typically `https://control.example.com/api`) and that the control plane can reach `WORKER_ADVERTISE_URL` on the published inference port. Keep the pool's generated `INFERENCE_TOKEN` private.
+1. In **Compute pools**, open a worker pool and choose **Workers → Add worker**. If the platform runs on this GPU host with Docker Compose, select **This GPU host also runs InferiaLLM with Docker Compose**. Generate a token and save `.env` and `compose.yaml` together in a separate private directory on that host. Keep the pool's generated `INFERENCE_TOKEN` private.
+2. Set a unique `NODE_NAME` and check the connection.
+   - **Same Docker host** — Run `docker network ls` and confirm `WORKER_NETWORK` matches the platform network (normally `deploy_inferia-net`). The generated files use `http://inferia-app:8000/api` with your configured app port and `http://inferia-worker:8080` inside that network. The worker publishes no host port. This leaves the platform's local port 8080 free for orchestration.
+   - **Separate host** — Set `CONTROL_PLANE_URL` to a gateway address reachable from the worker (typically `https://control.example.com/api`). Set `WORKER_ADVERTISE_URL` to the address reachable from the gateway on `INFERENCE_PORT` (default 8080). Allow access only from trusted networks.
 3. From the directory containing the generated files, run
 
    ```sh
@@ -28,6 +33,8 @@ The default Compose bundle uses this local image and disables pulling it. If you
 4. Confirm the host is connected and its GPU count is correct in **Workers**. A worker built from this checkout returns HTTP 200 at `/healthz` while the process is running. Its `/readyz` endpoint returns HTTP 503 until the control plane acknowledges the current connection, HTTP 200 while connected, and HTTP 503 during reconnection. Check model readiness separately for each deployment.
 
 The worker exchanges the single-use token for a credential stored in the `worker-state` volume. Keep that volume across restarts. A new host or an empty volume requires a fresh bootstrap token. Never share a worker volume across hosts.
+
+For command-line setup, use `inferiallm worker compose --pool-id "$POOL_ID" --node-name gpu-1 --same-host` on the platform's Docker host. Set `INTERNAL_API_KEY` and `INFERIA_ORG_ID` in the operator environment. For a separate host, replace `--same-host` with `--advertise-url http://gpu-1.internal:8080` and check both addresses before starting. The command writes `.env` and `docker-compose.yml` in `./inferia-worker-deploy`.
 
 ## What survives a restart
 
@@ -73,7 +80,7 @@ Generated bundles use the full image reference in the **worker** environment. An
 
 ## Manual setup
 
-Pair the bundled [Compose file](docker-compose.yml) with an `.env` based on [.env.sample](.env.sample). To use a registry with this file, set the full image reference and `INFERIA_WORKER_PULL_POLICY=missing`. The bundled example uses a standalone bridge by default. If the control plane is on the same Docker host, set `WORKER_NETWORK` to its existing Docker network name. On that network, use `http://inferia-app:8000/api` and `http://inferia-worker:8080` for the two addresses. For a remote control plane, use routable hostnames.
+The bundled [Compose file](docker-compose.yml) and [.env.sample](.env.sample) target a separate GPU host. To use a registry, set the full image reference and `INFERIA_WORKER_PULL_POLICY=missing`. If the platform shares the host, use [the generated same-host files](#connect-a-gpu-host) to avoid publishing a conflicting port.
 
 ## Model recipes
 

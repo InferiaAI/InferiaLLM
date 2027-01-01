@@ -109,6 +109,18 @@ jobs:
           context: ${{ matrix.context }}
           file: ${{ matrix.file }}
           build-args: ${{ matrix.args }}
+      - name: Verify the worker can run a dynamically linked GPU probe
+        if: matrix.name == 'worker'
+        run: |
+          # The toolkit mounts a host binary. Exercise this boundary without
+          # granting the CI worker a GPU, Docker socket or registration token.
+          cc -x c -o "$RUNNER_TEMP/nvidia-smi" - <<'C'
+          #include <stdio.h>
+          int main(void) { puts("Test GPU, 8192, 4, 0"); return 0; }
+          C
+          docker run --rm --network none \
+            -v "$RUNNER_TEMP/nvidia-smi:/usr/bin/nvidia-smi:ro" inferia-local:checked check-gpu \
+            | grep -Fx "GPU 0  Test GPU  8192 MiB"
       - name: Exercise dashboard configuration under the runtime user
         if: matrix.name != 'worker'
         run: |

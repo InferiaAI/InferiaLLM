@@ -22,6 +22,21 @@ afterEach(() => {
 });
 
 describe("worker setup", () => {
+  it("only offers private network setup when the controller confirms same-host mode", async () => {
+    vi.mocked(mintBootstrapToken)
+      .mockResolvedValueOnce(issued)
+      .mockResolvedValueOnce({ ...issued, same_host: true });
+    render(<AddWorkerModal poolId="pool-1" onClose={vi.fn()} />);
+    fireEvent.click(screen.getByLabelText(/also runs InferiaLLM/));
+    fireEvent.click(screen.getByText("Generate token"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Incomplete setup files");
+    expect(screen.queryByLabelText("Download .env")).toBeNull();
+    fireEvent.click(screen.getByText("Generate token"));
+    expect(await screen.findByText("WORKER_NETWORK")).toBeInTheDocument();
+    expect(screen.queryByText("INFERENCE_PORT")).toBeNull();
+    expect(mintBootstrapToken).toHaveBeenCalledWith({ pool_id: "pool-1", ttl_hours: 1, same_host: true });
+  });
+
   it("explains the local worker build, host addresses, validation and connection check", async () => {
     vi.mocked(mintBootstrapToken).mockResolvedValueOnce({ ...issued, worker_image: "inferia-worker:local" });
     const close = vi.fn();
@@ -29,6 +44,7 @@ describe("worker setup", () => {
     expect(screen.getByText("nvidia-smi -L")).toBeInTheDocument();
     fireEvent.click(screen.getByText("Generate token"));
     expect(await screen.findByText("docker build -t inferia-worker:local apps/worker")).toBeInTheDocument();
+    expect(screen.getByText("docker run --rm --network none --gpus all inferia-worker:local check-gpu")).toBeInTheDocument();
     expect(screen.getByText("WORKER_ADVERTISE_URL")).toBeInTheDocument();
     expect(screen.getByText("CONTROL_PLANE_URL")).toBeInTheDocument();
     expect(screen.getByText(/docker compose config --quiet/)).toBeInTheDocument();

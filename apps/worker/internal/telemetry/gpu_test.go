@@ -10,6 +10,23 @@ import (
 
 func emptyDevs() ([]string, error) { return nil, nil }
 
+func TestCheckGPUsRequiresEveryCard(t *testing.T) {
+	const valid = "NVIDIA A100, 81920, 42, [N/A]\n"
+	for _, out := range []string{"", valid + "partial", ", 100, 1, 2", valid + "NVIDIA, 0, 0, 0", "A, 10, 11, 3"} {
+		if _, err := checkGPUs(func() (string, error) { return out, nil }); err == nil {
+			t.Fatalf("accepted incomplete inventory %q", out)
+		}
+	}
+	driver := errors.New("driver offline")
+	if _, err := checkGPUs(func() (string, error) { return "", driver }); !errors.Is(err, driver) {
+		t.Fatalf("driver failure was lost: %v", err)
+	}
+	gpus, err := checkGPUs(func() (string, error) { return valid + valid, nil })
+	if err != nil || len(gpus) != 2 || gpus[1].MemoryTotalMiB != 81920 {
+		t.Fatalf("unexpected inventory: %#v %v", gpus, err)
+	}
+}
+
 func devsWith(names ...string) devLister {
 	return func() ([]string, error) { return names, nil }
 }

@@ -21,7 +21,7 @@ Paths in this table are relative to **`/api/v1`**. Reads require `deployment:lis
 | `POST /deployment/createpool` | Register a pool and save the returned `pool_id`. Creation records metadata. Provisioning happens at deployment time. |
 | `GET /deployment/listPools/{owner_id}` | Pass the active organization ID. Search with `q` and page through `pools` using `limit`, `offset` and the returned `total`. |
 | `GET /deployment/pool/{pool_id}` | Check provider, lifecycle, GPU constraints and node cap. |
-| `POST /admin/workers/tokens` | For [worker pools](../../apps/worker/README.md), send `pool_id` and optionally `ttl_hours` from 1 to 24. Treat the full response as secret. |
+| `POST /admin/workers/tokens` | For [worker pools](../../apps/worker/README.md), send `pool_id` and optionally `ttl_hours` from 1 to 24. Set `same_host: true` only when the worker shares the platform's Docker Compose host. This joins the private network without publishing a worker port. Treat the full response as secret. |
 | `GET /admin/workers/pool/{pool_id}` | Check connected workers and available capacity. |
 
 ## Deploy and verify
