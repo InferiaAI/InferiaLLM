@@ -8,15 +8,15 @@ import threading
 from scripts.smoke.multi_model import chat, deploy, silence
 from scripts.smoke.simulator import api
 
-# Protocol fixtures. Four silent black frames let clients decode a real MP4
+# Color bars and four silent black frames let clients decode actual files
 # without adding model weights or FFmpeg to the test environment.
-PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+PNG = base64.b64encode(Path(__file__).with_name("bars.png").read_bytes()).decode()
 MP4 = base64.b64encode(Path(__file__).with_name("black.mp4").read_bytes()).decode()
 SERVICES = {
     "embedding": ("embedding", "openai", {"max_characters": 128}),
     "speech": ("audio_generation", "speaches", {"max_characters": 128, "voice": "alloy"}),
     "transcription": ("audio_generation", "speaches", {"seconds": 10}),
-    "image": ("image_generation", "openai", {"max_characters": 128, "size": "512x512"}),
+    "image": ("image_generation", "openai", {"max_characters": 128, "size": "1024x1024"}),
     "video": ("video_generation", "inferia-diffusion", {"max_characters": 128, "size": "1280x720", "seconds": 4}),
 }
 
@@ -37,22 +37,27 @@ class Fixture(BaseHTTPRequestHandler):
     def do_POST(self):
         self.connection.settimeout(3)
         size = int(self.headers.get("Content-Length", 0))
-        if not 0 < size <= 16384:
+        if not 0 < size <= 25 * 1024 * 1024:
             return self.send_error(413)
         body = self.rfile.read(size)
-        if self.path == "/v1/audio/transcriptions" and silence() in body:
-            return self.reply({"text": "Audio check"})
-        data = json.loads(body)
+        if self.path == "/v1/audio/transcriptions":
+            if b'name="file"' in body and b"lab-transcription" in body:
+                return self.reply({"text": "Audio check"})
+            return self.send_error(400)
+        try:
+            data = json.loads(body)
+        except ValueError:
+            return self.send_error(400)
         if self.path == "/v1/chat/completions" and data["messages"][0]["content"] == attachments():
             return self.reply({
                 "model": data["model"], "choices": [{"message": {"role": "assistant", "content": "Received"}}],
                 "usage": {"prompt_tokens": 12, "completion_tokens": 1, "total_tokens": 13},
             })
-        if self.path == "/v1/audio/speech" and data.get("voice") == "alloy" and data.get("input") == "Audio check":
+        if self.path == "/v1/audio/speech" and data.get("voice") == "alloy" and data.get("input"):
             return self.reply(silence())
         if self.path == "/v1/embeddings" and data.get("input"):
             return self.reply({"data": [{"embedding": [0.25, 0.5]}]})
-        if self.path == "/v1/images/generations" and data.get("size") == "512x512":
+        if self.path == "/v1/images/generations" and data.get("size") and data.get("prompt"):
             return self.reply({"data": [{"b64_json": PNG}]})
         if self.path == "/generate/v1/videos/generations" and str(data.get("seconds")) == "4":
             return self.reply({"status": "queued", "id": "test-clip"})
@@ -118,7 +123,7 @@ def check_services(client, origin, customer, partner):
                 options = {"data": {"model": model}, "files": {"file": ("test.wav", silence(), "audio/wav")}}
             else:
                 field = "prompt" if task in ("image", "video") else "input"
-                options = {"json": {"model": model, field: "Audio check"}}
+                options = {"json": {"model": model, field: "A red sailboat" if field == "prompt" else "Hello"}}
             route = "/hosted" + service["path"]
             auth = {**headers, "Idempotency-Key": model}
             result = client.post(route, headers=auth, **options)
