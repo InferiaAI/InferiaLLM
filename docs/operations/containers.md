@@ -11,7 +11,7 @@ For a worker fleet or an existing model server, use the published Linux amd64 im
 ```bash
 image=ghcr.io/inferiaai/inferiallm@sha256:CONSOLE_DIGEST
 ./setup.sh --yes --public-url https://inference.example.com --image "$image" \
-  --worker-image ghcr.io/inferiaai/inferiallm-worker --worker-image-tag 0.2.1
+  --worker-image ghcr.io/inferiaai/inferiallm-worker --worker-image-tag 0.2.2
 docker compose config --images
 curl --fail --show-error -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/readyz
 ```

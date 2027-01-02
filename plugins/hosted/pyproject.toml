@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "inferia-hosted"
-version = "0.2.1"
+version = "0.2.2"
 license = "Apache-2.0"
 description = "Optional hosted inference accounts, distribution and prepaid usage for InferiaLLM"
 requires-python = ">=3.11,<3.16"
-dependencies = ["inferiallm==0.2.1", "asyncpg>=0.32.0", "bcrypt>=4", "httpx>=0.27", "pydantic[email]>=2.14.4", "PyYAML>=6"]
+dependencies = ["inferiallm==0.2.2", "asyncpg>=0.32.0", "bcrypt>=4", "httpx>=0.27", "pydantic[email]>=2.14.4", "PyYAML>=6"]
 
 [project.entry-points."inferia.extensions"]
 hosted = "inferia_hosted:HostedExtension"
