@@ -9,7 +9,7 @@ Use a private Linux x86-64 or ARM64 host. You need Git, the GitHub CLI, Docker, 
 Download a matching checkout and [release](https://github.com/InferiaAI/InferiaLLM/releases) into a new directory. Check every file before running the test.
 
 ```sh
-git clone --depth 1 --branch v0.2.1 https://github.com/InferiaAI/InferiaLLM.git
+git clone --depth 1 --branch v0.2.2 https://github.com/InferiaAI/InferiaLLM.git
 cd InferiaLLM
 gh release download "$(git describe --tags --exact-match)" --dir downloads
 (cd downloads && shasum -a 256 -c SHA256SUMS) &&
@@ -53,6 +53,19 @@ uv run --no-sync bash deploy/k8s/lab/smoke.sh --seconds 180 --rps 80 --crash
 This also stops one simulator process without a drain. A stream already generating text can break. The drill allows up to 1% interrupted requests per client only around the stop. It reports every interruption, checks partial token estimates separately and requires the process to restart. It then stops Prometheus and checks that all four copies stay ready for 45 seconds after the autoscaler detects missing data. Scaling down may resume once monitoring returns.
 
 Use a multiple of four for `--rps`. At 80 requests per second, eight clients send 10 requests per second each to four gateways. A `scheduler_lag` or `client_capacity` error means the generator missed a scheduled start. An HTTP 429 means the service refused a request. Both fail the test. A rate too low to trigger scaling also fails. Keep these results separate from GPU sizing, host or zone loss, and high availability tests of your own gateway, router and databases.
+
+### Reference results
+
+On 2 January 2027 we tested [the changes in #506](https://github.com/InferiaAI/InferiaLLM/pull/506) on one host with four simulated GPU workers. The simulator echoes text. No model weights were loaded. Use these results to check the test procedure and [benchmark real hardware separately](load-testing.md).
+
+| Exercise | Observed behavior |
+| --- | --- |
+| Drain one worker | At 80 requests per second for 150 seconds, all 12,000 streams completed. |
+| Stop a serving process | At the same rate over 180 seconds, 14,398 of 14,400 streams completed. One request returned 502 before text and one stream broke after it started. The simulator was ready again after 14.2 seconds. |
+| Scale with demand | Ready copies rose from two to four and returned to two after load subsided. A fifth GPU exceeded the quota. |
+| Check the llm-d route separately | Across 96 requests per group, unique prompts reused no tokens. Follow-ups reused 6,144 of 6,912 input tokens (88.9%). Median time to first text was 57.60 ms for unique prompts and 25.02 ms for follow-ups. |
+
+At 120 requests per second the load generator missed scheduled starts. That run cannot establish the service's throughput limit.
 
 ## Run from source
 

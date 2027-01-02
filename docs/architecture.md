@@ -1,8 +1,12 @@
 # How InferiaLLM works
 
-Imagine a data center offering a chat model called `support-chat`. An operator decides which GPUs may run it, which model version to use and who can call it. Applications keep using the same name as the number of model copies changes.
+A data center can serve `support-chat` on four GPUs in the morning and 24 at peak demand. Applications keep the same API key, URL and model name as the number of copies changes.
 
-![The controller starts model copies on Linux workers or Kubernetes. The gateway sends client requests to ready copies or an existing endpoint.](inference.svg)
+Read from the top to follow a request. The dashed arrows show how operators manage the models separately. Closing the dashboard leaves the gateway running.
+
+![The gateway checks access, limits traffic, routes to a worker, Kubernetes or an existing endpoint and streams the answer. Private controls manage deployments.](inference.svg)
+
+The [32-GPU example](operations/fleet.md) illustrates a scaling policy. With 80 active or waiting requests and a target of eight per copy, the cluster asks for ten copies. At one GPU each, that leaves 14 more within the quota and eight outside it.
 
 ## What runs where?
 
@@ -54,7 +58,7 @@ An existing OpenAI-compatible router, including an independently operated AIBrix
 
 ## What happens when traffic grows?
 
-In the [32-GPU example](operations/fleet.md), four copies stay warm. With a target of eight active or waiting requests per copy, 80 requests suggest ten copies. The maximum is 24. Available GPUs, storage and startup time determine when new copies can actually respond. Increasing the model count never rents more servers by itself.
+The example keeps four copies warm and caps the deployment at 24. Available GPUs, storage and startup time determine when new copies can actually respond. Increasing the model count never rents more servers by itself.
 
 The cluster example uses three projects that have reached the Cloud Native Computing Foundation’s graduated level. [Prometheus](https://www.cncf.io/projects/prometheus/) collects load and timing measurements. [KEDA](https://www.cncf.io/projects/keda/) uses those signals to adjust the desired copy count. [Kubernetes](https://www.cncf.io/projects/kubernetes/) places the copies on eligible hosts. An optional [Envoy](https://www.cncf.io/projects/envoy/) proxy can balance worker traffic. Install only the components required by your [routing choice](operations/gateway-routing.md#choose-a-route).
 

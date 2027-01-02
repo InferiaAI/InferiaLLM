@@ -1,67 +1,117 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="396" viewBox="0 0 1120 396" role="img" aria-labelledby="title desc">
-  <title id="title">How a model goes live and serves requests</title>
-  <desc id="desc">Administrators use the controller to launch a recipe on Linux workers or Kubernetes. Clients call the gateway. It sends requests directly to a ready model or to a connected service and streams replies back.</desc>
-  <style>
-    text { font-family: Arial, Helvetica, sans-serif; font-size: 20px; fill: #404040 }
-    .label { font-size: 16px; font-weight: bold; letter-spacing: 2px; fill: #555 }
-    .heading { font-size: 24px; font-weight: bold; fill: #111 }
-    .light { fill: white }
-    .line { fill: none; stroke: #171717; stroke-width: 2 }
-    .box { fill: white; stroke: #171717; stroke-width: 2 }
-  </style>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 856" width="1120" height="856" role="img" aria-labelledby="title desc">
+  <title id="title">How a request reaches a model through InferiaLLM</title>
+  <desc id="desc">Apps, customers and distributors use one gateway. It checks access, limits concurrent requests, routes to the selected model and streams tokens back while measuring usage. Operators manage Linux workers, Kubernetes deployments or existing endpoints separately. In the example cluster, 80 requests at a target of eight per model copy call for ten GPUs out of 32.</desc>
   <defs>
-    <pattern id="grid" width="16" height="16" patternUnits="userSpaceOnUse">
-      <circle cx="8" cy="8" r="1" fill="#ddd"/>
-    </pattern>
-    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M0 0 10 5 0 10Z" fill="#171717"/>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+      <path d="M0 0 10 5 0 10z" fill="#171717"/>
     </marker>
-  </defs>
-  <rect width="1120" height="396" fill="#fafafa"/>
-  <rect x="1" y="1" width="1118" height="394" fill="url(#grid)" stroke="#ddd"/>
-  <text class="label" x="32" y="42">WHO USES IT</text>
-  <text class="label" x="372" y="42">INFERIALLM</text>
-  <text class="label" x="774" y="42">WHERE MODELS RUN</text>
-  <rect class="box" x="32" y="66" width="272" height="132"/>
-  <rect class="box" x="32" y="232" width="272" height="132"/>
-  <rect x="372" y="66" width="334" height="132" fill="#131313"/>
-  <rect x="372" y="232" width="334" height="132" fill="#131313"/>
-  <rect class="box" x="774" y="66" width="314" height="194"/>
-  <rect class="box" x="774" y="288" width="314" height="76"/>
-  <g class="line" marker-end="url(#arrow)">
-    <path d="M305 132H368"/>
-    <path d="M706 132H770"/>
-    <path d="M305 282H368"/>
-    <path d="M372 314H308"/>
-    <path d="M706 282H740V232H770"/>
-    <path d="M740 282V326H770"/>
-  </g>
-  <circle cx="740" cy="282" r="4" fill="#161616"/>
-  <g transform="translate(54,0)">
-    <text class="heading" y="109">Operator</text>
-    <text y="143">Connect GPUs and</text>
-    <text y="170">approve a recipe</text>
-    <text class="heading" y="275">API clients</text>
-    <text y="309">Internal apps, customers</text>
-    <text y="336">and distributors</text>
-  </g>
-  <g transform="translate(396,0)">
-    <text class="heading light" y="109">Deployment controller</text>
-    <text class="light" y="143">Starts model copies and</text>
-    <text class="light" y="170">checks when they are ready</text>
-    <text class="heading light" y="275">Inference gateway</text>
-    <text class="light" y="309">Checks access, routes calls</text>
-    <text class="light" y="336">and streams replies</text>
-  </g>
-  <g transform="translate(796,0)">
-    <text class="heading" y="109">Your GPU servers</text>
-    <g class="line">
-      <path d="M0 131H35V147H0ZM0 155H35V171H0ZM5 139H16M5 163H16M26 139H30M26 163H30"/>
+    <pattern id="dots" width="16" height="16" patternUnits="userSpaceOnUse"><circle cx="8" cy="8" r="1" fill="#ddd"/></pattern>
+    <g id="chip">
+      <path d="M0 0h28v22H0zM6 5h16v12H6zM5 -4v4m6-4v4m6-4v4m6-4v4M5 22v4m6-4v4m6-4v4m6-4v4"/>
     </g>
-    <text x="50" y="147">Linux workers or</text>
-    <text x="50" y="173">Kubernetes</text>
-    <path d="M-21 204H291" stroke="#bbb"/>
-    <text y="239">Ready model copies</text>
-    <text class="heading" y="334">Existing endpoint</text>
+    <path id="four" d="M0 0h15v19H0zM20 0h15v19H20zM40 0h15v19H40zM60 0h15v19H60z"/>
+  </defs>
+  <style>
+    text {font:20px Arial,Helvetica,sans-serif;fill:#171717}
+    .heading {font-weight:700;font-size:25px}
+    .tag {font-weight:700;font-size:16px;letter-spacing:1.5px}
+    .body {fill:#484848}
+    .stage {font-weight:700;font-size:23px;fill:#fff}
+    .detail {fill:#e3e3e3}
+    .mono {font:19px 'Courier New',monospace}
+    .box {stroke:#191919;stroke-width:2;fill:white}
+    .icon,.line,.control {fill:none;stroke:#171717;stroke-width:2.5}
+    .line,.control {marker-end:url(#arrow)}
+    .control {stroke-dasharray:6 5}
+  </style>
+  <path fill="#fafafa" stroke="#ccc" d="M1 1h1118v854H1z"/>
+  <path fill="url(#dots)" d="M2 2h1116v852H2z"/>
+
+  <!-- Entry points. The hosted plugin supplies both paid channels. -->
+  <path class="box" d="M24 24h1072v87H24z"/>
+  <path stroke="#ccc" d="M360 39v57M732 39v57"/>
+  <g class="icon">
+    <path d="M52 51h43v33H52zm0 9h43M58 56h3m4 0h3m-4 10-5 5 5 5m7 0h13"/>
+    <circle cx="402" cy="59" r="10"/><path d="M384 85v-4a18 12 0 0 1 36 0v4zm34-34a9 9 0 0 1 0 16m6 5q9 2 9 13h-7"/>
+    <path d="M757 58h44l-9-9m9 9-9 9m9 10h-44l9-9m-9 9 9 9"/>
   </g>
+  <text x="114" y="62" class="heading">Private apps</text>
+  <text x="114" y="88" class="mono">/inf/v1</text>
+  <text x="451" y="62" class="heading">Customer portal</text>
+  <text x="451" y="88" class="body">Sign up and get a key</text>
+  <text x="821" y="62" class="heading">Distributors</text>
+  <text x="821" y="88" class="body">Partner keys and pricing</text>
+  <path class="line" d="M540 112v49"/><path class="line" d="M580 163v-49"/>
+  <text x="520" y="144" text-anchor="end">Request + model name</text>
+  <text x="600" y="144">Streamed answer</text>
+
+  <!-- One serving path. Operators configure it separately below. -->
+  <path fill="#151515" d="M24 163h1072v223H24z"/>
+  <text x="49" y="205" style="font-size:30px;font-weight:bold;fill:white">InferiaLLM gateway</text>
+  <text x="1071" y="203" text-anchor="end" class="detail">OpenAI-compatible API</text>
+  <path stroke="#575757" d="M49 225h1022M294 248v115M560 248v115M826 248v115"/>
+  <g fill="none" stroke="#fff" stroke-width="2.5">
+    <circle cx="60" cy="260" r="10"/><path d="M70 260h24m-5 0v8m-8-8v6"/>
+    <path d="M320 247h9v26h-9zm16 0h9v26h-9zm16 0h9v26h-9z"/>
+    <path d="M585 260h14l11-11h16m-7-6 7 6-7 6m-20 5 11 11h16m-7-6 7 6-7 6"/>
+    <path d="M850 260h7l6-11 7 22 6-29 7 24 5-6h8"/>
+    <path stroke="#999" d="M238 260h29l-7-7m7 7-7 7m244-7h29l-7-7m7 7-7 7m244-7h29l-7-7m7 7-7 7"/>
+  </g>
+  <text x="49" y="303" class="stage">Check access</text>
+  <text x="49" y="332" class="detail">Verify the key and</text>
+  <text x="49" y="357" class="detail">model permissions.</text>
+  <text x="319" y="303" class="stage">Limit traffic</text>
+  <text x="319" y="332" class="detail">Queue short bursts.</text>
+  <text x="319" y="357" class="detail">Reject overflow (429).</text>
+  <text x="585" y="303" class="stage">Route the request</text>
+  <text x="585" y="332" class="detail">Match the model name</text>
+  <text x="585" y="357" class="detail">to a ready endpoint.</text>
+  <text x="851" y="303" class="stage">Stream the reply</text>
+  <text x="851" y="332" class="detail">Track first token time,</text>
+  <text x="851" y="357" class="detail">tokens/s and usage.</text>
+
+  <path class="line" d="M560 386v45"/><path class="line" d="M560 408H195v23"/>
+  <path class="line" d="M560 408h365v23"/>
+  <path class="box" d="M24 434h342v136H24zM389 434h342v136H389zM754 434h342v136H754z"/>
+  <g class="icon">
+    <path d="M47 453h40v13H47zm0 18h40v13H47zm5-12h15m9 0h5m-29 18h15m9 0h5"/>
+    <use href="#chip" x="418" y="458"/>
+    <path d="M791 454l-14 15 14 15m12-30 14 15-14 15m-10 1 8-32"/>
+  </g>
+  <text x="103" y="477" class="heading">Linux workers</text>
+  <text x="47" y="516" class="body">One worker per server.</text>
+  <text x="47" y="543" class="body">Optional prefix routing.</text>
+  <text x="463" y="477" class="heading">Kubernetes</text>
+  <text x="412" y="516" class="body">Scale copies with KEDA.</text>
+  <text x="412" y="543" class="body">Optional llm-d cache routing.</text>
+  <text x="834" y="477" class="heading">Existing endpoint</text>
+  <text x="777" y="516" class="body">Keep your model server.</text>
+  <text x="777" y="543" class="body">It selects the serving copy.</text>
+
+  <path class="control" d="M195 608v-35"/><path class="control" d="M560 608v-35"/><path class="control" d="M925 608v-35"/>
+  <path class="box" d="M24 608h1072v70H24z"/>
+  <text x="47" y="651" class="stage" style="fill:#171717">Private controls</text>
+  <path stroke="#bbb" d="M271 622v42"/>
+  <text x="295" y="650">Connect GPUs</text>
+  <path class="line" d="M454 643h28"/>
+  <text x="505" y="650">Approve a recipe</text>
+  <path class="line" d="M685 643h28"/>
+  <text x="737" y="650">Deploy or register an endpoint</text>
+
+  <!-- Example assumes one GPU per copy. Each group represents one host. -->
+  <path fill="#ededed" d="M24 700h1072v132H24z"/>
+  <text x="47" y="735" class="tag">EXAMPLE  /  8 SERVERS WITH 4 GPUs EACH</text>
+  <text x="47" y="775" class="heading">80 requests ÷ 8 per copy = 10 copies</text>
+  <text x="47" y="806" class="body">One GPU per copy. Scale between 4 and 24.</text>
+  <g transform="translate(627 724)" stroke="#171717" stroke-width="1.5" fill="white">
+    <use href="#four" fill="#171717"/><use href="#four" x="104" fill="#171717"/>
+    <use href="#four" x="208"/><path fill="#171717" d="M208 0h15v19h-15zM228 0h15v19h-15z"/>
+    <use href="#four" x="312"/>
+    <use href="#four" y="31"/><use href="#four" x="104" y="31"/>
+    <use href="#four" x="208" y="31" fill="#bcbcbc" stroke="#bcbcbc"/>
+    <use href="#four" x="312" y="31" fill="#bcbcbc" stroke="#bcbcbc"/>
+  </g>
+  <path fill="#171717" d="M627 792h15v15h-15z"/><text x="651" y="807">10 in use</text>
+  <path fill="#fff" stroke="#171717" stroke-width="1.5" d="M764 792h15v15h-15z"/><text x="788" y="807">14 free</text>
+  <path fill="#bcbcbc" d="M879 792h15v15h-15z"/><text x="903" y="807">8 outside quota</text>
 </svg>
