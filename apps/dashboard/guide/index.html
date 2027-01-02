@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>InferiaLLM operator guide</title>
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+:root{--rule:#dedede;--muted:#5b5b5b}
+body{margin:0;color:#161616;background:white;font:16px/1.6 system-ui,sans-serif}
+header{display:flex;align-items:center;gap:22px;padding:0 28px;height:72px;border-bottom:1px solid var(--rule)}
+header span{color:var(--muted);margin-left:auto;font:13px monospace}
+header img{display:block;width:155px}
+main{display:grid;grid-template-columns:300px minmax(0,1fr)}
+nav{padding:22px;border-right:1px solid var(--rule);height:calc(100vh - 72px);overflow:auto;position:sticky;top:0}
+.search{background:white;position:sticky;top:-22px;padding:22px 0 12px;margin-top:-22px}
+input{font:inherit;appearance:none;width:100%;border:1px solid #888;padding:10px;border-radius:0}
+nav h2{font-size:12px;letter-spacing:.08em;color:var(--muted);text-transform:uppercase;margin:20px 0 6px}
+input:focus-visible{outline:2px solid #161616;outline-offset:1px}
+nav a{display:block;font-size:14px;line-height:1.35;padding:8px 10px;text-decoration:none}
+nav a:hover{background:#eee}
+nav [aria-current],nav [aria-current]:hover{color:white;background:#141414}
+article{padding:clamp(22px,4vw,65px);max-width:1040px;margin:0 auto;outline:0;overflow-wrap:anywhere}
+article>*:first-child{margin-top:0}
+a{color:inherit;text-underline-offset:3px;text-decoration-thickness:1px}
+h1,h2,h3{line-height:1.24;text-wrap:balance;letter-spacing:-.025em}
+h1{font-size:clamp(2rem,4vw,2.7rem)}
+article h2{margin:2em 0 .7em;padding-top:1em;border-top:1px solid var(--rule)}
+article h3{margin-top:2em}
+li{margin:.5em 0}
+ol,ul{padding-left:1.5em}
+article img{width:100%;height:auto}
+table{border-collapse:collapse;font-size:.93em;width:100%}
+th,td{border-bottom:1px solid var(--rule);padding:12px 10px;text-align:left;vertical-align:top}
+th{background:#f4f4f4}
+code{font-size:.92em;background:#f3f3f3;padding:1px 3px}
+pre{padding:16px;background:#f5f5f5;overflow:auto;line-height:1.5;border-left:2px solid}
+pre code{background:none;padding:0}
+button{display:none;color:inherit;background:white;border:1px solid;padding:7px 10px}
+@media(max-width:820px){
+  header{padding:0 16px;gap:10px;height:58px}header img{width:128px}header strong{display:none}
+  main{display:block}nav{height:auto;border:0;position:static}button{display:block}
+  header span{font-size:11px}
+  table{display:block;overflow:auto}td,th{min-width:135px}
+}
+@media print{header button,nav{display:none}main{display:block}article{padding:0;break-before:page}pre{white-space:pre-wrap}}
+</style>
+</head>
+<body>
+<header><a href="#guide"><img src="{{logo}}" alt="InferiaLLM"></a><strong>Operator guide</strong><span>{{revision}}</span><button type="button" aria-controls="topics">Topics</button></header>
+<main>
+<nav aria-label="Guide" id="topics">
+<div class="search"><input type="search" placeholder="Search the guide" aria-label="Search the guide"></div>
+<div role="status"></div>
+{{nav}}
+</nav>
+<div style="min-width:0">{{articles}}</div>
+</main>
+<script>
+const nav = document.querySelector('nav')
+const menu = document.querySelector('button')
+const input = document.querySelector('input')
+const pages = [...document.querySelectorAll('article')]
+const links = [...nav.querySelectorAll('a')]
+const narrow = matchMedia('(max-width:820px)')
+const index = pages.map(page => page.textContent.toLowerCase())
+function showMenu(open) {
+  nav.hidden = narrow.matches && !open
+  menu.setAttribute('aria-expanded', String(!nav.hidden))
+}
+function search() {
+  const terms = input.value.trim().toLowerCase().split(/\s+/)
+  links.forEach((link, i) => { link.hidden = !terms.every(term => index[i].includes(term)) })
+  for (const section of nav.querySelectorAll('section')) section.hidden = !section.querySelector('a:not([hidden])')
+  const count = links.filter(link => !link.hidden).length
+  nav.querySelector('[role=status]').textContent = input.value ? count + (count === 1 ? ' page' : ' pages') : ''
+  nav.scrollTop = 0
+}
+function openPage() {
+  const target = document.getElementById(location.hash.slice(1))
+  const page = target?.closest('article') || pages[0]
+  pages.forEach(p => { p.hidden = p !== page })
+  for (const link of links) {
+    if (link.hash === '#' + page.id) link.setAttribute('aria-current', 'page')
+    else link.removeAttribute('aria-current')
+  }
+  document.title = page.querySelector('h1').textContent + ' | InferiaLLM'
+  showMenu(false)
+  page.focus({preventScroll:true})
+  if (target && page !== target && page.contains(target)) target.scrollIntoView()
+  else window.scrollTo(0,0)
+}
+input.addEventListener('input', search)
+menu.onclick = () => { showMenu(nav.hidden); if (!nav.hidden) input.focus() }
+nav.onclick = event => { if (event.target.hash === location.hash) openPage() }
+narrow.onchange = () => showMenu(false)
+window.addEventListener('hashchange', openPage)
+openPage()
+</script>
+</body>
+</html>

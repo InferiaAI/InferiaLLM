@@ -99,6 +99,17 @@ jobs:
       - name: Run unit tests and build
         run: npm run lint && npm test && npm run build
 
+      - name: Compile the offline guide and check internal links
+        run: node guide/build.mjs
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'release'
+        with:
+          name: operator-guide
+          path: dist/InferiaLLM-guide.html
+          if-no-files-found: error
+          retention-days: 7
+
   test:
     strategy:
       fail-fast: false

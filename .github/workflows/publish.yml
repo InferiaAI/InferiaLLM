@@ -128,8 +128,15 @@ jobs:
           core = version("inferiallm")
           assert Path("dashboard/logo.svg").read_bytes() == Path("inferia_hosted/static/logo.svg").read_bytes()
           assert Path("inferia_hosted/offer.py").is_file()
-          assert Path("inferia_hosted/migrations/004_credit_history.sql").is_file()
-          license_text = Path(os.environ["GITHUB_WORKSPACE"], "LICENSE").read_bytes()
+          root = Path(os.environ["GITHUB_WORKSPACE"])
+          hosted = root / "plugins/hosted"
+          for pattern in ("inferia_hosted/migrations/*.sql", "inferia_hosted/static/**/*"):
+              sources = [p for p in hosted.glob(pattern) if p.is_file()]
+              assert sources, f"No files match {pattern}"
+              for source in sources:
+                  installed = source.relative_to(hosted)
+                  assert installed.read_bytes() == source.read_bytes(), installed
+          license_text = (root / "LICENSE").read_bytes()
           for name in ("inferiallm", "inferia-hosted", "inferia-managed-endpoints", "inferia-nosana"):
               package = distribution(name)
               assert package.metadata["License-Expression"] == "Apache-2.0"
@@ -156,6 +163,80 @@ jobs:
           path: dist/
           if-no-files-found: error
           retention-days: 7
+
+  release-assets:
+    name: Attach verified downloads to the GitHub release
+    if: github.event_name == 'release'
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /LICENSE
+            /pyproject.toml
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: '{linux-workers,python-distributions,optional-plugins,operator-guide}'
+          path: ${{ runner.temp }}/artifacts
+
+      - name: Verify package names and prepare checksums
+        run: |
+          python3 - <<'PY'
+          import os, shutil, tomllib
+          from pathlib import Path
+          temp = Path(os.environ["RUNNER_TEMP"])
+          version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+          expected = {
+              "linux-workers": {"inferia-worker-linux-amd64.tar.gz", "inferia-worker-linux-arm64.tar.gz"},
+              "python-distributions": {f"inferiallm-{version}-py3-none-any.whl", f"inferiallm-{version}.tar.gz"},
+              "optional-plugins": {f"inferia_{name}-{version}-py3-none-any.whl"
+                                   for name in ("hosted", "managed_endpoints", "nosana")},
+              "operator-guide": {"InferiaLLM-guide.html"},
+          }
+          output = temp / "release"
+          output.mkdir()
+          shutil.copyfile("LICENSE", output / "LICENSE")
+          for group, names in expected.items():
+              source = temp / "artifacts" / group
+              found = {p.name for p in source.iterdir()}
+              if found != names:
+                  raise SystemExit(f"Unexpected files or omissions in {group}: {found ^ names}")
+              for name in names:
+                  asset = source / name
+                  if asset.is_symlink() or not asset.is_file() or not asset.stat().st_size:
+                      raise SystemExit(f"Invalid release asset: {asset}")
+                  shutil.copyfile(asset, output / name)
+          PY
+          cd "$RUNNER_TEMP/release"
+          sha256sum * > SHA256SUMS
+          sha256sum --check SHA256SUMS
+
+      - name: Check the tag and upload without replacing existing files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_ID: ${{ github.event.release.id }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v?[0-9][a-zA-Z0-9.-]*$ ]]
+          cd "$RUNNER_TEMP/release"
+          release=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json databaseId,assets)
+          test "$(jq -r .databaseId <<< "$release")" = "$RELEASE_ID"
+          for asset in *; do
+            if jq -e --arg name "$asset" 'any(.assets[]; .name == $name)' <<< "$release" >/dev/null; then
+              echo "Release already contains $asset" >&2
+              exit 1
+            fi
+          done
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$RELEASE_TAG" --jq .sha)" = "$GITHUB_SHA"
+          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" ./*
 
   pypi-publish:
     needs: build
