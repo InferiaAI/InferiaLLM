@@ -6,6 +6,7 @@ Prevents cascading failures when external services are down.
 import asyncio
 import logging
 import time
+from contextlib import asynccontextmanager
 from enum import Enum
 from functools import wraps
 from typing import Callable, Optional, TypeVar
@@ -72,6 +73,7 @@ class CircuitBreaker:
         self._state = CircuitState.CLOSED
         self._failure_count = 0
         self._last_failure_time: Optional[float] = None
+        self._probe_active = False
         self._lock = asyncio.Lock()
 
     @property
@@ -82,6 +84,8 @@ class CircuitBreaker:
     async def _can_execute(self) -> bool:
         """Check if request can be executed."""
         async with self._lock:
+            if self._probe_active:
+                return False
             if self._state == CircuitState.CLOSED:
                 return True
 
@@ -98,8 +102,21 @@ class CircuitBreaker:
                     return True
                 return False
 
-            # HALF_OPEN - allow one request to test
             return True
+
+    @asynccontextmanager
+    async def permit(self):
+        """Reserve a recovery probe only at dispatch, never during route selection."""
+        allowed = await self._can_execute()
+        # No suspension between checking eligibility and claiming the probe.
+        probe = allowed and self._state == CircuitState.HALF_OPEN
+        if probe:
+            self._probe_active = True
+        try:
+            yield allowed
+        finally:
+            if probe:
+                self._probe_active = False
 
     async def _record_success(self):
         """Record successful request."""
@@ -142,18 +159,18 @@ class CircuitBreaker:
 
         @wraps(func)
         async def wrapper(*args, **kwargs) -> T:
-            if not await self._can_execute():
-                raise CircuitBreakerError(
-                    f"Circuit breaker '{self.name}' is OPEN - service unavailable"
-                )
-
-            try:
-                result = await func(*args, **kwargs)
-                await self._record_success()
-                return result
-            except self.expected_exception:
-                await self._record_failure()
-                raise
+            async with self.permit() as allowed:
+                if not allowed:
+                    raise CircuitBreakerError(
+                        f"Circuit breaker '{self.name}' is OPEN - service unavailable"
+                    )
+                try:
+                    result = await func(*args, **kwargs)
+                    await self._record_success()
+                    return result
+                except self.expected_exception:
+                    await self._record_failure()
+                    raise
 
         return wrapper
 

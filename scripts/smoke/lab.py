@@ -84,7 +84,7 @@ async def provision_quota(dsn, org, requests):
         await db.close()
 
 
-async def reconcile(env, expected):
+async def reconcile(env, expected, *, failures=None):
     db = await asyncpg.connect(env["DATABASE_URL"])
     cache = redis.Redis(
         host=HOST,
@@ -95,13 +95,17 @@ async def reconcile(env, expected):
     )
     try:
         for _ in range(100):
-            logs, tokens, requests, total, captured = await db.fetchrow("""
-                SELECT count(*), coalesce(sum(total_tokens), 0),
+            logs, tokens, failed, partial, estimates, requests, total, captured = await db.fetchrow("""
+                SELECT count(*) FILTER (WHERE status_code = 200),
+                       coalesce(sum(total_tokens) FILTER (WHERE status_code = 200), 0),
+                       count(*) FILTER (WHERE status_code <> 200),
+                       count(*) FILTER (WHERE status_code >= 400 AND is_streaming AND total_tokens > 0),
+                       coalesce(sum(total_tokens) FILTER (WHERE status_code >= 400 AND is_streaming), 0),
                        (SELECT coalesce(sum(request_count), 0) FROM usage_stats),
                        (SELECT coalesce(sum(total_tokens), 0) FROM usage_stats),
                        count(*) FILTER (WHERE ip_address IS NOT NULL
                             OR coalesce(request_payload::text, 'null') != 'null')
-                FROM inference_logs WHERE status_code = 200
+                FROM inference_logs
             """)
             if captured:
                 raise SystemExit(f"{captured} logs retained an address or request body")
@@ -112,17 +116,21 @@ async def reconcile(env, expected):
                 for name in ("requests", "tokens")
             }
             if (
-                logs == requests == counters["requests"] == expected
-                and tokens == total == counters["tokens"]
+                logs == expected and (failures is None or failed == failures)
+                and requests == counters["requests"] == logs + partial
+                and tokens + estimates == total == counters["tokens"]
                 and (tokens > 0 if expected else tokens == 0)
             ):
                 print(
                     f"Verified {logs} requests and {tokens} tokens in logs, daily usage and Redis."
                 )
+                if failed:
+                    print(f"{failed} failed streams, {partial} with partial usage ({estimates} tokens).")
                 return tokens
             await asyncio.sleep(0.1)
         raise SystemExit(
-            f"Usage mismatch. Expected {expected} successful requests, logs {logs}/{tokens}, "
+            f"Usage mismatch. Expected {expected} successes, "
+            f"logs {logs}/{tokens}, failures {failed}, partial {partial}/{estimates}, "
             f"daily usage {requests}/{total}, Redis {counters}"
         )
     finally:
@@ -195,7 +203,7 @@ def sign_in(client, env):
     client.headers["Authorization"] = "Bearer " + token["access_token"]
 
 
-def run(path, args):
+def run(path, args, *, exercise=None, extra_requests=0, gateways=1):
     flags = ["--phases", args.phases, "--p99-ms", str(args.p99_ms)]
     plan = inference_load.parse_args(flags)
     expected = sum(rate * seconds for rate, seconds in plan.phases)
@@ -291,7 +299,7 @@ def run(path, args):
             wait_for(web, lambda: client.get(origin + "/readyz").status_code == 200)
             sign_in(client, env)
             org = api(client, "GET", "/auth/me")["org_id"]
-            asyncio.run(provision_quota(dsn, org, expected + (1000 if preview else 0)))
+            asyncio.run(provision_quota(dsn, org, expected + extra_requests + (1000 if preview else 0)))
             quota = api(client, "GET", "/management/config/quota")
             if quota["policy_type"] != "quota" or not quota.get("updated_at"):
                 raise SystemExit("Dashboard cannot read the provisioned quota")
@@ -363,6 +371,31 @@ def run(path, args):
             print(
                 "Dashboard totals matched. No addresses or request bodies retained in inference logs."
             )
+        if exercise:
+            origins = [origin]
+            # Mirror the fleet's web tier. Each process shares the control
+            # plane, Redis, Postgres and signing keys, with local accounting.
+            for _ in range(gateways - 1):
+                port = ports()[0]
+                url = f"http://{HOST}:{port}"
+                replica = dict(
+                    env, APP_PORT=port, API_GATEWAY_URL=url + "/api",
+                    INFERENCE_URL=url + "/inf",
+                )
+                process = stack.enter_context(service([
+                    sys.executable, "-m", "uvicorn", "unified_web.app:app",
+                    "--host", HOST, "--port", port, "--no-access-log", "--no-proxy-headers",
+                ], env=replica, **opts))
+                wait_for(process, lambda: httpx.get(
+                    url + "/readyz", trust_env=False, timeout=3
+                ).status_code == 200)
+                origins.append(url)
+            additional, billed, failed, passed = exercise(origins, key)
+            total = asyncio.run(reconcile(env, expected + additional, failures=failed))
+            if total != tokens + billed:
+                raise SystemExit("Fleet traffic and metered tokens disagree")
+            if not passed:
+                raise SystemExit("Usage matched, but the load missed streams or latency targets.")
         if preview:
             from scripts.smoke.preview import launch
 

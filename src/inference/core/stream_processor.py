@@ -60,13 +60,24 @@ class StreamProcessor:
         if not isinstance(event, dict):
             return None if translating else line
 
-        events = [event]
-        if translating:
-            try:
-                events = adapter.transform_stream_event(event, state) or []
-            except Exception:
-                logger.warning("stream transform failed", exc_info=True)
+        if not translating:
+            if observe:
+                observe(event)
+            if drop_usage_only and event.get("usage") and not event.get("choices"):
                 return None
+            # Avoid serializing each token a second time on the common route
+            # where the engine already serves the public model name.
+            if model is None or "model" not in event or event["model"] == model:
+                return line
+            event["model"] = model
+            suffix = "\r" if line.endswith("\r") else ""
+            return "data: " + json.dumps(event, separators=(",", ":")) + suffix
+
+        try:
+            events = adapter.transform_stream_event(event, state) or []
+        except Exception:
+            logger.warning("stream transform failed", exc_info=True)
+            return None
 
         lines = []
         for ev in events:
@@ -75,16 +86,13 @@ class StreamProcessor:
                 observe(ev)
             if drop_usage_only and ev.get("usage") and not ev.get("choices"):
                 continue
-            if model is None and adapter is None:
-                return line
             if model is not None and "model" in ev:
                 ev["model"] = model
             lines.append("data: " + json.dumps(ev, separators=(",", ":")))
         if not lines:
             return None
         # _framed adds the line ending. Each JSON line needs a full SSE separator.
-        suffix = "\n" if translating else ("\r" if line.endswith("\r") else "")
-        return "\n\n".join(lines) + suffix
+        return "\n\n".join(lines) + "\n"
 
     @staticmethod
     def _sse(event: Any) -> bytes:

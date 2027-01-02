@@ -60,6 +60,18 @@ def _models_in(text):
 @pytest.mark.asyncio
 class TestRewrite:
 
+    async def test_matching_model_forwards_original_frame_and_observes_usage(self):
+        frame = 'data: { "model": "vllm-14b", "usage": {"completion_tokens":7} }\r'
+        observed = []
+        forwarded = StreamProcessor._transform_line(
+            frame, REQUESTED, adapter=object(), observe=observed.append,
+        )
+        assert forwarded is frame
+        assert observed == [{"model": REQUESTED, "usage": {"completion_tokens": 7}}]
+        assert StreamProcessor._transform_line(
+            frame, REQUESTED, adapter=object(), drop_usage_only=True,
+        ) is None
+
     async def test_model_is_replaced(self):
         got = await _collect([_sse(_event()).encode()])
         assert _models_in(got) == [REQUESTED]

@@ -6,4 +6,5 @@ node_selector:
 model_cache_gib: 50
 min_replicas: 4
 max_replicas: 24
+max_unavailable: 1
 scale_down_seconds: 600

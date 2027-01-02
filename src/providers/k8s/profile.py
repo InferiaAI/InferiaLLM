@@ -57,6 +57,7 @@ class VllmProfile(BaseModel):
     model_cache_gib: int | None = Field(default=None, ge=1, le=16384)
     min_replicas: int = Field(default=1, ge=1, le=50)
     max_replicas: int = Field(default=3, ge=1, le=50)
+    max_unavailable: int | None = Field(default=None, ge=1)
     warm_window_utc: WarmWindow | None = None
     scale_down_seconds: int = Field(default=300, ge=0, le=3600)
     lmcache_cpu_gb: int = Field(default=0, ge=0, le=1024)
@@ -85,6 +86,8 @@ class VllmProfile(BaseModel):
             raise ValueError("Device group IDs must be distinct")
         if self.min_replicas > self.max_replicas:
             raise ValueError("min_replicas exceeds max_replicas")
+        if self.max_unavailable is not None and self.max_unavailable >= self.min_replicas:
+            raise ValueError("max_unavailable must be lower than min_replicas")
         window = self.warm_window_utc
         if window:
             if window.start == window.end:

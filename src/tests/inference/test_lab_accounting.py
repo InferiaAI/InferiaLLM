@@ -82,7 +82,7 @@ async def test_probe_failure_survives_correct_usage(
 async def test_missing_record_still_fails_after_one_drop(tmp_path, monkeypatch, capsys):
     path, plan = measurement(tmp_path, drops=1)
     db, cache = MagicMock(), MagicMock()
-    db.fetchrow = AsyncMock(return_value=(6198, 10000, 6199, 10000, 0))
+    db.fetchrow = AsyncMock(return_value=(6198, 10000, 0, 0, 0, 6199, 10000, 0))
     db.close = AsyncMock()
     cache.scan_iter.side_effect = lambda pattern: [pattern]
     cache.get.side_effect = lambda key: 6199 if key.endswith("requests") else 10000
@@ -93,12 +93,28 @@ async def test_missing_record_still_fails_after_one_drop(tmp_path, monkeypatch, 
         DATABASE_URL="local", REDIS_PORT="1", REDIS_DB="0", REDIS_PASSWORD="test"
     )
     with pytest.raises(
-        SystemExit, match=r"Usage mismatch.*6199 successful requests, logs 6198/"
+        SystemExit, match=r"Usage mismatch.*6199 successes.*logs 6198/"
     ):
         await lab.verify_load(env, path, plan, 1)
     assert "unsubmitted 1" in capsys.readouterr().err
     db.close.assert_awaited_once()
     cache.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_partial_usage_is_counted_separately_from_completed_streams(monkeypatch):
+    db, cache = MagicMock(), MagicMock()
+    db.fetchrow = AsyncMock(return_value=(7, 700, 2, 1, 30, 8, 730, 0))
+    db.close = AsyncMock()
+    cache.scan_iter.side_effect = lambda pattern: [pattern]
+    cache.get.side_effect = lambda key: 8 if key.endswith("requests") else 730
+    monkeypatch.setattr(lab.asyncpg, "connect", AsyncMock(return_value=db))
+    monkeypatch.setattr(lab.redis, "Redis", lambda **kwargs: cache)
+    monkeypatch.setattr(lab.asyncio, "sleep", AsyncMock())
+    env = dict(DATABASE_URL="local", REDIS_PORT="1", REDIS_DB="0", REDIS_PASSWORD="test")
+    assert await lab.reconcile(env, 7, failures=2) == 700
+    with pytest.raises(SystemExit, match="Usage mismatch"):
+        await lab.reconcile(env, 7, failures=1)
 
 
 @pytest.mark.asyncio

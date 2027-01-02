@@ -27,6 +27,7 @@ from httpx import AsyncClient, ASGITransport
 from orchestration.models.model_deployment import (
     deployment_server,
 )
+from orchestration.repositories.model_deployment_repo import ModelDeploymentRepository
 from orchestration.workers.worker_controller.controller import (
     WorkerController,
 )
@@ -1031,8 +1032,8 @@ async def test_deploy_vllm_ami_id_persisted_in_configuration(app_and_pool):
     """ami_id is stashed in configuration at deploy time so /start resume can
     reuse the operator-selected AMI instead of falling back to resolve_ami.
 
-    Verify: after a successful /deploy with ami_id='ami-x', the DB row's
-    configuration jsonb contains ``ami_id == 'ami-x'``.
+    Read through the same repository used on resume so encrypted and
+    legacy plaintext configurations both exercise the launch path.
     """
     app, pool = app_and_pool
     pool_id = await _seed_pool(pool)
@@ -1057,15 +1058,8 @@ async def test_deploy_vllm_ami_id_persisted_in_configuration(app_and_pool):
     # ColdStart => 202 PENDING_NODE
     assert r.status_code == 202, r.text
     deploy_id = UUID(r.json()["deployment_id"])
-
-    async with pool.acquire() as c:
-        raw_cfg = await c.fetchval(
-            "SELECT configuration FROM model_deployments WHERE deployment_id=$1",
-            deploy_id,
-        )
-
-    import json as _json
-    cfg = _json.loads(raw_cfg) if isinstance(raw_cfg, str) else raw_cfg
+    row = await ModelDeploymentRepository(pool, event_bus=None).get(deploy_id)
+    cfg = json.loads(row["configuration"])
     assert isinstance(cfg, dict), f"configuration is not a dict: {cfg!r}"
     assert cfg.get("ami_id") == "ami-persist123", (
         f"ami_id not persisted in configuration; got: {cfg}"
@@ -1117,14 +1111,8 @@ async def test_deploy_vllm_ami_id_in_configuration_alongside_hf_token(app_and_po
 
     assert r.status_code == 200, r.text
     deploy_id = UUID(r.json()["deployment_id"])
-
-    import json as _json
-    async with pool.acquire() as c:
-        raw_cfg = await c.fetchval(
-            "SELECT configuration FROM model_deployments WHERE deployment_id=$1",
-            deploy_id,
-        )
-    cfg = _json.loads(raw_cfg) if isinstance(raw_cfg, str) else raw_cfg
+    row = await ModelDeploymentRepository(pool, event_bus=None).get(deploy_id)
+    cfg = json.loads(row["configuration"])
     assert isinstance(cfg, dict)
     assert cfg.get("ami_id") == "ami-combined456", (
         f"ami_id not persisted; configuration={cfg}"
@@ -1175,19 +1163,13 @@ async def test_deploy_external_workload_runs_without_pool(app_and_pool):
     assert r.json()["state"] == "RUNNING"
 
     deploy_id = UUID(r.json()["deployment_id"])
-    async with pool.acquire() as c:
-        row = await c.fetchrow(
-            "SELECT pool_id, target_pool_id, target_node_id, state, configuration "
-            "FROM model_deployments WHERE deployment_id=$1",
-            deploy_id,
-        )
+    row = await ModelDeploymentRepository(pool, event_bus=None).get(deploy_id)
+    cfg = json.loads(row["configuration"])
     assert row["state"] == "RUNNING"
     assert row["pool_id"] is None
     assert row["target_pool_id"] is None
     assert row["target_node_id"] is None  # no placement happened
 
-    raw_cfg = row["configuration"]
-    cfg = json.loads(raw_cfg) if isinstance(raw_cfg, str) else raw_cfg
     assert cfg["workload_type"] == "external", (
         f"workload_type not persisted; /start would treat this as inference. "
         f"configuration={cfg}"

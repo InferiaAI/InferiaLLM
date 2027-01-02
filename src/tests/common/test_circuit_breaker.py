@@ -126,6 +126,31 @@ class TestCircuitBreakerStates:
             await fail()  # fails in half-open
         assert breaker.state == CircuitState.OPEN
 
+    async def test_cancelled_probe_releases_exclusive_recovery_slot(self):
+        breaker = CircuitBreaker(failure_threshold=1, recovery_timeout=0)
+        await breaker._record_failure()
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        @breaker
+        async def probe():
+            started.set()
+            await release.wait()
+
+        task = asyncio.create_task(probe())
+        try:
+            async with asyncio.timeout(2):
+                await started.wait()
+                with pytest.raises(CircuitBreakerError):
+                    await probe()
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        release.set()
+        await probe()
+        assert breaker.state == CircuitState.CLOSED
+
     async def test_only_expected_exception_counts(self):
         """Only the specified exception type trips the breaker."""
         breaker = CircuitBreaker(

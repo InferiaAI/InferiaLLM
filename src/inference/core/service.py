@@ -1,10 +1,11 @@
 import asyncio
+from contextlib import asynccontextmanager
 
 from fastapi import HTTPException
 from inference.client import api_gateway_client
 from inference.config import settings
 from common.admission import NotDispatched
-from common.circuit_breaker import CircuitBreaker, circuit_breaker_registry
+from common.circuit_breaker import CircuitBreaker, CircuitState, circuit_breaker_registry
 from typing import Dict, Any, AsyncGenerator, Optional
 import json
 import logging
@@ -42,10 +43,23 @@ def _upstream_error(
 def _admission_error(sink, rejection: NotDispatched) -> bytes:
     if sink is not None:
         sink["not_dispatched"] = rejection.reason
+        sink["retry_after"] = rejection.headers["Retry-After"]
     return _upstream_error(sink, rejection.status_code, rejection.detail)
 
 
 _OPEN = "Upstream temporarily unavailable (circuit breaker open)"
+
+
+@asynccontextmanager
+async def _admit(key: str, breaker: CircuitBreaker):
+    # Reject offline targets early, then recheck after waiting for capacity.
+    # A route chosen before the queue can fail while a request waits.
+    if breaker.state != CircuitState.CLOSED and not await breaker._can_execute():
+        raise NotDispatched("circuit-open", _OPEN)
+    async with upstream_concurrency_limiter.limit(key), breaker.permit() as allowed:
+        if not allowed:
+            raise NotDispatched("circuit-open", _OPEN)
+        yield
 
 
 async def _send(request, breaker: CircuitBreaker) -> httpx.Response:
@@ -188,15 +202,11 @@ class GatewayService:
             expected_exception=(httpx.HTTPStatusError, httpx.RequestError),
         )
 
-        if not await breaker._can_execute():
-            yield _admission_error(error_sink, NotDispatched("circuit-open", _OPEN))
-            return
-
         max_bytes = settings.upstream_max_response_bytes
         try:
             # A live token stream consumes GPU capacity until its body ends.
             # Also count it during decoding for the autoscaler's load gauges.
-            async with upstream_concurrency_limiter.limit(concurrency_key):
+            async with _admit(concurrency_key, breaker):
                 request = client.build_request(
                     "POST", full_url, json=transformed_payload, headers=headers
                 )
@@ -267,12 +277,6 @@ class GatewayService:
             recovery_timeout=30.0,
             expected_exception=(httpx.HTTPStatusError, httpx.RequestError),
         )
-        if not await breaker._can_execute():
-            raise HTTPException(
-                status_code=503,
-                detail="Upstream temporarily unavailable (circuit breaker open)",
-            )
-
         # Media is already compressed. Avoid unbounded decompression before
         # the body limit is checked, including on responses with no length.
         headers["Accept-Encoding"] = "identity"
@@ -281,7 +285,7 @@ class GatewayService:
             max_bytes = min(max_bytes, max_response_bytes)
         deadline = timeout or settings.upstream_http_timeout_seconds
         try:
-            async with upstream_concurrency_limiter.limit(concurrency_key), asyncio.timeout(deadline):
+            async with _admit(concurrency_key, breaker), asyncio.timeout(deadline):
                 async with client.stream(
                     method, full_url,
                     json=json_body,
@@ -370,9 +374,6 @@ class GatewayService:
             expected_exception=(httpx.HTTPStatusError, httpx.RequestError),
         )
 
-        if not await breaker._can_execute():
-            raise NotDispatched("circuit-open", _OPEN)
-
         # The shared client already has a shorter connection deadline.
         request_timeout = httpx.USE_CLIENT_DEFAULT
         if timeout is not None:
@@ -380,7 +381,7 @@ class GatewayService:
                 timeout, connect=min(settings.upstream_http_connect_timeout_seconds, timeout),
             )
         try:
-            async with upstream_concurrency_limiter.limit(concurrency_key):
+            async with _admit(concurrency_key, breaker):
                 resp = await _send(
                     client.post(full_url, json=transformed_payload, headers=headers, timeout=request_timeout),
                     breaker,

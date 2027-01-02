@@ -27,6 +27,26 @@ def load_manifest(filename):
     return monitor["spec"], expressions
 
 
+@pytest.mark.skipif(not shutil.which("promtool"), reason="requires Prometheus promtool")
+def test_lab_scrapes_the_same_replicas_as_the_engine_monitor(tmp_path):
+    monitor, _ = load_manifest("monitoring.yaml")
+    (endpoint,) = monitor["podMetricsEndpoints"]
+    manifests = yaml.safe_load_all((K8S / "lab/metrics.yaml").read_text())
+    config = next(m for m in manifests if m["kind"] == "ConfigMap")
+    raw = config["data"]["prometheus.yml"]
+    (tmp_path / "prometheus.yml").write_text(raw)
+    subprocess.run(["promtool", "check", "config", "prometheus.yml"], cwd=tmp_path, check=True)
+    (job,) = yaml.safe_load(raw)["scrape_configs"]
+    (discovery,) = job["kubernetes_sd_configs"]
+    assert discovery["role"] == "pod" and discovery["namespaces"]["own_namespace"]
+    (selector,) = discovery["selectors"]
+    for key, value in monitor["selector"]["matchLabels"].items():
+        assert f"{key}={value}" in selector["label"].split(",")
+    port, *labels = job["relabel_configs"]
+    assert port["action"] == "keep" and port["regex"] == endpoint["port"]
+    assert {label["target_label"] for label in labels} == {"namespace", "pod", "inferia_instance"}
+
+
 def test_gateway_monitor_matches_private_web_pods():
     monitor, rules = load_manifest("gateway-monitoring.yaml")
     pod = yaml.safe_load((K8S / "control-plane/web.yaml").read_text())["spec"][

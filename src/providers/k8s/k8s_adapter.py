@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 _DEFAULT_CACHE_SIZE = "50Gi"
 _MODEL_VOLUME_NAME = "models"
 _MIN_READY_ANNOTATION = "inferia.ai/min-ready-replicas"
+_MAX_UNAVAILABLE_ANNOTATION = "inferia.ai/max-unavailable"
 _MODEL_LOAD_SECONDS = 1800
 _STARTUP_PERIOD = 10
 _KV_EVENTS_PORT = 5556
@@ -180,18 +181,20 @@ def _engine_demand_query(name: str, namespace: str) -> str:
     missing series empty so KEDA can distinguish lost telemetry from idle GPUs.
     """
     labels = f'namespace={json.dumps(namespace)},inferia_instance={json.dumps(name)}'
-    running, waiting = (
-        f"max by (pod, engine) (vllm:num_requests_{state}{{{labels}}})"
-        for state in ("running", "waiting")
-    )
-    # A failed scrape can drop both gauges, so compare against discovered
-    # pods as well as checking each engine's pair. One healthy scrape per
-    # pod suffices. KEDA treats empty demand as an error, not an idle fleet.
-    scraped = f"max by (pod) (up{{{labels}}})"
+    running = f"vllm:num_requests_running{{{labels}}}"
+    waiting = f"vllm:num_requests_waiting{{{labels}}}"
+    targets = f"up{{{labels}}}"
+    # Sum a single scrape's pair before taking the maximum. Otherwise a
+    # request moving from queued to running can be counted twice. Exclude
+    # lingering samples from failed targets before combining scrapers.
+    live = f"unless on (pod, job, instance, prometheus, prometheus_replica) ({targets} == 0)"
+    demand = f"max by (pod, engine) (({running} + {waiting}) {live})"
+    observed = f"group by (pod, engine) (({running} or {waiting}) {live})"
+    # Missing an engine's pair or a whole discovered pod must prevent an
+    # unsafe scale-in. A healthy second scrape of that pod still suffices.
     return (
-        f"sum({running} + {waiting}) unless on () "
-        f"(({running} unless {waiting}) or ({waiting} unless {running}) "
-        f"or ({scraped} == 0) or ({scraped} unless on (pod) {running}))"
+        f"sum({demand}) unless on () "
+        f"(({observed} unless {demand}) or ({targets} unless on (pod) {demand}))"
     )
 
 
@@ -525,6 +528,7 @@ class KubernetesAdapter(ProviderAdapter):
 
         self.core = client.CoreV1Api(api)
         self.apps = client.AppsV1Api(api)
+        self.policy = client.PolicyV1Api(api)
         self.custom = client.CustomObjectsApi(api)
 
     # -----------------------------------------------------
@@ -877,6 +881,12 @@ class KubernetesAdapter(ProviderAdapter):
                     _exec=client.V1ExecAction(command=["/bin/sleep", "5"]),
                 ),
             )
+        elif profile:
+            # Private images may be distroless. Ask kubelet to wait while
+            # endpoint pickers drop the retiring pod without invoking a shell.
+            container.lifecycle = client.V1Lifecycle(
+                pre_stop=client.V1LifecycleHandler(sleep=client.V1SleepAction(seconds=5))
+            )
         if profile:
             pod.node_selector = profile.node_selector or None
             if profile.device_group_ids:
@@ -954,9 +964,16 @@ class KubernetesAdapter(ProviderAdapter):
             _nodeport_host()  # Fail before creating a Service or allocating GPUs.
         elif service_type != "ClusterIP":
             raise ValueError("K8S_SERVICE_TYPE must be ClusterIP or NodePort")
+        # Fixed deployments always start a single replica, regardless of the
+        # site's autoscaling floor. An eviction budget applies only to fleets.
+        max_unavailable = profile.max_unavailable if scaled_object and profile else None
         service = client.V1Service(
             api_version="v1", kind="Service",
-            metadata=client.V1ObjectMeta(name=pod_name, labels=labels),
+            metadata=client.V1ObjectMeta(
+                name=pod_name, labels=labels,
+                annotations={_MAX_UNAVAILABLE_ANNOTATION: str(max_unavailable)}
+                if max_unavailable is not None else None,
+            ),
             spec=client.V1ServiceSpec(
                 selector={"inferia-instance": pod_name},
                 ports=[client.V1ServicePort(port=port, target_port=port, name="http")],
@@ -971,7 +988,7 @@ class KubernetesAdapter(ProviderAdapter):
             namespace=namespace, body=service,
         )
 
-        secret_created = False
+        rollback = [(self.core.delete_namespaced_service, pod_name)]
         try:
             # Cancelling _run_sync cannot stop an in-flight API write. Attach
             # dependents to this exact Service so Kubernetes can collect even
@@ -984,6 +1001,22 @@ class KubernetesAdapter(ProviderAdapter):
             workload.metadata.owner_references = [owner]
             if scaled_object:
                 scaled_object["metadata"]["ownerReferences"] = [owner]
+            if max_unavailable is not None:
+                budget = client.V1PodDisruptionBudget(
+                    api_version="policy/v1", kind="PodDisruptionBudget",
+                    metadata=client.V1ObjectMeta(
+                        name=pod_name, labels=labels, owner_references=[owner],
+                    ),
+                    spec=client.V1PodDisruptionBudgetSpec(
+                        max_unavailable=max_unavailable,
+                        selector=workload.spec.selector,
+                    ),
+                )
+                await _run_sync(
+                    self.policy.create_namespaced_pod_disruption_budget,
+                    namespace=namespace, body=budget,
+                )
+                rollback.append((self.policy.delete_namespaced_pod_disruption_budget, pod_name))
             if env_values:
                 secret = client.V1Secret(
                     metadata=client.V1ObjectMeta(
@@ -998,21 +1031,17 @@ class KubernetesAdapter(ProviderAdapter):
                 except Exception:
                     # Admission error bodies can echo the submitted object.
                     raise RuntimeError("Kubernetes engine Secret creation failed") from None
-                secret_created = True
+                rollback.append((self.core.delete_namespaced_secret, secret_name))
             await _run_sync(
                 self.apps.create_namespaced_stateful_set,
                 namespace=namespace, body=workload,
             )
         except (Exception, asyncio.CancelledError):
-            try:
-                if secret_created:
-                    await self._delete_quietly(
-                        self.core.delete_namespaced_secret, secret_name, namespace,
-                    )
-            finally:
-                await self._delete_quietly(
-                    self.core.delete_namespaced_service, pod_name, namespace,
-                )
+            for delete, name in reversed(rollback):
+                try:
+                    await self._delete_quietly(delete, name, namespace)
+                except Exception:
+                    logger.exception("Kubernetes rollback incomplete for %s", name)
             raise
 
         # Until provision_node returns, the caller has no instance id for
@@ -1116,11 +1145,11 @@ class KubernetesAdapter(ProviderAdapter):
             if e.status != 404:
                 raise
 
-    async def _delete_quietly(self, fn, name: str, namespace: str) -> None:
+    async def _delete_quietly(self, fn, name: str, namespace: str):
         """Delete and swallow a 404. Used on rollback and deprovision, where a
         missing object is the outcome we wanted."""
         try:
-            await _run_sync(fn, name=name, namespace=namespace)
+            return await _run_sync(fn, name=name, namespace=namespace)
         except client.exceptions.ApiException as e:
             if e.status != 404:
                 raise
@@ -1264,7 +1293,7 @@ class KubernetesAdapter(ProviderAdapter):
         provider_instance_id: str,
         provider_credential_name: Optional[str] = None,
     ) -> None:
-        """Delete the ScaledObject, StatefulSet, Service, Secret and model volumes.
+        """Delete the scaler, workload, Service, budget, Secret and model volumes.
 
         All are removed even if one is already gone, so a partially created
         node leaves nothing behind.
@@ -1276,7 +1305,7 @@ class KubernetesAdapter(ProviderAdapter):
         for delete in (
             self._delete_scaled_object,
             functools.partial(self._delete_quietly, self.apps.delete_namespaced_stateful_set),
-            functools.partial(self._delete_quietly, self.core.delete_namespaced_service),
+            self._delete_service,
             self._delete_env,
             self._delete_claims,
         ):
@@ -1287,6 +1316,15 @@ class KubernetesAdapter(ProviderAdapter):
                 failure = failure or exc
         if failure:
             raise failure
+
+    async def _delete_service(self, name: str, namespace: str) -> None:
+        # Use the original Service, even if the operator has since changed
+        # profiles. Its UID owner reference also covers late or lost responses.
+        service = await self._delete_quietly(self.core.delete_namespaced_service, name, namespace)
+        if service and service.metadata and _MAX_UNAVAILABLE_ANNOTATION in (service.metadata.annotations or {}):
+            await self._delete_quietly(
+                self.policy.delete_namespaced_pod_disruption_budget, name, namespace,
+            )
 
     async def _delete_env(self, name: str, namespace: str) -> None:
         await self._delete_quietly(self.core.delete_namespaced_secret, f"{name}-env", namespace)
