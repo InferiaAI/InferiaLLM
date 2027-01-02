@@ -6,6 +6,7 @@
 
 | I have… | Start here | Confirm it worked |
 | --- | --- | --- |
+| A test machine without GPUs | [Simulate four Kubernetes workers](operations/simulation.md#test-a-four-node-kubernetes-fleet) | Cache hits, scaling, recovery and usage match the client’s results. |
 | Dedicated or rented Linux servers | [Install with Compose](operations/containers.md) and [connect a worker](../apps/worker/README.md) | The pool shows a connected host and the expected GPUs. |
 | A Kubernetes cluster | [Run the platform](operations/control-plane.md), then follow the [NVIDIA](operations/fleet.md) or [AMD Instinct](operations/amd.md) example | Ready copies match the minimum and the scaler receives load data. |
 | A model already serving requests | [Connect its private endpoint](operations/enterprise.md#existing-model-server) | A request in Sandbox reaches that service. |

@@ -191,6 +191,11 @@ jobs:
 
       - name: Run unit tests
         run: |
+          # Exercise encrypted deployments and the legacy plaintext read path.
+          if [[ "${{ matrix.python }}" == "3.12" ]]; then
+            SECRET_ENCRYPTION_KEY=$(uv run --no-sync python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')
+            export SECRET_ENCRYPTION_KEY
+          fi
           uv run --no-sync python -m pytest src/tests scripts/smoke/test_worker.py \
             --junitxml=junit/test-results.xml \
             --cov=src \

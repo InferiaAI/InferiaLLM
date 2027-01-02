@@ -50,6 +50,11 @@ async def deploy(adapter, **overrides):
     {"version": 2}, {"version": True}, {"version": 1, "auto_scale": 2},
     {"version": 1, "min_replicas": 5, "max_replicas": 3},
     {"version": 1, "min_replicas": 0}, {"version": 1, "max_replicas": "5"},
+    {"version": 1, "max_unavailable": 1},
+    {"version": 1, "min_replicas": 2, "max_unavailable": 2},
+    {"version": 1, "min_replicas": 2, "max_unavailable": 0},
+    {"version": 1, "min_replicas": 2, "max_unavailable": True},
+    {"version": 1, "min_replicas": 2, "max_unavailable": "1"},
     {"version": 1, "model_cache_gib": 0}, {"version": 1, "model_cache_gib": "50Gi"},
     {"version": 1, "lmcache_cpu_gb": 4}, {"version": 1, "image": "image:latest"},
     {"version": 1, "gpu_resource": "memory"},
@@ -63,6 +68,79 @@ async def deploy(adapter, **overrides):
 def test_invalid_cluster_policy(value):
     with pytest.raises(ValueError):
         VllmProfile.model_validate(value)
+
+
+@pytest.mark.asyncio
+async def test_fleet_limits_voluntary_evictions_and_removes_its_budget(adapter, monkeypatch):
+    monkeypatch.setenv("K8S_NAMESPACE", "models")
+    monkeypatch.setenv("INFERIA_K8S_PROFILE_FILE", str(DEPLOY / "fleet/profile.yaml"))
+    result = await deploy(adapter, namespace="models")
+    name = result["provider_instance_id"]
+    create = adapter.policy.create_namespaced_pod_disruption_budget
+    create.assert_called_once()
+    assert create.call_args.kwargs["namespace"] == "models"
+    with client.ApiClient() as sdk:
+        budget = sdk.sanitize_for_serialization(create.call_args.kwargs["body"])
+    assert budget["apiVersion"] == "policy/v1"
+    assert budget["kind"] == "PodDisruptionBudget"
+    assert budget["metadata"]["name"] == name
+    assert budget["metadata"]["ownerReferences"] == [
+        {"apiVersion": "v1", "kind": "Service", "name": name, "uid": "service-uid"},
+    ]
+    assert budget["spec"] == {
+        "maxUnavailable": 1, "selector": {"matchLabels": {"inferia-instance": name}},
+    }
+    role = yaml.safe_load((DEPLOY / "orchestration-role.yaml").read_text())
+    assert role["kind"] == "Role"
+    assert [r for r in role["rules"] if "policy" in r["apiGroups"]] == [{
+        "apiGroups": ["policy"], "resources": ["poddisruptionbudgets"], "verbs": ["create", "delete"],
+    }]
+
+    # Policy changes after provisioning must not leak the previous budget.
+    monkeypatch.delenv("INFERIA_K8S_PROFILE_FILE")
+    adapter.core.delete_namespaced_service.return_value = (
+        adapter.core.create_namespaced_service.call_args.kwargs["body"]
+    )
+    delete = adapter.policy.delete_namespaced_pod_disruption_budget
+    delete.side_effect = client.ApiException(status=404)  # already collected
+    await adapter.deprovision_node(provider_instance_id=name)
+    delete.assert_called_once_with(name=name, namespace="models")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("autoscale, limit", [(True, None), (False, 1)])
+async def test_budget_is_opt_in_and_only_for_fleets(adapter, tmp_path, monkeypatch, autoscale, limit):
+    configure(tmp_path, monkeypatch, min_replicas=2, max_unavailable=limit)
+    result = await deploy(adapter, autoscale=autoscale)
+    adapter.core.delete_namespaced_service.return_value = (
+        adapter.core.create_namespaced_service.call_args.kwargs["body"]
+    )
+    await adapter.deprovision_node(provider_instance_id=result["provider_instance_id"])
+    adapter.policy.create_namespaced_pod_disruption_budget.assert_not_called()
+    adapter.policy.delete_namespaced_pod_disruption_budget.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_budget_conflict_prevents_rollout_without_deleting_other_budget(adapter, tmp_path, monkeypatch):
+    configure(tmp_path, monkeypatch, min_replicas=2, max_unavailable=1)
+    adapter.policy.create_namespaced_pod_disruption_budget.side_effect = client.ApiException(status=409)
+    with pytest.raises(client.ApiException):
+        await deploy(adapter)
+    adapter.apps.create_namespaced_stateful_set.assert_not_called()
+    adapter.policy.delete_namespaced_pod_disruption_budget.assert_not_called()
+    adapter.core.delete_namespaced_service.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_budget_cleanup_failure_preserves_rollout_error_and_removes_owner(adapter, tmp_path, monkeypatch):
+    configure(tmp_path, monkeypatch, min_replicas=2, max_unavailable=1)
+    adapter.apps.create_namespaced_stateful_set.side_effect = RuntimeError("quota")
+    adapter.policy.delete_namespaced_pod_disruption_budget.side_effect = client.ApiException(status=403)
+    with pytest.raises(RuntimeError, match="quota"):
+        await deploy(adapter)
+    adapter.policy.delete_namespaced_pod_disruption_budget.assert_called_once()
+    adapter.core.delete_namespaced_secret.assert_called_once()
+    adapter.core.delete_namespaced_service.assert_called_once()
 
 
 @pytest.mark.parametrize("change", [
@@ -315,6 +393,16 @@ async def test_shared_gpu_quota_matches_every_keda_replica(adapter, monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_private_image_drains_without_requiring_sleep_binary(adapter, monkeypatch, tmp_path):
+    configure(tmp_path, monkeypatch, image=IMAGE)
+    await deploy(adapter)
+    engine = _container_of(adapter)
+    assert engine.lifecycle.pre_stop.sleep.seconds == 5
+    assert engine.lifecycle.pre_stop._exec is None
+    assert "--shutdown-timeout" not in engine.args
+
+
+@pytest.mark.asyncio
 async def test_placement_and_parallelism(adapter, monkeypatch, tmp_path):
     configure(
         tmp_path, monkeypatch, min_replicas=2, max_replicas=5, scale_down_seconds=240,
@@ -484,8 +572,8 @@ async def test_incomplete_provisioning_rolls_back_workload_and_volume(adapter, f
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("step", ["workload", "scaler"])
-async def test_cancelled_create_can_finish_after_the_service_is_gone(adapter, step):
+@pytest.mark.parametrize("step", ["budget", "workload", "scaler"])
+async def test_cancelled_create_can_finish_after_the_service_is_gone(adapter, step, tmp_path, monkeypatch):
     """Cancel the controller while its Kubernetes SDK thread is still creating."""
     submitted, completed = asyncio.Event(), asyncio.Event()
     release = threading.Event()
@@ -498,18 +586,20 @@ async def test_cancelled_create_can_finish_after_the_service_is_gone(adapter, st
             accepted.append(kwargs["body"])
         loop.call_soon_threadsafe(completed.set)
 
-    create = (
-        adapter.apps.create_namespaced_stateful_set
-        if step == "workload" else adapter.custom.create_namespaced_custom_object
-    )
-    create.side_effect = slow_create
+    configure(tmp_path, monkeypatch, min_replicas=2, max_unavailable=1)
+    create = {
+        "budget": adapter.policy.create_namespaced_pod_disruption_budget,
+        "workload": adapter.apps.create_namespaced_stateful_set,
+        "scaler": adapter.custom.create_namespaced_custom_object,
+    }
+    create[step].side_effect = slow_create
     task = asyncio.create_task(deploy(adapter))
     try:
         await asyncio.wait_for(submitted.wait(), 3)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        name = _workload_of(adapter).metadata.name
+        name = adapter.core.create_namespaced_service.call_args.kwargs["body"].metadata.name
         adapter.core.delete_namespaced_service.assert_called_once_with(name=name, namespace="default")
         assert not accepted
     finally:

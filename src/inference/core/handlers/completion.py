@@ -47,11 +47,9 @@ class _CompletionStream(StreamingResponse):
         self.failure = failure
 
     async def __call__(self, scope, receive, send):
-        if Headers(scope=scope).get(CHECK_ADMISSION) != "1":
-            return await super().__call__(scope, receive, send)
-
         # Admission runs inside the generator. Wait for its first frame before
-        # committing the HTTP status. Never infer dispatch from SSE contents.
+        # committing HTTP 200, even for callers without the hosted backup path.
+        # Only a local rejection can mark a request as safe to reroute.
         start = None
 
         async def relay(message):
@@ -60,9 +58,15 @@ class _CompletionStream(StreamingResponse):
                 start = message
                 return
             if start is not None:
-                if reason := self.failure.get("not_dispatched"):
+                # Report failures before the first frame without enabling
+                # replay of a POST that may already have reached an engine.
+                if "status_code" in self.failure:
                     start["status"] = self.failure["status_code"]
-                    MutableHeaders(scope=start)[NOT_DISPATCHED] = reason
+                if reason := self.failure.get("not_dispatched"):
+                    headers = MutableHeaders(scope=start)
+                    headers["Retry-After"] = self.failure["retry_after"]
+                    if Headers(scope=scope).get(CHECK_ADMISSION) == "1":
+                        headers[NOT_DISPATCHED] = reason
                 await send(start)
                 start = None
             await send(message)

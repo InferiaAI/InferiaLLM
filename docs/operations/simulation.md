@@ -1,6 +1,6 @@
 # GPU-free serving lab
 
-Use this lab to check model registration, access, streaming, usage and recovery before scheduling GPU time. [llm-d-inference-sim](https://github.com/llm-d/llm-d-inference-sim) stands in for the engine. It echoes a unique message with configurable timing. A successful run proves that the tested requests reached the service and returned the right text. It cannot measure model quality, GPU throughput or cache hits.
+Use [llm-d-inference-sim](https://github.com/llm-d/llm-d-inference-sim) to test the serving path before scheduling GPU time. It echoes a unique message with configurable timing. Choose the release check for installation and billing, or the [four-worker test](#test-a-four-node-kubernetes-fleet) for routing, scaling and failure recovery. Measure model quality and GPU throughput on the target hardware.
 
 ## Test a release
 
@@ -21,6 +21,38 @@ On Linux you can use `sha256sum -c SHA256SUMS` instead of `shasum -a 256 -c SHA2
 The check installs the core, customer portal and managed endpoint packages with the locked dependencies. It starts an empty database, Redis and the simulator. It sends 150 streams through an existing model endpoint. Separately, the worker reports two simulated GPUs, imports a test model, starts a two-GPU copy and serves the same key before and after a worker restart. The test checks key revocation, customer and distributor charges, maintenance and backup recovery. It stops the services and removes the temporary installation on exit.
 
 To explore the [dashboard and portal](#explore-the-dashboard), run `scripts/smoke/release.sh downloads --preview`. This mode leaves an existing model endpoint running until you press Ctrl+C. The temporary worker pool is only used by the automated test.
+
+## Test a four-node Kubernetes fleet
+
+Run the [fleet test](../../deploy/k8s/lab/smoke.sh) from a checkout containing the script. Use a dedicated Docker host, an unprivileged shell and a free loopback port 58180. The test uses a temporary Kubernetes configuration and deletes its own cluster on exit. It needs registry access. No GPU, model weights or cloud credentials are required.
+
+The reference machine used 12 CPUs and 8 GiB for Docker. Install kind 0.33.0, kubectl 1.36, Helm 3.22, curl, OpenSSL, uv, PostgreSQL server tools and Redis. Run from the repository root.
+
+```sh
+uv sync --locked --no-default-groups --python 3.12 --package inferiallm --extra k8s --package inferia-managed-endpoints
+uv run --no-sync bash deploy/k8s/lab/smoke.sh
+```
+
+The test starts one control plane and four workers. Each worker advertises one simulated GPU. Inferia provisions the model through its Kubernetes adapter. A test wrapper translates the engine command to the simulator. Four local gateway processes share PostgreSQL and Redis and reach the in-cluster llm-d router through a port forward.
+
+For repeat runs on a slow connection, set `INFERIA_LAB_ARTIFACTS` to a directory containing `keda.tgz`, `router.tgz` and `pool.yaml` from the URLs in the script. The installer verifies each checksum and downloads missing files. Container images still need registry access or a preloaded cache.
+
+| Check | What to look for |
+| --- | --- |
+| Cached prompts | Seed 48 different prefixes on each of two copies, bypassing the router. Send 96 new follow-ups through the router. At least 80% of prompt tokens must come from cache. Unique prompts must have zero hits. Compare median time to first text in the two reports. |
+| Demand | Send 80 streams per second for 150 seconds, half with reusable prefixes. KEDA must grow the service from two to four ready copies on separate workers. A request for a fifth GPU must fail the quota check. |
+| Maintenance | Block new placements on one worker and evict its serving pod. Kubernetes must reject a second eviction. Reopen the worker and wait for a replacement while requests continue. |
+| Recovery | Each client must receive the right text, usage and stream ending. First text must arrive within two seconds at p99. The test requires all scheduled requests to finish and two copies to remain after traffic stops. Check totals against the gateway logs, daily usage and Redis. |
+
+For a separate failure drill, run
+
+```sh
+uv run --no-sync bash deploy/k8s/lab/smoke.sh --seconds 180 --rps 80 --crash
+```
+
+This also stops one simulator process without a drain. A stream already generating text can break. The drill allows up to 1% interrupted requests per client only around the stop. It reports every interruption, checks partial token estimates separately and requires the process to restart. It then stops Prometheus and checks that all four copies stay ready for 45 seconds after the autoscaler detects missing data. Scaling down may resume once monitoring returns.
+
+Use a multiple of four for `--rps`. At 80 requests per second, eight clients send 10 requests per second each to four gateways. A `scheduler_lag` or `client_capacity` error means the generator missed a scheduled start. An HTTP 429 means the service refused a request. Both fail the test. A rate too low to trigger scaling also fails. Keep these results separate from GPU sizing, host or zone loss, and high availability tests of your own gateway, router and databases.
 
 ## Run from source
 

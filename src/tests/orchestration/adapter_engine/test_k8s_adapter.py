@@ -77,6 +77,7 @@ def _adapter():
     a.core = MagicMock()
     a.core.create_namespaced_service.return_value.metadata.uid = "service-uid"
     a.apps = MagicMock()
+    a.policy = MagicMock()
     a.custom = MagicMock()
     return a
 

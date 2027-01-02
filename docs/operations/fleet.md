@@ -116,6 +116,8 @@ The [monitoring rules](../../deploy/k8s/monitoring.yaml) combine [vLLM metrics](
 
 ## Decide when to open access
 
+The fleet profile allows one voluntary eviction at a time. Reapply the [orchestration Role](../../deploy/k8s/orchestration-role.yaml) before deploying this profile on an existing installation. Check the disruption budget after deployment. You can [practice a drain and an engine failure without GPUs](simulation.md#test-a-four-node-kubernetes-fleet).
+
 - **Capacity.** Eight running or queued requests per copy is a starting target. At 80 requests the engine recommends ten replicas. The gateway can request more when p95 **completion** exceeds ten seconds with more than 20 samples in two minutes. The scaler takes the larger result, within 4–24. Scale-in uses a ten-minute stabilization window. The four minimum web pods each allow 64 in-flight requests for this deployment. Three healthy pods can admit 192 if requests are evenly distributed. Test with real connection reuse and uneven traffic.
 - **Service targets.** The example dashboard targets 99.9% successful requests and first text within two seconds on 95% of measured streams. Set these after [measuring](tuning.md) the actual prompt lengths, output lengths and traffic mix. A customer agreement also needs a measurement window, exclusions, incident response and remedies. Monitor at the customer boundary.
 - **Recovery.** Repeat the load test with a GPU host and then a web pod unavailable. Measure cold starts, lost streams and recovery. Test the [single controller restart](control-plane.md#3-migrate-and-deploy), database restore, credential revocation and rollback. Do not expose the site until the [acceptance checks](acceptance.md) pass.

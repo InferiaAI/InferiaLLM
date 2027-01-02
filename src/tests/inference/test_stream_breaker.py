@@ -6,6 +6,7 @@ import httpx
 import pytest
 from fastapi import HTTPException
 
+from common.admission import NotDispatched
 from common.circuit_breaker import CircuitState, circuit_breaker_registry
 from inference.core.service import GatewayService
 
@@ -115,3 +116,43 @@ async def test_stream_error_body_that_fails_to_read_still_yields_error(service):
     body = await _stream(key)
 
     assert b"Upstream provider returned an error" in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_queued_request_observes_newly_open_circuit(service, stream):
+    key = "queue"
+    breaker = circuit_breaker_registry.get_or_create(f"upstream:{key}", 1)
+
+    @asynccontextmanager
+    async def wait_for_slot(deployment):
+        # A concurrent request failed while this one was waiting for capacity.
+        await breaker._record_failure()
+        yield
+
+    with patch("inference.core.service.upstream_concurrency_limiter.limit", wait_for_slot):
+        if stream:
+            assert b"circuit breaker" in await _stream(key)
+        else:
+            with pytest.raises(NotDispatched) as exc:
+                await GatewayService.call_upstream(URL, {"model": "m"}, {}, concurrency_key=key)
+            assert exc.value.reason == "circuit-open"
+    service.get_client.return_value.send.assert_not_called()
+    service.get_client.return_value.post.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_only_one_live_recovery_stream_and_disconnect_allows_next_probe(service):
+    key = "recovering"
+    service.get_client.return_value = _upstream([200])
+    breaker = circuit_breaker_registry.get_or_create(f"upstream:{key}", 1)
+    await breaker._record_failure()
+    breaker._last_failure_time -= breaker.recovery_timeout
+    probe = GatewayService.stream_upstream(URL, {"model": "m"}, {}, concurrency_key=key)
+    try:
+        assert b'"ok"' in await anext(probe)
+        assert b"circuit breaker" in await _stream(key)
+    finally:
+        await probe.aclose()
+    assert b'"ok"' in await _stream(key)
+    assert breaker.state == CircuitState.CLOSED

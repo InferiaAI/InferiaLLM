@@ -75,7 +75,9 @@ async def lines(response, *, max_bytes=MAX_STREAM_BYTES):
         yield tail
 
 
-async def request(client, model, message, *, max_tokens=32, measure=None):
+async def request(
+    client, model, message, *, max_tokens=32, measure=None, verify_echo=False
+):
     first = None
     done = False
     finished = False
@@ -137,12 +139,12 @@ async def request(client, model, message, *, max_tokens=32, measure=None):
     text = "".join(content).strip()
     if not done or first is None or not text:
         raise StreamError("incomplete")
+    if (measure is None or verify_echo) and text != message:
+        raise StreamError("echo_mismatch")
     if measure is not None:
         if not finished:
             raise StreamError("incomplete")
         measure(first, usage)
-    elif text != message:
-        raise StreamError("echo_mismatch")
     return first
 
 

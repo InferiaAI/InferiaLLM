@@ -232,11 +232,9 @@ async def test_fallback_preserves_accounting(monkeypatch, stream, fault, expecte
             headers={"Authorization": "Bearer example", NOT_DISPATCHED: "connect"},
             json={"model": "support", "stream": stream, "messages": [{"role": "user", "content": "Hi"}]})
         await completion.drain_stream_accounting()
-    if stream and fault in ("provider", "ambiguous"):
-        # An admitted stream terminates in-band. Its hold needs review.
-        assert response.status_code == 200 and "Stream interrupted" in response.text
-    else:
-        assert response.status_code == expected
+    # Provider and ambiguous failures before the first frame return 502.
+    # They still retain the hold for review and cannot trigger a replay.
+    assert response.status_code == expected
     assert "".join(seen) == attempts and "chat-" not in response.text
     assert calls.count("c.test") == int("c" in attempts)
     reserve.assert_awaited_once()

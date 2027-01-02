@@ -1,0 +1,67 @@
+# llm-d 1.0.0 standalone chart. Use only with the isolated lab namespace.
+router:
+  modelServers:
+    matchLabels:
+      pool_id: fleet-test
+      inferia-engine: vllm
+  inferencePool:
+    failureMode: FailClose
+  proxy:
+    failOpen: false
+    image: docker.io/envoyproxy/envoy:distroless-v1.37.5@sha256:392b929b2013551e4937008b93ee3f3c973eaeed2cef5c76f5e3c317f7a9f63c
+    resources:
+      requests: {cpu: 100m, memory: 128Mi}
+      limits: {memory: 512Mi}
+  epp:
+    image:
+      tag: v1.0.0@sha256:024188e998f516879f68532016ca24fabca00afbdcc2af9a61b17634e197df2c
+      pullPolicy: IfNotPresent
+    resources:
+      requests: {cpu: 200m, memory: 256Mi}
+      limits: {memory: 1Gi}
+    pluginsConfig:
+      apiVersion: llm-d.ai/v1
+      kind: EndpointPickerConfig
+      plugins:
+        - type: token-producer
+          parameters:
+            modelName: lab-model
+            vllm:
+              url: http://render:8000
+        - type: endpoint-notification-source
+        - type: metrics-data-source
+        - type: core-metrics-extractor
+        - type: single-profile-handler
+        - type: precise-prefix-cache-producer
+          parameters:
+            tokenProcessorConfig:
+              blockSizeTokens: 16
+            kvEventsConfig:
+              topicFilter: "kv@"
+              discoverPods: true
+              podDiscoveryConfig:
+                socketPort: 5556
+            indexerConfig:
+              kvBlockIndexConfig:
+                enableMetrics: true
+        - type: prefix-cache-scorer
+          parameters:
+            prefixMatchInfoProducerName: precise-prefix-cache-producer
+        - type: queue-scorer
+        - type: kv-cache-utilization-scorer
+        - type: max-score-picker
+      dataLayer:
+        sources:
+          - pluginRef: metrics-data-source
+            extractors:
+              - pluginRef: core-metrics-extractor
+          - pluginRef: endpoint-notification-source
+            extractors:
+              - pluginRef: precise-prefix-cache-producer
+      schedulingProfiles:
+        - name: default
+          plugins:
+            - {pluginRef: prefix-cache-scorer, weight: 3}
+            - {pluginRef: queue-scorer, weight: 2}
+            - {pluginRef: kv-cache-utilization-scorer, weight: 1}
+            - pluginRef: max-score-picker
