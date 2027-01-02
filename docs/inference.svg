@@ -1,79 +1,67 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
-     width="1120" height="352" viewBox="0 0 1120 352" role="img" aria-labelledby="title desc">
-  <title id="title">From your GPUs to an inference API</title>
-  <desc id="desc">InferiaLLM deploys models on your GPU servers, routes requests and tracks usage.
-    The same API can serve your own applications, direct customers and third-party routers.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="396" viewBox="0 0 1120 396" role="img" aria-labelledby="title desc">
+  <title id="title">How a model goes live and serves requests</title>
+  <desc id="desc">Administrators use the controller to launch a recipe on Linux workers or Kubernetes. Clients call the gateway. It sends requests directly to a ready model or to a connected service and streams replies back.</desc>
   <style>
-    text { font-family: Arial, Helvetica, sans-serif; fill: #111; }
-    .heading { font-size: 23px; font-weight: 700; }
-    .detail { font-size: 18px; fill: #505050; }
-    .inverse { fill: white; font-size: 20px; }
-    .line { stroke: #151515; fill: none; stroke-width: 2; stroke-linejoin: miter; }
+    text { font-family: Arial, Helvetica, sans-serif; font-size: 20px; fill: #404040 }
+    .label { font-size: 16px; font-weight: bold; letter-spacing: 2px; fill: #555 }
+    .heading { font-size: 24px; font-weight: bold; fill: #111 }
+    .light { fill: white }
+    .line { fill: none; stroke: #171717; stroke-width: 2 }
+    .box { fill: white; stroke: #171717; stroke-width: 2 }
   </style>
   <defs>
-    <pattern id="dots" width="16" height="16" patternUnits="userSpaceOnUse">
-      <circle cx="8" cy="8" r="1" fill="#dcdcdc"/>
+    <pattern id="grid" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="8" cy="8" r="1" fill="#ddd"/>
     </pattern>
-    <pattern id="vents" width="5" height="5" patternUnits="userSpaceOnUse">
-      <path d="M1 0v5" stroke="#666" stroke-width="1.5"/>
-    </pattern>
-    <g id="server" stroke="#151515" stroke-width="2" fill="#fff">
-      <path d="M0 0 42-21H172L130 0Z" fill="#eee"/>
-      <path d="M130 0 172-21V4L130 25Z" fill="#222"/>
-      <path d="M0 0H130V25H0Z"/>
-      <path d="M9 6H91V19H9Z" fill="url(#vents)" stroke="none"/>
-      <path d="M99 6h7v13h-7zM111 6h7v13h-7z" fill="#151515" stroke="none"/>
-    </g>
-    <g id="port">
-      <rect x="-5" y="-5" width="10" height="10" fill="#fff" stroke="#111" stroke-width="2"/>
-    </g>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 0 10 5 0 10Z" fill="#171717"/>
+    </marker>
   </defs>
-  <rect width="1120" height="352" fill="#fafafa"/>
-  <rect width="1120" height="352" fill="url(#dots)"/>
-  <rect x=".5" y=".5" width="1119" height="351" fill="none" stroke="#d2d2d2"/>
-  <g class="line">
-    <path d="M264 176H359M661 176H758M710 176V74H758M710 176V278H758"/>
-    <path d="M706 172h8v8h-8z" fill="#111"/>
+  <rect width="1120" height="396" fill="#fafafa"/>
+  <rect x="1" y="1" width="1118" height="394" fill="url(#grid)" stroke="#ddd"/>
+  <text class="label" x="32" y="42">WHO USES IT</text>
+  <text class="label" x="372" y="42">INFERIALLM</text>
+  <text class="label" x="774" y="42">WHERE MODELS RUN</text>
+  <rect class="box" x="32" y="66" width="272" height="132"/>
+  <rect class="box" x="32" y="232" width="272" height="132"/>
+  <rect x="372" y="66" width="334" height="132" fill="#131313"/>
+  <rect x="372" y="232" width="334" height="132" fill="#131313"/>
+  <rect class="box" x="774" y="66" width="314" height="194"/>
+  <rect class="box" x="774" y="288" width="314" height="76"/>
+  <g class="line" marker-end="url(#arrow)">
+    <path d="M305 132H368"/>
+    <path d="M706 132H770"/>
+    <path d="M305 282H368"/>
+    <path d="M372 314H308"/>
+    <path d="M706 282H740V232H770"/>
+    <path d="M740 282V326H770"/>
   </g>
-  <rect x="40" y="52" width="224" height="248" fill="#fff" stroke="#151515" stroke-width="2"/>
-  <use xlink:href="#server" x="66" y="180"/>
-  <use xlink:href="#server" x="66" y="151"/>
-  <use xlink:href="#server" x="66" y="122"/>
-  <use xlink:href="#server" x="66" y="93"/>
-  <text class="heading" x="152" y="246" text-anchor="middle">Your GPUs</text>
-  <text class="detail" x="152" y="274" text-anchor="middle">On site or in the cloud</text>
-  <rect x="359" y="52" width="302" height="248" fill="#111"/>
-  <text x="510" y="105" text-anchor="middle" style="font-size:32px;font-weight:700;fill:white">InferiaLLM</text>
-  <path d="M386 128H634" stroke="#636363"/>
-  <g fill="none" stroke="#fff" stroke-width="2">
-    <path d="m398 162 12-6 12 6-12 6zM398 168l12 6 12-6M398 174l12 6 12-6"/>
-    <path d="M398 213h12v-9h11m-11 9v9h11m-4-22 4 4-4 4m0 10 4 4-4 4"/>
-    <path d="M399 268v-10m7 10v-21m7 21v-15m7 15v-24"/>
+  <circle cx="740" cy="282" r="4" fill="#161616"/>
+  <g transform="translate(54,0)">
+    <text class="heading" y="109">Operator</text>
+    <text y="143">Connect GPUs and</text>
+    <text y="170">approve a recipe</text>
+    <text class="heading" y="275">API clients</text>
+    <text y="309">Internal apps, customers</text>
+    <text y="336">and distributors</text>
   </g>
-  <text class="inverse" x="441" y="175">Deploy models</text>
-  <text class="inverse" x="441" y="220">Route requests</text>
-  <text class="inverse" x="441" y="265">Track usage</text>
-  <g fill="#fff" stroke="#151515" stroke-width="2">
-    <rect x="758" y="32" width="322" height="84"/>
-    <rect x="758" y="134" width="322" height="84"/>
-    <rect x="758" y="236" width="322" height="84"/>
+  <g transform="translate(396,0)">
+    <text class="heading light" y="109">Deployment controller</text>
+    <text class="light" y="143">Starts model copies and</text>
+    <text class="light" y="170">checks when they are ready</text>
+    <text class="heading light" y="275">Inference gateway</text>
+    <text class="light" y="309">Checks access, routes calls</text>
+    <text class="light" y="336">and streams replies</text>
   </g>
-  <g class="line" transform="translate(785 58)">
-    <path d="M0 2h34v28H0zM0 10h34M5 6h3m3 0h3M6 15l5 5-5 5m9-1h10"/>
-    <circle cx="12" cy="112" r="6"/>
-    <path d="M0 133v-4c0-10 24-10 24 0v4m-1-27a6 6 0 0 1 0 12m3 4q8 1 8 7v4"/>
-    <path d="M0 215h10v10H0zM24 204h10v10H24zM24 226h10v10H24zM10 220h7v-11h7m-7 11v11h7"/>
+  <g transform="translate(796,0)">
+    <text class="heading" y="109">Your GPU servers</text>
+    <g class="line">
+      <path d="M0 131H35V147H0ZM0 155H35V171H0ZM5 139H16M5 163H16M26 139H30M26 163H30"/>
+    </g>
+    <text x="50" y="147">Linux workers or</text>
+    <text x="50" y="173">Kubernetes</text>
+    <path d="M-21 204H291" stroke="#bbb"/>
+    <text y="239">Ready model copies</text>
+    <text class="heading" y="334">Existing endpoint</text>
   </g>
-  <text class="heading" x="842" y="69">Private apps</text>
-  <text class="detail" x="842" y="96">Access for your team</text>
-  <text class="heading" x="842" y="171">Direct customers</text>
-  <text class="detail" x="842" y="198">Set your own prices</text>
-  <text class="heading" x="842" y="273">Third-party routers</text>
-  <text class="detail" x="842" y="300">One key per distributor</text>
-  <use xlink:href="#port" x="264" y="176"/>
-  <use xlink:href="#port" x="359" y="176"/>
-  <use xlink:href="#port" x="661" y="176"/>
-  <use xlink:href="#port" x="758" y="74"/>
-  <use xlink:href="#port" x="758" y="176"/>
-  <use xlink:href="#port" x="758" y="278"/>
 </svg>

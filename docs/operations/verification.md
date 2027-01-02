@@ -6,6 +6,20 @@ The current checks cover Python 3.12 and 3.15, the minimum core install on 3.11,
 
 The [release workflow](../../.github/workflows/publish.yml) runs the suite once per release. Its Python, GHCR and Docker Hub jobs all depend on that result. Each registry job checks the console and worker images before signing in. A manual run defaults to building the Python packages without publishing. Choose a single destination for a retry. Prereleases leave the `latest` tag unchanged.
 
+## Choose a release download
+
+Use the same release for the gateway, controller, workers and optional extensions. A release appears before the [publication jobs](https://github.com/InferiaAI/InferiaLLM/actions/workflows/publish.yml) finish. Wait for a successful run and the checksum file.
+
+| You need | Download |
+| --- | --- |
+| A local copy of these guides | `InferiaLLM-guide.html` opens in a browser. Search works offline. |
+| The complete project for a Compose or Kubernetes build | The tagged repository source. The Python source distribution contains only the core package. |
+| The core Python installation | The `inferiallm` wheel on [PyPI](https://pypi.org/project/inferiallm/) or in the release. Get matching extension wheels from the release. |
+| A Linux worker | The `amd64` or `arm64` archive for the host CPU, or the [matching worker image](../../apps/worker/README.md#publish-a-worker-image). |
+| A container | The console image `ghcr.io/inferiaai/inferiallm` and worker image `ghcr.io/inferiaai/inferiallm-worker` are also available on Docker Hub under `inferiaai`. Use the version without the leading `v` and record the digest. |
+
+The standard image includes the core. For Kubernetes support or the customer portal, [build with the required options](containers.md#choose-whats-installed). After downloading the release assets and `SHA256SUMS` to one directory on Linux, run `sha256sum --check --ignore-missing SHA256SUMS`. Confirm every file you intend to use reports `OK`. GitHub's automatic source archives are outside this list.
+
 ## What to verify before rollout
 
 | Check | Pass condition |

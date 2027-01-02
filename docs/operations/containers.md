@@ -51,9 +51,10 @@ Edit the generated `.env`. Set image options before rebuilding with `./setup.sh 
 | --- | --- | --- |
 | Self-hosted workers | Defaults | `INFERIA_COMPUTE_PROVIDERS=worker` |
 | [Kubernetes](kubernetes.md) | `INFERIA_BUILD_EXTRAS=k8s` | `INFERIA_COMPUTE_PROVIDERS=worker,k8s` |
-| Existing inference services | `INFERIA_BUILD_PLUGINS=managed-endpoints` | `INFERIA_COMPUTE_PROVIDERS=worker,managed` and `INFERIA_ENDPOINTS_FILE` |
+| [Individual model endpoint](enterprise.md#existing-model-server) | Defaults | Register its address and approve the exact private host if needed. |
+| [Operator-managed endpoint pools](../../src/orchestration/ADAPTERS.md#attach-a-model-service) | `INFERIA_BUILD_PLUGINS=managed-endpoints` | `INFERIA_COMPUTE_PROVIDERS=worker,managed` and `INFERIA_ENDPOINTS_FILE` |
 | [Public portal and distributors](distribution.md) | `INFERIA_BUILD_PLUGINS=hosted` | `INFERIA_HOSTED_ENABLED=true`, `INFERIA_HOSTED_MODELS_FILE` and serving secrets |
-| AWS provisioning | `INFERIA_BUILD_EXTRAS=aws` | Add `aws` to `INFERIA_COMPUTE_PROVIDERS` and configure credentials |
+| AWS provisioning | `INFERIA_BUILD_EXTRAS=aws` | Add `aws` to `INFERIA_COMPUTE_PROVIDERS` and configure credentials and a [published worker image](../../apps/worker/README.md#publish-a-worker-image) |
 | Existing GCP, Azure or other cloud hosts | Defaults | Configure [worker sites](../../src/orchestration/ADAPTERS.md#use-your-own-hosts). The optional GCP and Azure SDKs do not enable AWS-style node provisioning. |
 | [Nosana plugin](../../plugins/nosana/README.md) | `INFERIA_WITH_NOSANA=1` | Add `nosana` to `INFERIA_COMPUTE_PROVIDERS` and configure credentials. |
 

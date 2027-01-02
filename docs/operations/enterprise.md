@@ -1,77 +1,103 @@
 # Bring a site online
 
-Follow the [site acceptance checklist](acceptance.md) and run the [private site probe](site.md) before offering access. Start with a private installation and one model. Give each step an owner. Keep the resulting checks with the release, including the exact worker, model and engine versions.
+Start with one private model. Send a request, check the answer and verify who can use it. To practice without GPUs, try the [local preview](simulation.md#interactive-preview).
 
-| Step | Owner | Ready when |
+**Kubernetes is optional.** Choose a setup by what you control, whether you own the hardware or rent it.
+
+| What you have | How to connect it | Who adds capacity |
 | --- | --- | --- |
-| Prepare the site | Infrastructure administrator | Only intended private routes are reachable and a backup has been restored |
-| Set access | Organization administrator | Two separate organizations can each see and use only their own resources |
-| Connect capacity | Infrastructure administrator | Available hardware and model names match the site inventory |
-| Run a model | Model operator | A normal request and a streamed request both produce the expected result |
-| Set limits | Reliability lead | Measured throughput, recovery and response time meet the agreed targets under peak load |
-| Open access | Service owner | Usage, access revocation, and any credit movements reconcile for each channel |
+| Linux servers where you control Docker and the GPUs | [Install a worker on each host](#dedicated-or-rented-servers) | Your team adds servers to the pool |
+| A GPU cluster managed by Kubernetes | [Connect the cluster](#kubernetes-fleet) | Kubernetes places model copies. KEDA adjusts their count. Your cluster operator supplies the machines |
+| A running model with a private API | [Register its endpoint](#existing-model-server) | The team running the model manages its hardware and scaling |
 
 ## 1. Prepare a private installation
 
-Use the [local preview](simulation.md#interactive-preview) for a walkthrough. Use [Compose](containers.md) for a private single host or [Kubernetes](control-plane.md) for independently scaled web replicas with a managed model service. The Kubernetes example still has one controller. Establish and rehearse its recovery time before promising availability.
+Keep the platform running on your infrastructure. The **gateway** receives application requests. The **controller** manages deployments. You can close the dashboard after setup.
 
-Keep the console and management API on a private origin. The web process listens on port 8000 by default. Keep the controller (8080 and 50051), workers, PostgreSQL, Redis and metrics on private networks. Terminate HTTPS at the gateway, protect traffic between services and restrict outbound connections to approved model services. Set the public and private hostnames before enrolling workers. Test the blocked routes from outside the operator network.
+- For a single management host, [install with Docker Compose](containers.md). It starts the application, PostgreSQL and Redis. The GPU servers may be elsewhere.
+- For multiple gateway copies, [install on Kubernetes](control-plane.md). If the same cluster will run models, follow the [fleet walkthrough](fleet.md) from the start. It includes the controller setup. The example uses one controller, so rehearse its recovery.
 
-Assign owners for secrets, backups, alerts and incident response. Store the initial credentials privately. Verify a restore into a separate database and record elapsed time, outstanding credit holds and the last recoverable transaction. Check [the security controls](security.md) before onboarding real users.
+Give the site a stable private HTTPS address. In Compose, point the [private proxy](containers.md#publish-only-the-ports-you-need) at the web port (default 8000). Confirm an outside client cannot reach the dashboard, management API, controller, workers, databases or metrics. Restrict outbound traffic to approved destinations.
+
+Assign owners for secrets, backups, alerts and incidents. Restore a backup into a separate database. Record the time needed, the last recoverable transaction and any outstanding credit holds. Review the [security checklist](security.md).
 
 ## 2. Set access and retention
 
-Sign in, enroll an authenticator and rotate the initial password. If your organization uses [single sign-on](auth.md), verify both a valid login and removal of an account. For local identity, review **Users**, **Roles** and **Organization** under **Administration**. For SSO, assign access through your identity provider. Grant only the permissions needed for each [responsibility](../product/requirements.md#roles-and-access). Test a denied action through the API as well as in the console.
+Enroll an authenticator and rotate the initial password. Review **Administration → Roles** before inviting staff. The default local member can deploy models and issue keys. For [single sign-on](auth.md), assign roles through the identity provider and test account removal. Verify [permissions](../product/requirements.md#roles-and-access) in the console and API, including denied actions and isolation between two organizations.
 
-New organizations record request metadata without prompt capture by default. Review the setting on existing organizations after an upgrade. Keep [IP reporting](security.md#inference-privacy) off unless approved. Set a retention period for logs, audit events and backups. Record who can access them and how deletion is verified.
+New organizations record request metadata with prompt capture off. Check existing settings after an upgrade. Keep [IP reporting](security.md#inference-privacy) off unless approved. Decide how long to retain logs, audits and backups, who can read them and how to verify deletion.
 
 ## 3. Connect capacity once
 
-Choose the connection closest to the equipment. Only install the integrations the site will use. Keep provider credentials in the site's secret store.
+A **pool** groups resources. GPUs remain unallocated until deployment. If a connection type is missing, check **Integrations → Compute providers** and the site’s [enabled adapters](../../src/orchestration/ADAPTERS.md).
 
-| Available capacity | Connection | Verification |
-| --- | --- | --- |
-| Dedicated Linux servers with Docker and GPU access | Open **Compute pools → New pool** and choose **Self-hosted**. Open **Workers → Add worker** and follow the [host setup](../../apps/worker/README.md#connect-a-gpu-host) on each server. | Wait for a connected worker. Compare the reported devices and memory to the physical inventory. |
-| A running model server, including one in a rented container | Choose **Deployments → New deployment → Connect endpoint**. Supply the model ID and a private address the gateway can reach. | Open **Compute pools → External endpoints** and select the model. Send a test prompt in **Sandbox**. |
-| An approved model service that operators can select as a pool | Install the [managed endpoint plugin](../../src/orchestration/ADAPTERS.md#attach-a-model-service). Set its organization, model and approved address. | Confirm the model is listed, then check that a different organization cannot attach it. |
-| A separate Kubernetes serving cluster | Follow the [vLLM deployment guide](kubernetes.md). Assign a namespace, limits, storage and one scaling controller per workload. | Load the model, check placement, remove one replica and measure recovery. |
+### Dedicated or rented servers
 
-The server decides which connections appear under **Integrations → Compute providers**. A provider name alone does not provision a cloud account. Use a [separate adapter package](../../src/orchestration/ADAPTERS.md) when a new site needs custom lifecycle operations.
+1. Choose a trusted Linux server with Docker Compose, NVIDIA drivers and the NVIDIA Container Toolkit. The worker controls Docker on that host. [Build the matching worker and check its GPUs](../../apps/worker/README.md#connect-a-gpu-host) before enrolling. Move any existing traffic off the GPUs you intend to use.
+2. Open **Compute pools → New pool → Self-hosted**. Group servers with matching hardware. For eight four-GPU servers, set **Max nodes** to `8` and **Maximum GPUs per model copy** to `4` if a copy can use a whole server. The pool shows **Awaiting worker**.
+3. Open the pool and choose **Workers → Add worker**. If the platform shares this Docker host, select the same-host option. Select **Generate token**. Save the generated `.env` and `compose.yaml` together in a private directory on the GPU host. Give each host a unique `NODE_NAME`, its own files and a fresh single-use token.
+4. On a separate host, set `CONTROL_PLANE_URL` to the private gateway address the worker can reach, such as `https://control.example.com/api`. Check [registration and WebSocket forwarding](../../apps/worker/README.md#connect-a-gpu-host). Set `WORKER_ADVERTISE_URL` to the worker’s stable private address that the gateway can reach. Restrict its port (default 8080) to the gateway. Protect traffic across networks with TLS. On a shared host, keep the generated internal addresses and check the Docker network.
+5. In the directory with the two files, run
 
-### Why can a model answer questions when there are no pools?
+   ```sh
+   chmod 600 .env
+   docker compose config --quiet
+   docker compose up -d
+   docker compose logs --tail=60 worker
+   ```
 
-SSH gives an operator access to a machine. Connecting its model endpoint lets InferiaLLM send requests. Neither step registers the machine for new deployments. **Enabled** means the route accepts requests. Test the model to confirm it responds. Disabling the route leaves the server running and rental charges may continue.
+6. In **Workers**, confirm the host is connected and the GPU count matches your device check. Repeat on each host. A connected worker can receive assignments. Test model readiness in step 4.
 
-Use the address under **Application API** with a workspace key. For chat this is `/inf/v1/chat/completions`. [Customer portal](distribution.md) keys use `/api/hosted/v1/chat/completions`. Both paths send requests to the configured model server. Keep that server on a private network. Anyone with direct access to it can bypass InferiaLLM's limits and accounting. A loopback address such as `127.0.0.1` is local to the process making the connection.
+**After logout** the worker keeps running. Enable Docker at boot and preserve the `worker-state` volume, node name and model containers. After a [restart](../../apps/worker/README.md#what-survives-a-restart), the worker confirms assignments with the controller and checks each model. An empty volume requires a fresh token.
 
-For an external endpoint, the gateway rechecks the route and key when admitting new requests. Concurrent requests can share an ongoing check. Disabling a route leaves already admitted requests in progress. Upgrade every gateway process before relying on this behavior. [Worker pools](gateway-routing.md) have separate routing and cache settings.
+### Kubernetes fleet
 
-To let InferiaLLM place models on a host, use a dedicated machine where you control Docker. The worker must reach the control plane and the gateway must reach the worker. A pool shows **Awaiting worker** until registration. Before enrolling a server that already runs a model, move its traffic and free the GPU to prevent competing allocations.
+Follow the [NVIDIA](fleet.md) or [AMD Instinct](amd.md) guide. Choose eligible hosts, set a GPU budget for the model namespace and verify storage and monitoring. In **Compute pools → New pool → Kubernetes**, select the matching GPU resource and create the pool. **Configured** means the settings are saved. Kubernetes uses the cluster profile to place pods across eligible hosts. No per-host InferiaLLM worker is needed.
+
+After deploying, check that the model copies are ready and the [autoscaler sees demand](kubernetes.md#4-verify-before-admitting-traffic). If your cloud adds machines automatically, check its separate limits and startup time. Extra model copies can wait for GPUs or storage.
+
+### Existing model server
+
+Use **Deployments → New deployment → Connect endpoint**. Choose the task, enter the server's API base URL (for example `https://model.internal.example/v1`), its exact model ID and a deployment name such as `support-chat`. Supply the server key over HTTPS if required. Approve only the intended private host in `UPSTREAM_ALLOWED_INTERNAL_HOSTS`. Choose **Register endpoint** and find it under **Compute pools → External endpoints**. For a predefined service that operators select from a pool, use the [managed endpoint plugin](../../src/orchestration/ADAPTERS.md#attach-a-model-service).
+
+SSH gives you a shell. A temporary tunnel stops working when it closes. Use a stable address reachable from the gateway and keep the model service running independently. **Enabled** means the route accepts requests. The host stays outside the worker inventory. Disabling a route leaves admitted requests and the server running. Rental charges can continue.
 
 ## 4. Approve, deploy and verify a model
 
-1. The infrastructure administrator [tests the configuration](tuning.md) and publishes an [approved recipe](recipes.md) for the pool UUID. It specifies the source, model revision, engine, GPU allocation and applicable runtime settings. Compose mounts `deploy/recipes/approved.json` at `/etc/inferia/recipes/approved.json`. The initial list is empty.
-2. The model operator opens **Deployments → New deployment → Deploy a recipe**, chooses a compute pool, reviews an approved recipe, names the deployment and selects **Deploy**. If no recipe appears, use **Copy pool ID** and ask the administrator to check the catalog. If a recipe changes, review the new version before deploying.
-3. When the deployment reaches **Running**, select it in **Sandbox**. Send a known question and check the answer. The simulator echoes the question. With a real engine, compare the output to your quality checks.
+**For a pool**, follow these steps before testing.
 
-For a compatible upstream with independent access credentials, use **Connect endpoint** and verify the URL, upstream model ID and permitted network path. To compare two responses, review a draft or test voice input and output, use [Multi-model](multi-model.md) after each deployment works independently.
+1. In **Deployments → New deployment → Deploy a recipe**, select the pool and choose **Copy pool ID**.
+2. Have the administrator [test the model](tuning.md) and [publish a recipe](recipes.md) with the release, engine, GPU allocation and settings for this pool. The default Compose catalog at `deploy/recipes/approved.json` starts empty.
+3. Review the approved recipe, name the deployment `support-chat` and choose **Deploy**. Wait for **Running**. If no recipe appears, check the pool ID, provider, hardware and catalog.
 
-Create a separate **API key** scoped to that deployment. Run the [request example](../../README.md#send-a-request). Check **Overview** and **Usage**. Verify the key is refused on a different deployment, then revoke it and confirm removal after the configured authorization cache interval.
+**For every deployment**, including a registered endpoint, verify the complete request path.
+
+1. Select the deployment in **Sandbox**. Try a known question and [check the answer](quality.md). Test each deployment separately before combining models in [Multi-model](multi-model.md).
+2. Copy **Deployment ID** from the deployment overview. To restrict an application key to this deployment, use the [operator API](../../src/orchestration/API.md#deploy-and-verify). With `api_key:create`, send `name` and `deployment_id` to `POST /api/management/api-keys`. Save the one-time `secret_key` in a secret manager. Omitting the deployment ID creates a broader workspace key.
+3. Use the address under **Application API**. Set `model` to the deployment name. Keep the model server private so callers cannot bypass gateway limits and accounting. For chat, supply the temporary key as `INFERIA_API_KEY` and run the [site check](site.md) from the repository root in an Inferia Python environment. Replace the example origin and name with yours.
+
+   ```sh
+   python -m scripts.smoke.site --origin https://control.example.com --model support-chat
+   ```
+
+4. Expect an anonymous request to be rejected and two authenticated requests to succeed, one ordinary and one streamed. Confirm both in **Usage**. Test that the key cannot reach another deployment. Revoke the test key and verify denial after the authorization cache expires.
 
 ## 5. Agree on service targets
 
-Use the [capacity worksheet](capacity.md) and [load test plan](load-testing.md) for the actual model, prompt sizes, output lengths and simultaneous streams. Write down the following before accepting traffic.
+Measure a [representative workload](load-testing.md) on the actual hardware before [planning capacity](capacity.md). In **Overview**, select the model and compare traffic with the wait for the first token. In **Usage**, check output speed, total duration and errors. Include requests rejected before they reach the app in your customer-facing measurements.
 
-- How many requests must succeed per rolling month, which errors count and how long customers may wait for the first text and completed response.
-- Minimum warm replicas, peak replicas, memory per replica, maximum queue length, time to add capacity and the action taken when the site is full.
-- Who receives alerts, how long they have to respond and which customer remedies apply if an agreed service level is missed.
-
-Monitor the [gateway](gateway-routing.md) and [serving cluster](kubernetes.md#5-tune-service-objectives) together. Test a traffic burst, one unavailable server, controller restart and database failover. Ensure an open stream finishes during [maintenance](control-plane.md) and new work goes to a healthy replica. Measure the actual recovery time. Retain results separately from the [simulator results](verification.md).
+- **Service objective (SLO)** sets a measurable target. For example, 95% of streams should deliver first text within two seconds at the agreed peak traffic. Define the measurement window, success rate and completion deadline.
+- **Operating limits** cover warm and maximum model copies, memory per copy, queue length and what happens at capacity. Test a burst, loss of a GPU host, controller restart and database failover. Verify [maintenance](control-plane.md#5-drain-one-web-pod-for-maintenance) lets open streams finish while new requests reach healthy copies.
+- **Service agreement (SLA)** records the customer commitment, exclusions, incident response and remedies. Use measured performance and recovery times. Keep [site evidence](verification.md) with the exact release, worker, engine and model versions.
 
 ## 6. Choose who can send requests
 
-- **Private applications** receive a scoped key and the private base URL ending in `/inf/v1`.
-- **Customers** use the optional [signup portal](distribution.md#customer-access). Publish only its approved routes on a separate origin. Test a zero balance, one verified credit, a replay of the same credit, key replacement and a billed stream. Credits are manual. Arrange payment collection, account recovery, abuse prevention and support before public signup.
-- **Distributors** receive an independent [account and funded key](distribution.md#operator-grants-and-distributors). Check approved models, prices, identifiers and interrupted streams with each partner. A working endpoint alone does not list a service on an external marketplace.
+Private applications use deployment-scoped keys at `/inf/v1`. For the options below, [enable hosted inference](distribution.md#prepare-the-service) and sign in as the local superadmin. Expose only approved routes on a separate HTTPS origin. The portal opens at `/api/hosted/` and hosted keys use `/api/hosted/v1`.
 
-Start with limited traffic. If error rates or unsettled requests increase, pause new admissions, preserve transaction IDs and follow the [rollback procedure](platform.md#upgrade-and-rollback). Compare balances and usage before reopening.
+| Audience | Operator action |
+| --- | --- |
+| Employees with individual accounts | In **Distribution → Access**, choose **Invitation only**, save access, import approved emails and deliver the single-use codes privately. Review existing accounts because changing registration leaves them active |
+| Public customers | Choose **Anyone** after [testing registration and the first charge](distribution.md#verify-the-first-customer-charge). Credits are manual. Arrange payment collection, recovery, abuse prevention and support |
+| Distribution partners | In **Distribution → Distributors**, select the approved models, issue a key per partner and fund each account. Verify pricing, listings, limits, interrupted streams and the monthly statement. [OpenRouter onboarding](distribution.md#openrouter-handoff) requires partner approval |
+
+Use the [site acceptance checklist](acceptance.md) before opening access. Start with limited traffic. If errors or unsettled requests rise, pause new admissions, preserve transaction IDs and follow the [rollback procedure](platform.md#upgrade-and-rollback). Compare balances and usage before reopening.
