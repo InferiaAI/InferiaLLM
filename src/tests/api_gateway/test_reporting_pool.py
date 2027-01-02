@@ -8,10 +8,27 @@ from unittest.mock import Mock
 import pytest
 from fastapi import HTTPException
 from sqlalchemy import text
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from api_gateway.db.database import engine_options
 from api_gateway.db.reporting import Reports, aggregate_report, detail_report
 from api_gateway.management import insights
+
+
+def test_tls_settings_reach_asyncpg_as_dsn_options():
+    options = engine_options(
+        "postgresql://reader@db/site?sslmode=verify-full&sslrootcert=%2Fca.pem",
+        timeout=3,
+    )
+    url = options["url"]
+    args = options["connect_args"]
+    assert url.drivername == "postgresql+asyncpg" and not url.query
+    assert args["timeout"] == 3 and args["server_settings"] == {"timezone": "UTC"}
+    assert make_url(args["dsn"]).query == {
+        "sslmode": "verify-full",
+        "sslrootcert": "/ca.pem",
+    }
 
 
 @pytest.mark.parametrize(

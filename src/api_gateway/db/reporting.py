@@ -11,7 +11,7 @@ from sqlalchemy.exc import DBAPIError, TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from api_gateway.config import settings
-from api_gateway.db.database import AsyncSessionLocal
+from api_gateway.db.database import AsyncSessionLocal, engine_options
 
 log = logging.getLogger(__name__)
 active = Gauge("inferia_reports_active", "Admitted dashboard requests")
@@ -41,14 +41,13 @@ class Reports:
             if not url.startswith(("postgresql://", "postgresql+asyncpg://")):
                 raise ValueError("INSIGHTS_DATABASE_URL must use PostgreSQL")
             self.engine = create_async_engine(
-                url.replace("postgresql://", "postgresql+asyncpg://", 1),
+                **engine_options(url, timeout=3),
                 pool_size=limit,
                 max_overflow=0,
                 pool_pre_ping=True,
                 pool_timeout=1,
                 pool_recycle=1800,
                 hide_parameters=True,
-                connect_args={"timeout": 3, "server_settings": {"timezone": "UTC"}},
             )
             self.reader = async_sessionmaker(self.engine, expire_on_commit=False)
 

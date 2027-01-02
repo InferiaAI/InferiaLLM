@@ -5,7 +5,7 @@
 **InferiaLLM helps data centers, GPU clouds and enterprises turn their GPUs into an inference service.** Deploy models on hardware you own or rent, or connect a model you already run. Give your team a private API, sell access through a customer portal or supply a distributor such as OpenRouter.
 
 <p align="center">
-  <a href="./docs/operations/simulation.md#interactive-preview">Try without GPUs</a> &nbsp;·&nbsp;
+  <a href="./docs/operations/simulation.md#test-a-release">Try without GPUs</a> &nbsp;·&nbsp;
   <a href="./docs/architecture.md">Architecture</a> &nbsp;·&nbsp;
   <a href="./docs/README.md">Operator guides</a> &nbsp;·&nbsp;
   <a href="https://github.com/InferiaAI/InferiaLLM/releases/latest">Downloads</a>
@@ -39,16 +39,20 @@ The sample vLLM recipe reuses calculations for repeated text on each model copy.
 
 ## Quick start
 
-For a local installation on Linux, use Git, Docker Compose v2, BuildKit, Python 3 and curl. For servers on other hosts, [configure a private HTTPS address](docs/operations/enterprise.md#1-prepare-a-private-installation) in place of localhost.
+On a Linux x86-64 host with Git, Docker Compose 2.24.4+, Python 3 and curl, use the [released images](docs/operations/containers.md#install-the-released-core). Replace `CONSOLE_DIGEST` with the 64 digits from the [release notes](https://github.com/InferiaAI/InferiaLLM/releases/tag/v0.2.1). Use a [private HTTPS address](docs/operations/enterprise.md#1-prepare-a-private-installation) when connecting other hosts.
 
 ```sh
-git clone --depth 1 --branch v0.2.0 https://github.com/InferiaAI/InferiaLLM.git
+git clone --depth 1 --branch v0.2.1 https://github.com/InferiaAI/InferiaLLM.git
 cd InferiaLLM
-./setup.sh --yes --build --public-url http://localhost:8000
-curl --fail http://localhost:8000/readyz
+./setup.sh --yes --public-url http://localhost:8000 \
+  --image ghcr.io/inferiaai/inferiallm@sha256:CONSOLE_DIGEST \
+  --worker-image ghcr.io/inferiaai/inferiallm-worker --worker-image-tag 0.2.1
+curl --fail --show-error -o /dev/null -w '%{http_code}\n' http://localhost:8000/readyz
 ```
 
-Open the [dashboard](http://localhost:8000) on that host. Sign in with `SUPERADMIN_EMAIL` and `SUPERADMIN_PASSWORD` from the private `.env` file and change the initial password. This check confirms the platform is ready. [Connect compute and deploy a model](docs/operations/enterprise.md#3-connect-capacity-once) before sending traffic.
+When you see `200`, open the [dashboard](http://localhost:8000). Sign in with `SUPERADMIN_EMAIL` and `SUPERADMIN_PASSWORD` from the private `.env` file, enroll your authenticator and change the password under **Security**. [Connect compute and deploy a model](docs/operations/enterprise.md#3-connect-capacity-once) before sending traffic.
+
+For the customer portal, Kubernetes or provider plugins, [build with the features you need](docs/operations/containers.md#build-with-optional-features).
 
 ### Send a request
 

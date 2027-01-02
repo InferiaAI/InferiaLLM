@@ -62,6 +62,54 @@ def test_setup_keeps_the_optional_qwen4_service(render):
     assert stack["app"]["environment"]["UPSTREAM_ALLOWED_INTERNAL_HOSTS"] == "qwen4"
 
 
+def test_released_image_survives_restart_and_upgrade(tmp_path, render):
+    settings = tmp_path / "custom.env"
+    setup = ["bash", "./setup.sh", "--yes", "--no-up"]
+    image = "ghcr.io/inferiaai/inferiallm@sha256:" + "a" * 64
+    _run([*setup, "--public-url", "http://localhost:8000", "--image", image], settings)
+    # An optional proxy has its own build and leaves the core unchanged.
+    with settings.open("a") as output:
+        output.write("COMPOSE_PROFILES=envoy\n")
+    initial = settings.read_text()
+    _run(setup, settings)
+    assert settings.read_text() == initial
+    updated_image = "registry.example.com:5000/site/app@sha256:" + "f" * 64
+    _run([*setup, "--image", updated_image], settings)
+    assert sorted(settings.read_text().splitlines()) == sorted(initial.replace(image, updated_image).splitlines())
+    # Check direct Compose and setup's explicit -f list independently.
+    for args in (
+        ["docker", "compose", "--env-file", str(settings), "config", "--format", "json"],
+        ["bash", "-c", "source ./setup.sh; compose config --format json"],
+    ):
+        services = json.loads(_run(args, settings))["services"]
+        assert "build" in services["front-envoy"]
+        app = services["app"]
+        assert app["image"] == updated_image
+        assert "build" not in app
+        assert all(port["host_ip"] == "127.0.0.1" for port in app["ports"])
+
+
+@pytest.mark.parametrize(
+    "args,setting,error",
+    [
+        (["--image", "example/app:latest"], "", "immutable"),
+        (["--build"], "", "--build"),
+        (["--k8s"], "", "--k8s"),
+        ([], "INFERIA_BUILD_PLUGINS=hosted", "INFERIA_BUILD_PLUGINS"),
+        ([], "INFERIA_BUILD_EXTRAS=k8s", "INFERIA_BUILD_EXTRAS"),
+        ([], "INFERIA_WITH_NOSANA=1", "INFERIA_WITH_NOSANA"),
+    ],
+)
+def test_released_image_rejects_conflicts_before_changing_settings(tmp_path, args, setting, error):
+    settings = tmp_path / "site.env"
+    initial = "INFERIA_APP_IMAGE=example/app@sha256:" + "a" * 64 + "\n" + setting + "\n"
+    settings.write_text(initial)
+    with pytest.raises(subprocess.CalledProcessError) as failure:
+        _run(["bash", "./setup.sh", "--no-up", "--force", *args], settings)
+    assert error in failure.value.stderr
+    assert settings.read_text() == initial
+
+
 def test_core_mounts_only_read_only_recipes(render):
     services = render()
     assert set(services) == {"postgres", "redis", "app"}

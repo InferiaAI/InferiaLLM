@@ -73,6 +73,33 @@ async def test_pool_context_stays_warm_per_auth_mode(gateway_client, replicas):
 
 
 @pytest.mark.asyncio
+async def test_revocation_separates_pending_lookups_and_prevents_late_cache_fill(gateway_client):
+    started, release = asyncio.Event(), asyncio.Event()
+    current = {"valid": True, "deployment": {"pool_id": "pool"}, "user_id_context": "apikey:1"}
+    denied = {"valid": False, "error": "Invalid API Key"}
+    request = httpx.Request("POST", "http://gateway/internal/context/resolve")
+
+    async def lookup(*args, **kwargs):
+        if started.is_set():
+            return httpx.Response(200, json=denied, request=request)
+        started.set()
+        await release.wait()
+        return httpx.Response(200, json=current, request=request)
+
+    with patch.object(gateway_client._client, "post", side_effect=lookup):
+        pending = asyncio.create_task(gateway_client.resolve_context("key", "m"))
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            gateway_client.context_cache.revoke("1")
+            after = await asyncio.wait_for(gateway_client.resolve_context("key", "m"), 1)
+            assert after == denied
+        finally:
+            release.set()
+            assert await pending == current
+        assert await gateway_client.resolve_context("key", "m") == denied
+
+
+@pytest.mark.asyncio
 async def test_disconnected_owner_does_not_cancel_other_or_mix_auth_modes(gateway_client):
     barrier = asyncio.Event()
     calls = []

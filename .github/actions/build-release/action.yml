@@ -48,3 +48,18 @@ runs:
           revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")
           test "$revision" = "$GITHUB_SHA"
         done
+    - name: Get the release worker
+      if: github.event_name == 'release'
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: linux-workers
+        path: ${{ runner.temp }}/workers
+    - name: Check that the archive and image contain the same worker
+      if: github.event_name == 'release'
+      shell: bash
+      run: |
+        id=$(docker create inferia-worker:checked)
+        trap 'docker rm -v "$id" >/dev/null' EXIT
+        docker cp "$id:/app/worker" "$RUNNER_TEMP/container-worker"
+        tar -xOzf "$RUNNER_TEMP/workers/inferia-worker-linux-amd64.tar.gz" worker \
+          | cmp - "$RUNNER_TEMP/container-worker"

@@ -278,6 +278,10 @@ def launch(path, env, cli, opts, *, expected, keep_open, services=()):
     )
     for _ in range(2):
         subprocess.run([cli, "migrate"], env=env, check=True, **opts)
+    binary = None if keep_open else os.environ.get("INFERIA_LAB_WORKER_BINARY")
+    if binary:
+        # Exercise a staged model without contacting an external registry.
+        env["INFERIA_MODEL_EGRESS"] = "false"
     if not keep_open:
         check_controller_outage(origin, env, opts)
         expected += 1
@@ -303,10 +307,6 @@ def launch(path, env, cli, opts, *, expected, keep_open, services=()):
             from scripts.smoke.worker import check_worker
 
             check_worker(client, env, path)
-            if binary := os.environ.get("INFERIA_LAB_WORKER_BINARY"):
-                from scripts.smoke.worker_process import check_process
-
-                check_process(client, env, path, binary)
         for prefix in ("/v1", "/v1/deployment"):
             api(
                 client,
@@ -340,12 +340,17 @@ def launch(path, env, cli, opts, *, expected, keep_open, services=()):
         marker = Path(env["INFERIA_MAINTENANCE_FILE"])
         try:
             drain(client, origin, marker, env["INFERIA_SERVING_LAB_KEY"])
-            asyncio.run(reconcile(env, expected + 3))
+            expected += 3  # customer, distributor and the admitted stream
+            asyncio.run(reconcile(env, expected))
             check_restore(path, env, opts)
         finally:
             marker.unlink(missing_ok=True)
         wait_for(web, lambda: client.get(origin + "/readyz").status_code == 200)
         print("Verified maintenance and recovery.")
+        if binary:
+            from scripts.smoke.worker_process import check_process
+
+            check_process(client, env, path, binary, expected + 2)
         from scripts.smoke.multi_model import check_voice, compare
 
         primary = compare(client, origin)

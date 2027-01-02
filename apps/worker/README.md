@@ -6,7 +6,15 @@ This Go agent registers a host with an [InferiaLLM](../../README.md) compute poo
 
 Use a dedicated Linux host with Docker Engine, Docker Compose, NVIDIA drivers and the NVIDIA Container Toolkit. The worker controls the host through the Docker socket. Restrict its inference port to the control plane and use TLS across untrusted networks.
 
-Before requesting a registration token, build the worker on the GPU host from the root of this repository. Use the same revision as the control plane.
+Before requesting a registration token, check the devices on the GPU host. For a [released installation](../../docs/operations/containers.md#install-the-released-core) on Linux x86-64, use the worker image from the same release. Replace `WORKER_DIGEST` with the 64 hexadecimal characters from the worker entry in the release notes. Use this full reference in the downloaded worker `.env` as `INFERIA_WORKER_IMAGE` to pin the image.
+
+```sh
+worker=ghcr.io/inferiaai/inferiallm-worker@sha256:WORKER_DIGEST
+docker pull "$worker"
+docker run --rm --network none --gpus all "$worker" check-gpu
+```
+
+For a local build, run these commands at the root of the matching checkout instead.
 
 ```sh
 docker build -t inferia-worker:local apps/worker
@@ -15,7 +23,7 @@ docker run --rm --network none --gpus all inferia-worker:local check-gpu
 
 Compare the name, count and memory of the cards with the host inventory. This check needs no registration token, network or Docker socket. If it fails, verify `nvidia-smi` on the host and the [NVIDIA runtime](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/docker-specialized.html) before enrolling. A device count alone cannot size a model. Skip this check on CPU-only hosts.
 
-The default Compose bundle uses this local image and disables pulling it. If you manage several hosts, you can [publish a worker image](#publish-a-worker-image) instead.
+Setup with `--worker-image` and `--worker-image-tag` generates files that pull the specified registry image if missing. The default local bundle disables pulling. You can also [publish a worker image](#publish-a-worker-image) in your own registry.
 
 1. In **Compute pools**, open a worker pool and choose **Workers → Add worker**. If the platform runs on this GPU host with Docker Compose, select **This GPU host also runs InferiaLLM with Docker Compose**. Generate a token and save `.env` and `compose.yaml` together in a separate private directory on that host. Keep the pool's generated `INFERENCE_TOKEN` private.
 2. Set a unique `NODE_NAME` and check the connection.

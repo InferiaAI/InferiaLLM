@@ -22,6 +22,7 @@ from api_gateway.db.models import Organization as DBOrganization
 from api_gateway.rbac.auth import auth_service
 from api_gateway.config import settings
 from common.circuit_breaker import circuit_breaker, CircuitBreakerError
+from common.context_cache import ContextCache
 from common.singleflight import SingleFlight
 
 DEFAULT_DAILY_REQUEST_LIMIT = 1000
@@ -33,9 +34,7 @@ logger = logging.getLogger(__name__)
 class PolicyEngine:
     def __init__(self):
         # The sandbox and API-key checks are distinct authorization paths.
-        # TTL=10 seconds to ensure reasonably fresh configs/keys while offloading DB
-        # Reduced from 60s to handle real-time setting changes better
-        self.context_cache = cachetools.TTLCache(maxsize=2000, ttl=10)
+        self.context_cache = ContextCache(maxsize=2000, ttl=10)
 
         # Cache for Org ID lookups from API Key ID: Key=api_key_id, Value=org_id
         self.org_id_cache = cachetools.TTLCache(maxsize=5000, ttl=300)
@@ -274,6 +273,7 @@ class PolicyEngine:
             )
 
         # 1. Verify API Key
+        generation = self.context_cache.generation
         auth_key_record = await self.verify_api_key(db, api_key)
 
         if not auth_key_record:
@@ -418,7 +418,8 @@ class PolicyEngine:
 
         # Update Cache (lock protects TTLCache internal state)
         async with self._cache_lock:
-            self.context_cache[cache_key] = final_result
+            if generation == self.context_cache.generation:
+                self.context_cache[cache_key] = final_result
         return final_result
 
     async def check_policy(self, user: UserContext, action: str, resource: str) -> bool:

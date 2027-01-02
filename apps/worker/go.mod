@@ -2,6 +2,8 @@ module github.com/InferiaAI/InferiaLLM/apps/worker
 
 go 1.26.12
 
+toolchain go1.27.5
+
 require (
 	github.com/containerd/errdefs v1.0.0
 	github.com/creack/pty v1.1.24

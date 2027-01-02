@@ -1,6 +1,6 @@
 # Bring a site online
 
-Start with one private model. Send a request, check the answer and verify who can use it. To practice without GPUs, try the [local preview](simulation.md#interactive-preview).
+Start with one private model. Send a request, check the answer and verify who can use it. To practice without GPUs, [test the release](simulation.md#test-a-release).
 
 **Kubernetes is optional.** Choose a setup by what you control, whether you own the hardware or rent it.
 
@@ -33,7 +33,7 @@ A **pool** groups resources. GPUs remain unallocated until deployment. If a conn
 
 ### Dedicated or rented servers
 
-1. Choose a trusted Linux server with Docker Compose, NVIDIA drivers and the NVIDIA Container Toolkit. The worker controls Docker on that host. [Build the matching worker and check its GPUs](../../apps/worker/README.md#connect-a-gpu-host) before enrolling. Move any existing traffic off the GPUs you intend to use.
+1. Choose a trusted Linux server with Docker Compose, NVIDIA drivers and the NVIDIA Container Toolkit. The worker controls Docker on that host. [Install the matching worker and check its GPUs](../../apps/worker/README.md#connect-a-gpu-host) before enrolling. Move any existing traffic off the GPUs you intend to use.
 2. Open **Compute pools → New pool → Self-hosted**. Group servers with matching hardware. For eight four-GPU servers, set **Max nodes** to `8` and **Maximum GPUs per model copy** to `4` if a copy can use a whole server. The pool shows **Awaiting worker**.
 3. Open the pool and choose **Workers → Add worker**. If the platform shares this Docker host, select the same-host option. Select **Generate token**. Save the generated `.env` and `compose.yaml` together in a private directory on the GPU host. Give each host a unique `NODE_NAME`, its own files and a fresh single-use token.
 4. On a separate host, set `CONTROL_PLANE_URL` to the private gateway address the worker can reach, such as `https://control.example.com/api`. Check [registration and WebSocket forwarding](../../apps/worker/README.md#connect-a-gpu-host). Set `WORKER_ADVERTISE_URL` to the worker’s stable private address that the gateway can reach. Restrict its port (default 8080) to the gateway. Protect traffic across networks with TLS. On a shared host, keep the generated internal addresses and check the Docker network.
@@ -80,7 +80,7 @@ SSH gives you a shell. A temporary tunnel stops working when it closes. Use a st
    python -m scripts.smoke.site --origin https://control.example.com --model support-chat
    ```
 
-4. Expect an anonymous request to be rejected and two authenticated requests to succeed, one ordinary and one streamed. Confirm both in **Usage**. Test that the key cannot reach another deployment. Revoke the test key and verify denial after the authorization cache expires.
+4. Expect an anonymous request to be rejected and two authenticated requests to succeed, one ordinary and one streamed. Confirm both in **Usage**. Test that the key cannot reach another deployment. Revoke the test key and [check denial on every replica](auth.md). Before permanently deleting a deployment, export any request history you need. Deletion removes individual logs and preserves daily usage totals.
 
 ## 5. Agree on service targets
 

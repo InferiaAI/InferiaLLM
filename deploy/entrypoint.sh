@@ -18,7 +18,7 @@ import os
 from importlib.metadata import entry_points
 
 import asyncpg
-from cli.init import _require_env
+from cli.init import database_url
 
 service = os.getenv("SERVICE_TYPE") or "unified"
 if service in ("unified", "orchestration"):
@@ -33,12 +33,7 @@ if hosted and os.getenv("INFERIA_HOSTED_ENABLED", "").strip().lower() == "true":
 async def schema_present():
     try:
         conn = await asyncpg.connect(
-            host=_require_env("PG_HOST"),
-            port=int(_require_env("PG_PORT")),
-            user=_require_env("INFERIA_DB_USER"),
-            password=_require_env("INFERIA_DB_PASSWORD"),
-            database=_require_env("INFERIA_DB", allow_empty=True) or "inferia",
-            timeout=15,
+            database_url().render_as_string(hide_password=False), timeout=15
         )
     except asyncpg.InvalidCatalogNameError:
         return False

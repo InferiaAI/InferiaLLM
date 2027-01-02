@@ -17,6 +17,7 @@ from api_gateway.db.models import Deployment as DBDeployment
 from api_gateway.schemas.management import ApiKeyCreate, ApiKeyResponse, ApiKeyCreatedResponse
 from api_gateway.schemas.auth import PermissionEnum
 from api_gateway.management.dependencies import get_current_user_context
+from api_gateway.policy.engine import policy_engine
 from api_gateway.rbac.authorization import authz_service
 from api_gateway.rbac.auth import auth_service
 
@@ -168,9 +169,13 @@ async def revoke_api_key(
     # Soft delete / deactivation
     api_key.is_active = False
     api_key.last_used_at = utcnow_naive()
-    # Mark revocation time roughly
-
     await db.commit()
+
+    # Evict only after commit. The unified app also owns the inference cache.
+    policy_engine.context_cache.revoke(api_key.id)
+    revoke_local = getattr(request.app.state, "revoke_inference_key", None)
+    if revoke_local:
+        revoke_local(api_key.id)
 
     # Log revocation
     from api_gateway.audit.service import audit_service

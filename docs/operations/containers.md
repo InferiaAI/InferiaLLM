@@ -2,18 +2,39 @@
 
 The default stack starts one unified app, PostgreSQL and Redis. Both published listeners bind to host loopback by default. Inference engines run on your workers or at a configured provider. This single-host deployment needs its own backup and recovery plan.
 
-From the repository root with Docker Compose and BuildKit available, generate a private environment file. Replace the URL with the origin users will visit.
+Use the checkout that matches your [release](https://github.com/InferiaAI/InferiaLLM/releases). Run these commands from its root on a Linux host with Docker Compose, Python 3 and curl. Choose one installation method. Replace the example URL with the private address operators will visit.
+
+## Install the released core
+
+For a worker fleet or an existing model server, use the published Linux amd64 image with Compose 2.24.4 or newer. Copy the console digest from your [release](https://github.com/InferiaAI/InferiaLLM/releases) or [publication summary](https://github.com/InferiaAI/InferiaLLM/actions/workflows/publish.yml). Replace `CONSOLE_DIGEST` below with the 64 hexadecimal characters after `@sha256:`. Use the same release for the worker.
+
+```bash
+image=ghcr.io/inferiaai/inferiallm@sha256:CONSOLE_DIGEST
+./setup.sh --yes --public-url https://inference.example.com --image "$image" \
+  --worker-image ghcr.io/inferiaai/inferiallm-worker --worker-image-tag 0.2.1
+docker compose config --images
+curl --fail --show-error -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/readyz
+```
+
+Confirm the console digest matches and readiness returns HTTP 200. Setup saves the image and [Compose override](../../deploy/compose.release.yaml) in `.env`. Run `./setup.sh` to start it again. After the [upgrade checks](#upgrade-checks), select a new digest with `./setup.sh --image "$image"`. This preserves credentials. [Install the matching worker](../../apps/worker/README.md#connect-a-gpu-host) on each GPU server.
+
+## Build with optional features
+
+For the customer portal, managed pools, Kubernetes or cloud adapters, use BuildKit and [select the features](#choose-whats-installed) in the generated file before building. To switch from a released image, remove `INFERIA_APP_IMAGE` and the `:deploy/compose.release.yaml` entry in `COMPOSE_FILE` first.
 
 ```bash
 ./setup.sh --no-up --yes --public-url https://inference.example.com
+# Select features in .env before continuing.
 docker compose config --quiet
 docker compose config --services
 ./setup.sh --build
 ```
 
+## Sign in and protect settings
+
 Read `SUPERADMIN_PASSWORD` privately from the generated environment file, save it securely and rotate it after first login. Protect `.env`, the model cache and any state volumes. Restrict access to the published app port and put TLS and access controls on the public ingress. If you use `--env-file PATH`, keep passing it to setup. For direct Compose commands set `INFERIA_ENV_FILE` to the same absolute path and pass `--env-file "$INFERIA_ENV_FILE"`. A plain `docker compose config` may print secrets.
 
-For an ordinary upgrade, run `./setup.sh --build` with the existing file. Use `--force` only when regenerating settings. It rotates the session signing key and internal API key, so users must sign in again and services must restart together. It keeps database credentials, worker identities, compute providers, enabled plugins and custom settings. Explicit setup options replace their corresponding settings. A new public URL updates addresses previously derived from the old origin. Review any custom addresses separately.
+For a source upgrade, run `./setup.sh --build` with the existing file. Use `--force` only when regenerating settings. It rotates the session signing key and internal API key, so users must sign in again and services must restart together. It keeps database credentials, worker identities, compute providers, enabled plugins and custom settings. Explicit setup options replace their corresponding settings. A new public URL updates addresses previously derived from the old origin. Review any custom addresses separately.
 
 Keep one assignment per line. Setup preserves existing quoting and stops before replacing a file it cannot safely read. Changing bootstrap credentials does not reset an existing user’s password.
 
@@ -117,7 +138,7 @@ Confirm the extension migrations and test authorization before opening public in
 
 ## Optional services
 
-To use Envoy for worker requests, set `COMPOSE_PROFILES=envoy` and `ENVOY_URL=http://front-envoy:10000`. Rebuild with `./setup.sh --build` to include the [proxy configuration](../../envoy/envoy.yaml) and pinned runtime. Compose sets the discovery address from `HTTP_PORT` and keeps the proxy listener inside the Compose network. Send clients to the gateway. Review [gateway routing](gateway-routing.md) before switching traffic. Remove `ENVOY_URL` when disabling Envoy.
+To use Envoy for worker requests, set `COMPOSE_PROFILES=envoy` and `ENVOY_URL=http://front-envoy:10000`. Run `docker compose build front-envoy` to include the [proxy configuration](../../envoy/envoy.yaml) and pinned runtime, then run `./setup.sh`. This keeps the console image unchanged. Compose sets the discovery address from `HTTP_PORT` and keeps the proxy listener inside the Compose network. Send clients to the gateway. Review [gateway routing](gateway-routing.md) before switching traffic. Remove `ENVOY_URL` when disabling Envoy.
 
 ## Qwen4 on a single host
 
