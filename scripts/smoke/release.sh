@@ -4,8 +4,9 @@ set -euo pipefail
 umask 077
 assets=$(cd "${1:?Usage: scripts/smoke/release.sh DOWNLOAD_DIRECTORY [--preview]}" && pwd)
 cd "$(dirname "$0")/../.."
-case "${2:---check-preview}" in
-  --preview|--check-preview) mode=${2:---check-preview} ;;
+mode=${2:---check-preview}
+case "$mode" in
+  --preview|--check-preview) ;;
   *) echo "Expected --preview or --check-preview" >&2; exit 2 ;;
 esac
 (( EUID != 0 )) || { echo "PostgreSQL needs an unprivileged user" >&2; exit 1; }
@@ -21,7 +22,14 @@ version=$("$python" -c 'import tomllib; print(tomllib.load(open("pyproject.toml"
 wheels=("$assets"/{inferiallm,inferia_managed_endpoints,inferia_hosted}-"$version"-py3-none-any.whl)
 uv pip install --python "$python" --no-deps --no-index "${wheels[@]}"
 uv pip check --python "$python"
-test -s "$lab/venv/lib/python3.12/site-packages/dashboard/index.html"
+"$python" - <<'PY'
+from pathlib import Path
+import sysconfig
+
+index = Path(sysconfig.get_path("purelib")) / "dashboard/index.html"
+if not index.is_file() or not index.stat().st_size:
+    raise SystemExit("The installed release is missing its dashboard")
+PY
 "$lab/venv/bin/inferiallm" --version
 
 if [[ "$mode" == --check-preview ]]; then
