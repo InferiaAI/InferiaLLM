@@ -1,6 +1,6 @@
 # InferiaLLM operator guide
 
-[See how a request reaches a GPU](architecture.md) or [try the dashboard without a GPU](operations/simulation.md#interactive-preview). For a first installation, follow [Bring a site online](operations/enterprise.md) from setup through your first verified request.
+[See how a request reaches a GPU](architecture.md) or [test a release without GPUs](operations/simulation.md#test-a-release). For a first installation, follow [Bring a site online](operations/enterprise.md) from setup through your first verified request.
 
 ## Choose your starting point
 

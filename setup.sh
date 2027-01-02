@@ -25,6 +25,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" && pwd)"
 HELPER="$SCRIPT_DIR/scripts/setup/inferia_setup.py"
 BASE_COMPOSE_FILE="$SCRIPT_DIR/docker-compose.yml"
 KIND_OVERRIDE="deploy/compose.kind.yaml"
+RELEASE_OVERRIDE="deploy/compose.release.yaml"
 PYTHON="${PYTHON:-python3}"
 
 # ---- defaults / state -------------------------------------------------------
@@ -41,6 +42,7 @@ WORKER_IMAGE="${INFERIA_WORKER_IMAGE:-}"
 WORKER_IMAGE_TAG="${INFERIA_WORKER_IMAGE_TAG:-}"
 HF_TOKEN=""
 DO_BUILD=0
+APP_IMAGE=""
 FORCE=0
 NO_UP=0
 ASSUME_YES=0
@@ -124,6 +126,7 @@ Generation (used when .env is missing, or with --force):
   --env-file PATH           Target .env path (default ./.env)
 
 Lifecycle:
+  --image REPO@sha256:HASH  Use a prebuilt core image and save its digest in .env
   --build                   docker compose up --build (force image rebuild)
   --no-up                   Only (re)generate .env; do not touch Docker
   --no-install-docker       Do not auto-install Docker; fail if it is missing
@@ -164,6 +167,7 @@ parse_args() {
       --hf-token) HF_TOKEN="$2"; shift 2 ;;
       --env-file) ENV_FILE="$2"; shift 2 ;;
       --timeout) HEALTH_TIMEOUT="$2"; shift 2 ;;
+      --image) APP_IMAGE="${2:-}"; [[ -n "$APP_IMAGE" ]] || die "--image requires a digest"; shift 2 ;;
       --build) DO_BUILD=1; shift ;;
       --force) FORCE=1; shift ;;
       --no-up) NO_UP=1; shift ;;
@@ -334,12 +338,50 @@ generate_env() {
 }
 
 # ---- docker helpers ---------------------------------------------------------
+validate_app_image() {
+  local files key value
+  files="$(_env_get COMPOSE_FILE)"
+  APP_IMAGE="${APP_IMAGE:-$(_env_get INFERIA_APP_IMAGE)}"
+  if [[ -z "$APP_IMAGE" ]]; then
+    [[ ":$files:" != *":$RELEASE_OVERRIDE:"* ]] || die "Missing --image for $RELEASE_OVERRIDE"
+    return 0
+  fi
+  [[ "$APP_IMAGE" =~ ^[a-z0-9][a-z0-9./:_-]*@sha256:[0-9a-f]{64}$ ]] \
+    || die "Use an immutable image reference: --image REPO@sha256:<64 lowercase hex digits>"
+  [[ "${INFERIA_APP_IMAGE-$APP_IMAGE}" == "$APP_IMAGE" ]] \
+    || die "Unset INFERIA_APP_IMAGE in your shell before selecting a different image"
+  [[ $DO_BUILD -eq 0 && $SETUP_K8S -eq 0 && ":$files:" != *":$KIND_OVERRIDE:"* ]] \
+    || die "A prebuilt image cannot be combined with --build or --k8s"
+  for key in INFERIA_BUILD_EXTRAS INFERIA_BUILD_PLUGINS INFERIA_WITH_NOSANA INFERIA_WITH_DEPIN; do
+    value="${!key:-$(_env_get "$key")}"
+    [[ -z "$value" || ( "$key" == INFERIA_WITH_* && "$value" == 0 ) ]] && continue
+    die "$key requires a local build. Remove INFERIA_APP_IMAGE and $RELEASE_OVERRIDE before using --build."
+  done
+}
+
+save_app_image() {
+  [[ -n "$APP_IMAGE" ]] || return 0
+  local files
+  files="$(_env_get COMPOSE_FILE)"
+  files="${files:-docker-compose.yml}"
+  if [[ "$(_env_get INFERIA_APP_IMAGE)" != "$APP_IMAGE" ]]; then
+    _env_put INFERIA_APP_IMAGE "$APP_IMAGE"
+  fi
+  if [[ ":$files:" != *":$RELEASE_OVERRIDE:"* ]]; then
+    _env_put COMPOSE_FILE "$files:$RELEASE_OVERRIDE"
+  fi
+  ok "Core image: $APP_IMAGE"
+}
+
 compose() {
   local files=(-f "$BASE_COMPOSE_FILE")
   local providers ssh_file overrides
   # Explicit -f arguments take precedence over the COMPOSE_FILE in .env.
   # Reuse the bundled overrides on later setup --build and --down calls.
   overrides=":$(_env_get COMPOSE_FILE):"
+  if [[ "$overrides" == *":$RELEASE_OVERRIDE:"* ]]; then
+    files+=(-f "$SCRIPT_DIR/$RELEASE_OVERRIDE")
+  fi
   if [[ "$overrides" == *":deploy/compose.qwen4.yaml:"* ]]; then
     files+=(-f "$SCRIPT_DIR/deploy/compose.qwen4.yaml")
   fi
@@ -586,13 +628,14 @@ compose_up() {
     seed_kind_config
   elif [[ $DO_BUILD -eq 1 ]]; then
     up+=(--build)
+  elif [[ -n "$APP_IMAGE" ]]; then
+    up+=(--no-build)
   fi
   step "docker compose ${up[*]}"
   compose "${up[@]}"
   ok "Containers started (app, postgres, redis)"
 }
 
-# ---- kubernetes access ------------------------------------------------------
 # Replace KEY in ENV_FILE, or add it.
 _env_put() {
   local key="$1" val="$2" tmp="${ENV_FILE}.tmp.$$"
@@ -606,6 +649,7 @@ _env_put() {
   chmod 600 "$ENV_FILE"
 }
 
+# ---- kubernetes access ------------------------------------------------------
 # Keep the operator's provider selection when adding local Kubernetes support.
 # This also runs for --no-up, so the rendered environment is ready for a build.
 enable_k8s_image() {
@@ -872,7 +916,9 @@ main() {
     return 0
   fi
 
+  validate_app_image
   generate_env
+  save_app_image
   enable_k8s_image
   # If .env already existed (generation skipped), recover the verification
   # targets (public URL, app port, superadmin) from it.

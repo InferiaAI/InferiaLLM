@@ -1515,7 +1515,7 @@ wheels = [
 
 [[package]]
 name = "inferia-hosted"
-version = "0.2.0"
+version = "0.2.1"
 source = { editable = "plugins/hosted" }
 dependencies = [
     { name = "asyncpg" },
@@ -1538,7 +1538,7 @@ requires-dist = [
 
 [[package]]
 name = "inferia-managed-endpoints"
-version = "0.2.0"
+version = "0.2.1"
 source = { editable = "plugins/managed-endpoints" }
 dependencies = [
     { name = "httpx" },
@@ -1557,7 +1557,7 @@ requires-dist = [
 
 [[package]]
 name = "inferia-nosana"
-version = "0.2.0"
+version = "0.2.1"
 source = { editable = "plugins/nosana" }
 dependencies = [
     { name = "aiohttp" },
@@ -1572,7 +1572,7 @@ requires-dist = [
 
 [[package]]
 name = "inferiallm"
-version = "0.2.0"
+version = "0.2.1"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },

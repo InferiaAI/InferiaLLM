@@ -1,13 +1,15 @@
+import asyncio
+import logging
 import os
 import re
-import asyncio
-import asyncpg
-import logging
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
+
+import asyncpg
 from dotenv import load_dotenv
-from urllib.parse import urlparse
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import ArgumentError
 
 from common.extensions import migrate_all
 
@@ -22,40 +24,39 @@ _IDENTIFIER_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 def _safe_ident(name: str) -> str:
     if not name:
         return ""
-    if not _IDENTIFIER_RE.match(name):
+    if not _IDENTIFIER_RE.fullmatch(name):
         raise ValueError(f"Unsafe SQL identifier: {name}")
     return name
 
 
-def _require_env(name: str, allow_empty: bool = False) -> str:
-    value = os.getenv(name)
-    if not value and not allow_empty:
-        # Special case: try to derive from DATABASE_URL if it's an app-level var
-        db_url = os.getenv("DATABASE_URL")
-        if db_url and name in [
-            "INFERIA_DB_USER",
-            "INFERIA_DB_PASSWORD",
-            "INFERIA_DB",
-            "PG_HOST",
-            "PG_PORT",
-        ]:
-            try:
-                parsed = urlparse(db_url)
-                if name == "INFERIA_DB_USER":
-                    return parsed.username or ""
-                if name == "INFERIA_DB_PASSWORD":
-                    return parsed.password or ""
-                if name == "INFERIA_DB":
-                    return parsed.path.lstrip("/")
-                if name == "PG_HOST":
-                    return parsed.hostname or "localhost"
-                if name == "PG_PORT":
-                    return str(parsed.port or 5432)
-            except Exception:
-                pass
-
+def _require_env(name: str, fallback: str | None = None) -> str:
+    value = os.getenv(name) or fallback
+    if not value:
         raise RuntimeError(f"Missing required environment variable: {name}")
-    return value or ""
+    return value
+
+
+def database_url() -> URL:
+    """Resolve the same PostgreSQL target for the container probe, init and migrate."""
+    raw = os.getenv("DATABASE_URL")
+    try:
+        url = make_url(raw) if raw else URL.create("postgresql")
+    except (ArgumentError, ValueError):
+        raise RuntimeError("Invalid DATABASE_URL") from None
+    if url.drivername not in ("postgres", "postgresql", "postgresql+asyncpg"):
+        raise RuntimeError("DATABASE_URL must use PostgreSQL")
+    # Keep the legacy split settings, including raw passwords, as overrides.
+    # SQLAlchemy decodes URL credentials for CREATE ROLE and escapes them on render.
+    host = os.getenv("PG_HOST") if raw else _require_env("PG_HOST")
+    port = os.getenv("PG_PORT") if raw else _require_env("PG_PORT")
+    return url.set(
+        drivername="postgresql",
+        username=_safe_ident(_require_env("INFERIA_DB_USER", url.username)),
+        password=_require_env("INFERIA_DB_PASSWORD", url.password),
+        database=_safe_ident(os.getenv("INFERIA_DB") or url.database or "inferia"),
+        host=host or url.host,
+        port=int(port) if port else url.port,
+    )
 
 
 BASE_DIR = Path(__file__).parent.parent
@@ -225,6 +226,10 @@ def _bootstrap_api_gateway(database_url: str):
         # although defaults are set in config.py now.
         # Optional: logging / runtime
         "ENV": os.getenv("ENV", "local"),
+        "PGSSLROOTCERT": os.getenv("PGSSLROOTCERT", ""),
+        "PGSSLCERT": os.getenv("PGSSLCERT", ""),
+        "PGSSLKEY": os.getenv("PGSSLKEY", ""),
+        "PGSSLMODE": os.getenv("PGSSLMODE", ""),
     }
 
     # Remove empty values
@@ -238,24 +243,19 @@ def _bootstrap_api_gateway(database_url: str):
 
 
 async def _init():
-    admin_user = _require_env("PG_ADMIN_USER")
-    admin_password = _require_env("PG_ADMIN_PASSWORD", allow_empty=True)
-
-    inferia_user = _safe_ident(_require_env("INFERIA_DB_USER"))
-    inferia_password = _require_env("INFERIA_DB_PASSWORD")
-
-    pg_host = _require_env("PG_HOST")
-    pg_port = _require_env("PG_PORT")
-
-    # Use _require_env to allow derivation from DATABASE_URL
-    inferia_db = _safe_ident(_require_env("INFERIA_DB", allow_empty=True) or "inferia")
-
-    admin_dsn = (
-        f"postgresql://{admin_user}:{admin_password}@{pg_host}:{pg_port}/template1"
+    url = database_url()
+    inferia_db = url.database
+    inferia_user = url.username
+    role = f'"{inferia_user}"'
+    admin = url.set(
+        username=_require_env("PG_ADMIN_USER"),
+        password=os.getenv("PG_ADMIN_PASSWORD", ""),
     )
 
     print(f"[inferia:init] Connecting as admin to bootstrap {inferia_db}")
-    conn = await asyncpg.connect(admin_dsn)
+    conn = await asyncpg.connect(
+        admin.set(database="template1").render_as_string(hide_password=False)
+    )
 
     try:
         # --------------------------------------------------
@@ -271,10 +271,10 @@ async def _init():
             # Use quote_literal() to safely escape the password and prevent
             # SQL injection from passwords containing single quotes.
             escaped_pw = await conn.fetchval(
-                "SELECT quote_literal($1)", inferia_password
+                "SELECT quote_literal($1)", url.password
             )
             await conn.execute(
-                f"CREATE ROLE {inferia_user} LOGIN PASSWORD {escaped_pw}"
+                f"CREATE ROLE {role} LOGIN PASSWORD {escaped_pw}"
             )
         else:
             print(f"[inferia:init] Role exists: {inferia_user}")
@@ -289,7 +289,7 @@ async def _init():
 
         if not db_exists:
             print(f"[inferia:init] Creating database: {inferia_db}")
-            await conn.execute(f'CREATE DATABASE "{inferia_db}" OWNER {inferia_user}')
+            await conn.execute(f'CREATE DATABASE "{inferia_db}" OWNER {role}')
         else:
             print(f"[inferia:init] Database exists: {inferia_db}")
 
@@ -300,24 +300,20 @@ async def _init():
     # Fix schema ownership + privileges
     # --------------------------------------------------
     print(f"[inferia:init] Repairing privileges on {inferia_db}")
-    db_dsn = (
-        f"postgresql://{admin_user}:{admin_password}@{pg_host}:{pg_port}/{inferia_db}"
-    )
-
-    conn = await asyncpg.connect(db_dsn)
+    conn = await asyncpg.connect(admin.render_as_string(hide_password=False))
     try:
         await conn.execute(
             f"""
-            ALTER SCHEMA public OWNER TO {inferia_user};
-            GRANT ALL ON SCHEMA public TO {inferia_user};
-            GRANT ALL ON ALL TABLES IN SCHEMA public TO {inferia_user};
-            GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO {inferia_user};
+            ALTER SCHEMA public OWNER TO {role};
+            GRANT ALL ON SCHEMA public TO {role};
+            GRANT ALL ON ALL TABLES IN SCHEMA public TO {role};
+            GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO {role};
 
             ALTER DEFAULT PRIVILEGES IN SCHEMA public
-            GRANT ALL ON TABLES TO {inferia_user};
+            GRANT ALL ON TABLES TO {role};
 
             ALTER DEFAULT PRIVILEGES IN SCHEMA public
-            GRANT ALL ON SEQUENCES TO {inferia_user};
+            GRANT ALL ON SEQUENCES TO {role};
             """
         )
     finally:
@@ -326,10 +322,7 @@ async def _init():
     # --------------------------------------------------
     # Apply schemas as inferia
     # --------------------------------------------------
-    inferia_dsn = (
-        f"postgresql://{inferia_user}:{inferia_password}"
-        f"@{pg_host}:{pg_port}/{inferia_db}"
-    )
+    inferia_dsn = url.render_as_string(hide_password=False)
 
     await _execute_schema(
         inferia_dsn,
@@ -346,13 +339,7 @@ async def _init():
     # Application-level bootstrap (API Gateway only)
     # --------------------------------------------------
 
-    # Construct DSN for SQLAlchemy
-    api_gateway_dsn_alchemy = (
-        f"postgresql+asyncpg://{inferia_user}:{inferia_password}"
-        f"@{pg_host}:{pg_port}/{inferia_db}"
-    )
-
-    _bootstrap_api_gateway(api_gateway_dsn_alchemy)
+    _bootstrap_api_gateway(inferia_dsn)
 
     print("\n[inferia:init] Bootstrap complete")
 
@@ -363,15 +350,5 @@ def init_databases():
 
 async def run_migrations():
     """Standalone migration runner for existing installations."""
-    inferia_user = _safe_ident(_require_env("INFERIA_DB_USER"))
-    inferia_password = _require_env("INFERIA_DB_PASSWORD")
-    pg_host = _require_env("PG_HOST")
-    pg_port = _require_env("PG_PORT")
-    inferia_db = _safe_ident(_require_env("INFERIA_DB", allow_empty=True) or "inferia")
-
-    dsn = (
-        f"postgresql://{inferia_user}:{inferia_password}"
-        f"@{pg_host}:{pg_port}/{inferia_db}"
-    )
-    await _apply_migrations(dsn)
+    await _apply_migrations(database_url().render_as_string(hide_password=False))
     print("[inferia:migrate] Done")

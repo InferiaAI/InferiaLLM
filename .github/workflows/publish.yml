@@ -150,6 +150,22 @@ jobs:
           assert not Path("inferia_nosana/service/node_modules").exists()
           PY
 
+      - name: Get the packaged worker for the clean install
+        if: github.event_name == 'release'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-workers
+          path: ${{ runner.temp }}/installation
+
+      - name: Test the exact release files in an empty installation
+        if: github.event_name == 'release'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql redis-server
+          export PATH="$(pg_config --bindir):$PATH"
+          cp dist/*.whl "$RUNNER_TEMP"/plugins/*.whl "$RUNNER_TEMP/installation/"
+          scripts/smoke/release.sh "$RUNNER_TEMP/installation"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: optional-plugins
@@ -256,10 +272,10 @@ jobs:
           packages-dir: dist/
 
   ghcr:
-    if: github.event_name == 'release' || inputs.destination == 'ghcr'
+    if: ${{ !cancelled() && needs.test.result == 'success' && (inputs.destination == 'ghcr' || (github.event_name == 'release' && needs.build.result == 'success')) }}
     env:
       REGISTRY_IMAGE: ghcr.io/inferiaai/inferiallm
-    needs: test
+    needs: [test, build]
     runs-on: ubuntu-latest
     timeout-minutes: 35
     permissions:
@@ -288,10 +304,10 @@ jobs:
         run: bash .github/actions/build-release/publish.sh
 
   dockerhub:
-    if: github.event_name == 'release' || inputs.destination == 'dockerhub'
+    if: ${{ !cancelled() && needs.test.result == 'success' && (inputs.destination == 'dockerhub' || (github.event_name == 'release' && needs.build.result == 'success')) }}
     env:
       REGISTRY_IMAGE: inferiaai/inferiallm
-    needs: test
+    needs: [test, build]
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:

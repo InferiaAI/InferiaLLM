@@ -2,7 +2,27 @@
 
 Use this lab to check model registration, access, streaming, usage and recovery before scheduling GPU time. [llm-d-inference-sim](https://github.com/llm-d/llm-d-inference-sim) stands in for the engine. It echoes a unique message with configurable timing. A successful run proves that the tested requests reached the service and returned the right text. It cannot measure model quality, GPU throughput or cache hits.
 
-## Run it on a private development machine
+## Test a release
+
+Use a private Linux x86-64 or ARM64 host. You need Git, the GitHub CLI, Docker, curl, uv, Redis and the PostgreSQL 17 server and client tools. Run as a regular user. Leave loopback ports 58180 and 19000 free. On macOS, install Go as well. The script builds the worker from the same tag because the published binaries run on Linux.
+
+Download a matching checkout and [release](https://github.com/InferiaAI/InferiaLLM/releases) into a new directory. Check every file before running the test.
+
+```sh
+git clone --depth 1 --branch v0.2.1 https://github.com/InferiaAI/InferiaLLM.git
+cd InferiaLLM
+gh release download "$(git describe --tags --exact-match)" --dir downloads
+(cd downloads && shasum -a 256 -c SHA256SUMS) &&
+  scripts/smoke/release.sh downloads
+```
+
+On Linux you can use `sha256sum -c SHA256SUMS` instead of `shasum -a 256 -c SHA256SUMS`. If PostgreSQL tools are missing, add the directory printed by `pg_config --bindir` to `PATH`.
+
+The check installs the core, customer portal and managed endpoint packages with the locked dependencies. It starts an empty database, Redis and the simulator. It sends 150 streams through an existing model endpoint. Separately, the worker reports two simulated GPUs, imports a test model, starts a two-GPU copy and serves the same key before and after a worker restart. The test checks key revocation, customer and distributor charges, maintenance and backup recovery. It stops the services and removes the temporary installation on exit.
+
+To explore the [dashboard and portal](#explore-the-dashboard), run `scripts/smoke/release.sh downloads --preview`. This mode leaves an existing model endpoint running until you press Ctrl+C. The temporary worker pool is only used by the automated test.
+
+## Run from source
 
 Start the simulator first, then choose the disposable lab or an existing private installation. They use loopback deliberately. A container's own loopback interface does not reach the host. For a containerized app use a trusted HTTPS service origin reachable from inside the app.
 
@@ -40,7 +60,9 @@ worker_dir=$(mktemp -d)
 INFERIA_LAB_WORKER_BINARY="$worker_dir/worker" uv run --no-sync python -m scripts.smoke.lab --check-preview --phases 5x5,10x10,5x5 --p99-ms 2000
 ```
 
-This uses the real control channel, registration, heartbeat and removal. A local test server answers the Docker startup calls. No model container runs on a GPU.
+This uses the real worker and control channel. The fixture supplies GPU inventory and answers Docker calls on loopback. It checks the requested devices, model revision and settings, then forwards the worker's test requests to llm-d. Port 19000 must be free. No weights are downloaded and no GPU engine runs.
+
+### Explore the dashboard
 
 1. Open the private `sign-in.txt` file in the printed temporary directory. It contains disposable accounts and keys. Keep it out of screenshots and logs. Use the operator credentials at [the dashboard](http://127.0.0.1:8000/dashboard). Run the command in that file to get the current six-digit verification code.
 2. Open **Deployments → New deployment → Deploy a recipe** and select the lab pool. Review the `echo` recipe for `lab-model`. The lab already deployed it. Return to **Overview → Try model**. Send a short message to `lab-model`. The reply should repeat it. Refresh **Overview** and verify the request count increased.

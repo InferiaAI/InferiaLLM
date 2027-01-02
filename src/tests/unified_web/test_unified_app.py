@@ -369,14 +369,18 @@ async def test_combined_lifespan_drives_both_subapps(monkeypatch):
 
     monkeypatch.setattr(uw, "gateway_app", fake_gateway)
     monkeypatch.setattr(uw, "inference_app", fake_inference)
+    monkeypatch.setenv("APP_PORT", "8123")
+    monkeypatch.setattr(uw.api_gateway_client, "base_url", "http://localhost:8123/api")
 
     parent = FastAPI(lifespan=uw.combined_lifespan)
 
     async with parent.router.lifespan_context(parent):
         # Both children started before the parent yields control.
         assert flags["gw_started"] and flags["inf_started"]
+        assert fake_gateway.state.revoke_inference_key == uw.api_gateway_client.context_cache.revoke
         # Neither has shut down yet.
         assert not flags["gw_stopped"] and not flags["inf_stopped"]
 
     # Exiting the parent lifespan tore both children down.
     assert flags["gw_stopped"] and flags["inf_stopped"]
+    assert fake_gateway.state.revoke_inference_key is None

@@ -142,6 +142,7 @@ function PoolDetailContent() {
   const [offset, setOffset] = useState(0);
   const page = usePoolDeployments(user?.org_id, id, offset);
   const deployments = page.isSuccess ? page.data.deployments : [];
+  const deploymentNames = new Map(deployments.map(d => [d.deployment_id, d.model_name]));
   const total = page.isSuccess ? page.data.total : undefined;
   const [loading, setLoading] = useState(true);
   const [deleting, setDeleting] = useState(false);
@@ -525,7 +526,26 @@ function PoolDetailContent() {
                             </>
                           ) : "—"}
                         </div>
-                        <span className="break-all text-xs">{live && worker.loaded_models.length ? <><span className="sr-only">Loaded models </span>{worker.loaded_models.join(", ")}</> : "—"}</span>
+                        <div className="min-w-0 break-words text-xs">
+                          {live && worker.loaded_models.length ? (
+                            <>
+                              <span className="block text-muted-foreground">Loaded models</span>
+                              {worker.loaded_models.map(model => {
+                                const name = deploymentNames.get(model);
+                                // Older workers can report a model name instead of a deployment ID.
+                                if (!name && !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(model)) {
+                                  return <span className="block" key={model}>{model}</span>;
+                                }
+                                return (
+                                  <Link key={model} to={`/dashboard/deployments/${encodeURIComponent(model)}`}
+                                    className="block underline underline-offset-4">
+                                    {name || `Deployment ${model.slice(0, 8)}`}
+                                  </Link>
+                                );
+                              })}
+                            </>
+                          ) : "—"}
+                        </div>
                         <div className="flex gap-3">
                           {live && <Link className="underline underline-offset-4"
                             to={`/dashboard/compute/pools/${id}/nodes/${worker.node_id}/metrics`}>Metrics</Link>}

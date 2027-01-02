@@ -750,6 +750,22 @@ describe("PoolDetail — Workers tab", () => {
     expect(screen.getByText("qwen3:4b")).toBeInTheDocument();
   });
 
+  it("links loaded deployment IDs to their names without extra page requests", async () => {
+    await useWorkerPool();
+    const { listWorkers } = await import("@/services/workerService");
+    const { computeApi } = await import("@/lib/api");
+    const local = "00000001-0000-4000-8000-000000000000";
+    const other = "00000002-0000-4000-8000-000000000000";
+    vi.mocked(listWorkers).mockResolvedValue([{ ...MOCK_WORKER, loaded_models: [local, other] }]);
+    vi.mocked(computeApi.get).mockResolvedValue({
+      data: { total: 26, deployments: [{ deployment_id: local, model_name: "support-chat" }] },
+    });
+    renderAt("/dashboard/compute/pools/pool-123/workers");
+    expect(await screen.findByRole("link", { name: "support-chat" })).toHaveAttribute("href", `/dashboard/deployments/${local}`);
+    expect(screen.getByRole("link", { name: "Deployment 00000002" })).toHaveAttribute("href", `/dashboard/deployments/${other}`);
+    expect(computeApi.get).toHaveBeenCalledTimes(1);
+  });
+
   it("counts only reported capacity on live hosts and separates system RAM from GPU memory", async () => {
     await useWorkerPool();
     const { listWorkers } = await import("@/services/workerService");

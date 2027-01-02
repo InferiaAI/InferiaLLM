@@ -8,6 +8,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 import httpx
+from common.context_cache import ContextCache
 from common.http_client import request_id_ctx
 from common.inference_privacy import inference_client_ip
 from common.singleflight import SingleFlight
@@ -38,7 +39,7 @@ class ApiGatewayClient:
         # Local in-memory cache for resolved contexts to reduce network hops
         import cachetools
 
-        self.context_cache = cachetools.TTLCache(
+        self.context_cache = ContextCache(
             maxsize=settings.context_cache_maxsize, ttl=settings.context_cache_ttl
         )
         self.quota_cache_ttl = settings.quota_check_cache_ttl_seconds
@@ -381,13 +382,15 @@ class ApiGatewayClient:
             return self.context_cache[cache_key]
 
         return await self._context_inflight.run(
-            cache_key, lambda: self._resolve_context_uncached(api_key, model, model_type, sandbox)
+            (self.context_cache.generation, cache_key),
+            lambda: self._resolve_context_uncached(api_key, model, model_type, sandbox),
         )
 
     async def _resolve_context_uncached(
         self, api_key: str, model: str, model_type: str, sandbox: bool = False
     ) -> Dict[str, Any]:
         cache_key = (api_key, model, model_type, sandbox)
+        generation = self.context_cache.generation
         neg_key = f"ctx:{cache_key}"
         self._check_negative_cache(neg_key)
 
@@ -411,6 +414,7 @@ class ApiGatewayClient:
             pool_id = deployment.get("pool_id")
             if (
                 data.get("valid")
+                and generation == self.context_cache.generation
                 and isinstance(pool_id, str)
                 and pool_id.strip()
                 and deployment.get("worker_replicas") != []

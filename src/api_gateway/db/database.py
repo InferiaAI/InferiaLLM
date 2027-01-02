@@ -3,18 +3,36 @@ Database configuration and session management.
 Using SQLAlchemy with asyncpg.
 """
 
-from api_gateway.config import settings
+from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
-from sqlalchemy.ext.declarative import declarative_base
+from sqlalchemy.orm import declarative_base
 
-# Provided Connection String
-# Note: Ensure we use the sqlalchemy-compatible URL from settings
+from api_gateway.config import settings
+
 DATABASE_URL = settings.database_url
-if DATABASE_URL.startswith("postgresql://"):
-    DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+asyncpg://", 1)
+
+
+def engine_options(dsn: str, **connect_args) -> dict:
+    """Keep PostgreSQL TLS settings on the driver DSN for all gateway pools."""
+    url = make_url(dsn)
+    if url.drivername not in ("postgres", "postgresql", "postgresql+asyncpg"):
+        raise ValueError("Database URL must use PostgreSQL")
+    url = url.set(drivername="postgresql+asyncpg")
+    # SQLAlchemy turns URL query parameters into keyword arguments. asyncpg
+    # accepts sslmode and certificate paths only as part of the connection URL.
+    tls = {k: v for k, v in url.query.items() if k.startswith("ssl") and k != "ssl"}
+    if tls:
+        if "ssl" in url.query:
+            raise ValueError("Use sslmode for PostgreSQL TLS settings")
+        connect_args["dsn"] = URL.create("postgresql", query=tls).render_as_string()
+        url = url.difference_update_query(tls)
+    # Database timestamps use UTC, including defaults supplied by now().
+    connect_args["server_settings"] = {"timezone": "UTC"}
+    return {"url": url, "connect_args": connect_args}
+
 
 engine = create_async_engine(
-    DATABASE_URL,
+    **engine_options(DATABASE_URL),
     echo=False,
     hide_parameters=True,
     future=True,
@@ -24,9 +42,6 @@ engine = create_async_engine(
     # briefly here instead of exhausting the server's remaining slots.
     pool_size=settings.database_pool_size,
     max_overflow=settings.database_max_overflow,
-    # Columns are timestamp without time zone holding UTC; func.now() defaults
-    # follow the session timezone, so pin it rather than trust the server's.
-    connect_args={"server_settings": {"timezone": "UTC"}},
 )
 
 AsyncSessionLocal = async_sessionmaker(

@@ -9,20 +9,16 @@ These tests read the compiled WHERE clause rather than mocking `db.execute`
 wholesale. A mock that returns a row proves nothing about which columns were
 asked for, which is how this survived.
 """
-import asyncio
 import uuid
 from unittest.mock import AsyncMock, MagicMock
 
-import cachetools
 import pytest
 
 from api_gateway.policy.engine import PolicyEngine
 
 
 def _engine():
-    engine = PolicyEngine.__new__(PolicyEngine)
-    engine._cache_lock = asyncio.Lock()
-    engine.context_cache = cachetools.TTLCache(maxsize=10, ttl=30)
+    engine = PolicyEngine()
     engine.verify_api_key = AsyncMock()
     return engine
 

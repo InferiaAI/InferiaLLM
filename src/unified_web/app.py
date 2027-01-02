@@ -50,8 +50,12 @@ async def combined_lifespan(app: FastAPI):
     shutdown unwinds inference-then-gateway.
     """
     async with gateway_app.router.lifespan_context(gateway_app):
-        accounting = LocalAccounting() if is_local_gateway(api_gateway_client.base_url) else None
+        local = is_local_gateway(api_gateway_client.base_url)
+        accounting = LocalAccounting() if local else None
         api_gateway_client.accounting = accounting
+        gateway_app.state.revoke_inference_key = (
+            api_gateway_client.context_cache.revoke if local else None
+        )
         try:
             # The inference client finishes its pending logs while the writer
             # and the gateway database are both still available.
@@ -59,6 +63,7 @@ async def combined_lifespan(app: FastAPI):
                 yield
         finally:
             api_gateway_client.accounting = None
+            gateway_app.state.revoke_inference_key = None
             if accounting:
                 await accounting.drain()
 

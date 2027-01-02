@@ -6,7 +6,7 @@ import logging
 
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
-from api_gateway.db.database import DATABASE_URL, Base
+from api_gateway.db.database import DATABASE_URL, Base, engine_options
 from api_gateway.rbac.initialization import initialize_default_org
 
 logger = logging.getLogger(__name__)
@@ -16,11 +16,7 @@ async def bootstrap(reset: bool = False):
     if not DATABASE_URL:
         raise RuntimeError("DATABASE_URL must be set for database bootstrap")
 
-    engine = create_async_engine(
-        DATABASE_URL,
-        hide_parameters=True,
-        connect_args={"server_settings": {"timezone": "UTC"}},
-    )
+    engine = create_async_engine(**engine_options(DATABASE_URL), hide_parameters=True)
     try:
         # Include schema creation and any explicitly requested reset in the
         # transaction. A failed seed must fail the CLI and roll back its changes.
